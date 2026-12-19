@@ -21,6 +21,7 @@ run "cat /data/local/tmp/x > files/instances/$ID/debug/preboot.sh"
 
 | File | Effect |
 |---|---|
+| `overlay/` | Directory tree copied over the extracted rootfs before boot (e.g. `debug/overlay/system/bin/init`, `debug/overlay/system/etc/init/hw/init.rc`, `debug/overlay/vendor/build.prop`). Fastest way to push a patched binary or config without rebuilding. |
 | `preboot.sh` | Shell hook run as the app user (busybox/toybox `sh`) before guest init. Env: `INSTANCE`, `WORK`, `ROOTFS`. Output goes to `rootless/logs/preboot.log`. Non-zero exit aborts boot and shows the error. |
 | `init_cmd` | Whitespace-separated guest command + args. Default: `/system/bin/init second_stage`. Useful: `/system/bin/sh -c '...'`. |
 | `tawcroot_args` | Extra `libtawcroot.so` flags inserted before `-b`/`--`. |

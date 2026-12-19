@@ -263,6 +263,82 @@ std::vector<std::string> split_words(const std::string& text) {
 //   tawcroot_args  extra libtawcroot flags before --
 //   extra_binds    one "-b src:dst[:ro]" spec per line
 //   env            one NAME=VALUE per line, merged into the guest env
+// Copy <instance>/debug/overlay/** into the extracted rootfs before boot.
+// Lets testers push images, init binaries, .rc files or prop edits with ADB
+// without rebuilding the APK.
+bool mkdir_p(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i <= path.size(); i++) {
+        if (i < path.size() && path[i] != '/') { cur.push_back(path[i]); continue; }
+        if (cur.empty() || cur == "/.") { if (i < path.size()) cur.push_back('/'); continue; }
+        if (mkdir(cur.c_str(), 0755) != 0 && errno != EEXIST) return false;
+        if (i < path.size()) cur.push_back('/');
+    }
+    return true;
+}
+
+bool copy_one_file(const std::string& src, const std::string& dst, std::string* error) {
+    struct stat st;
+    if (stat(src.c_str(), &st) != 0) { if (error) *error = "overlay stat " + src + ": " + strerror(errno); return false; }
+    const int in = open(src.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) { if (error) *error = "overlay open " + src + ": " + strerror(errno); return false; }
+    const int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+    if (out < 0) { close(in); if (error) *error = "overlay create " + dst + ": " + strerror(errno); return false; }
+    char buf[65536];
+    bool ok = true;
+    for (;;) {
+        const ssize_t n = read(in, buf, sizeof buf);
+        if (n == 0) break;
+        if (n < 0) { if (errno == EINTR) continue; ok = false; break; }
+        ssize_t off = 0;
+        while (off < n) {
+            const ssize_t w = write(out, buf + off, (size_t)(n - off));
+            if (w < 0) { if (errno == EINTR) continue; ok = false; break; }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    if (ok) fchmod(out, st.st_mode & 0777);
+    close(in);
+    close(out);
+    if (!ok && error) *error = "overlay copy " + src + " -> " + dst + ": " + strerror(errno);
+    return ok;
+}
+
+bool copy_overlay_tree(const std::string& src, const std::string& dst, std::string* error) {
+    DIR* d = opendir(src.c_str());
+    if (!d) {
+        if (errno == ENOENT) return true;
+        if (error) *error = "overlay opendir " + src + ": " + strerror(errno);
+        return false;
+    }
+    if (!mkdir_p(dst)) { closedir(d); if (error) *error = "overlay mkdir " + dst + ": " + strerror(errno); return false; }
+    bool ok = true;
+    while (dirent* e = readdir(d)) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        const std::string sp = src + "/" + e->d_name;
+        const std::string dp = dst + "/" + e->d_name;
+        struct stat st;
+        if (lstat(sp.c_str(), &st) != 0) { ok = false; if (error) *error = "overlay lstat " + sp + ": " + strerror(errno); break; }
+        if (S_ISDIR(st.st_mode)) { if (!copy_overlay_tree(sp, dp, error)) { ok = false; break; } }
+        else if (S_ISREG(st.st_mode)) { if (!copy_one_file(sp, dp, error)) { ok = false; break; } }
+        else if (S_ISLNK(st.st_mode)) {
+            char target[4096];
+            const ssize_t n = readlink(sp.c_str(), target, sizeof target - 1);
+            if (n < 0) { ok = false; if (error) *error = "overlay readlink " + sp + ": " + strerror(errno); break; }
+            target[n] = 0;
+            unlink(dp.c_str());
+            if (symlink(target, dp.c_str()) != 0) { ok = false; if (error) *error = "overlay symlink " + dp + ": " + strerror(errno); break; }
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+bool apply_debug_overlay(const Layout& l, std::string* error) {
+    return copy_overlay_tree(l.instance + "/debug/overlay", l.rootfs, error);
+}
+
 bool run_debug_preboot(const Layout& l, std::string* error) {
     const std::string debug_dir = l.instance + "/debug";
     const std::string script = debug_dir + "/preboot.sh";
@@ -396,6 +472,7 @@ std::vector<std::string> Instance::guest_env() const {
 
 bool Instance::launch_init(std::string* error) {
     const std::string debug_dir = layout_.instance + "/debug";
+    if (!apply_debug_overlay(layout_, error)) return false;
     if (!run_debug_preboot(layout_, error)) return false;
     std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
     for (const auto& a : split_words(read_file(debug_dir + "/tawcroot_args").value_or(""))) argv.push_back(a);
