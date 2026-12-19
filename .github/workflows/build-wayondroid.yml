@@ -1,0 +1,57 @@
+name: Build Wayondroid APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, xiaomi15]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    name: Debug APK (arm64-v8a)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK 37, NDK 29, CMake
+        run: |
+          sdkmanager --install "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          if [ ! -e "$ANDROID_HOME/platforms/android-37" ] && [ -d "$ANDROID_HOME/platforms/android-37.0" ]; then
+            ln -s android-37.0 "$ANDROID_HOME/platforms/android-37"
+          fi
+          ls "$ANDROID_HOME/platforms"
+
+      - name: Build debug APK
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK exists
+        run: |
+          find app/build/outputs/apk -type f -name '*.apk' -ls
+          APK=$(find app/build/outputs/apk/debug -type f -name '*.apk' | head -1)
+          test -n "$APK"
+          cp "$APK" Wayondroid-debug-arm64.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Wayondroid-debug-arm64
+          path: Wayondroid-debug-arm64.apk
+          if-no-files-found: error
+
+      - name: Publish build release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" Wayondroid-debug-arm64.apk             --repo "${{ github.repository }}"             --prerelease             --title "anYemu build ${GITHUB_RUN_NUMBER}"             --notes "Automated debug APK (arm64-v8a) from workflow run ${GITHUB_RUN_ID} at ${GITHUB_SHA}."
