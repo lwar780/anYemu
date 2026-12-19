@@ -2946,6 +2946,19 @@ struct tawc_statfs64 {
 };
 #define TAWC_ST_RDONLY 0x0001
 
+static int current_is_guest_init(void)
+{
+	char buf[8];
+	long fd = TAWC_RAW(TAWC_SYS_openat, AT_FDCWD, (long)"/proc/self/comm",
+			   O_RDONLY | O_CLOEXEC, 0, 0, 0);
+	if (fd < 0) return 0;
+	long n = TAWC_RAW(TAWC_SYS_read, fd, (long)buf, (long)(sizeof buf - 1), 0, 0, 0);
+	(void)TAWC_RAW(TAWC_SYS_close, fd, 0, 0, 0, 0, 0);
+	if (n < 4) return 0;
+	buf[n] = 0;
+	return buf[0] == 'i' && buf[1] == 'n' && buf[2] == 'i' && buf[3] == 't';
+}
+
 static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -2957,7 +2970,8 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * succeeds and /proc/filesystems lists selinuxfs; hide the host mount so
 	 * GSI/stock processes skip AV checks instead of discovering an empty
 	 * policy and failing every service registration with "Unknown class". */
-	if (tawc_streq(gpath, "/sys/fs/selinux") || tawc_streq(gpath, "/selinux"))
+	if ((tawc_streq(gpath, "/sys/fs/selinux") || tawc_streq(gpath, "/selinux")) &&
+	    !current_is_guest_init())
 		return TAWC_ENOENT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	struct fs_path t;

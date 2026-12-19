@@ -371,6 +371,10 @@ int tawcroot_proc_shadow_classify(const char *path)
 			return TAWCROOT_PROC_SHADOW_SELINUX_POLICY;
 		if (tawc_streq(path + 16, "policyvers"))
 			return TAWCROOT_PROC_SHADOW_SELINUX_POLICYVERS;
+		if (tawc_streq(path + 16, "deny_unknown"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_DENY_UNKNOWN;
+		if (tawc_streq(path + 16, "reject_unknown"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_REJECT_UNKNOWN;
 		return TAWCROOT_PROC_SHADOW_NONE;
 	}
 	if (!tawc_starts_with(path, "/proc/"))
@@ -771,7 +775,7 @@ long tawcroot_proc_shadow_open(int kind)
 			"nodev\tconfigfs\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tsecurityfs\n"
 			"nodev\tsockfs\nnodev\tpipefs\nnodev\tramfs\nnodev\thugetlbfs\n"
 			"nodev\tdevpts\nnodev\tmqueue\nnodev\tpstore\nnodev\tbpf\n"
-			"nodev\tfunctionfs\nnodev\tfuse\nnodev\tfusectl\n"
+			"nodev\tselinuxfs\nnodev\tfunctionfs\nnodev\tfuse\nnodev\tfusectl\n"
 			"nodev\toverlay\n\text4\n\tf2fs\n";
 		return memfd_from_bytes("tawcroot-filesystems", fs, sizeof fs - 1);
 	}
@@ -788,6 +792,10 @@ long tawcroot_proc_shadow_open(int kind)
 	}
 	case TAWCROOT_PROC_SHADOW_SELINUX_POLICYVERS:
 		return memfd_from_bytes("tawcroot-policyvers", "33", 2);
+	case TAWCROOT_PROC_SHADOW_SELINUX_DENY_UNKNOWN:
+		return memfd_from_bytes("tawcroot-deny-unknown", "0\n", 2);
+	case TAWCROOT_PROC_SHADOW_SELINUX_REJECT_UNKNOWN:
+		return memfd_from_bytes("tawcroot-reject-unknown", "0\n", 2);
 	default:
 		return TAWC_EINVAL;
 	}

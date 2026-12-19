@@ -137,6 +137,8 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/sys/fs/selinux/enforce",         TAWCROOT_PROC_SHADOW_SELINUX_ENFORCE },
 	{ "/sys/fs/selinux/policy",          TAWCROOT_PROC_SHADOW_SELINUX_POLICY },
 	{ "/sys/fs/selinux/policyvers",      TAWCROOT_PROC_SHADOW_SELINUX_POLICYVERS },
+	{ "/sys/fs/selinux/deny_unknown",    TAWCROOT_PROC_SHADOW_SELINUX_DENY_UNKNOWN },
+	{ "/sys/fs/selinux/reject_unknown",  TAWCROOT_PROC_SHADOW_SELINUX_REJECT_UNKNOWN },
 };
 #define N_SHADOW_PATHS ((int)(sizeof shadow_paths / sizeof shadow_paths[0]))
 
