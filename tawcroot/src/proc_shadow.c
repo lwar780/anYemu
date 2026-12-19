@@ -367,6 +367,10 @@ int tawcroot_proc_shadow_classify(const char *path)
 			return TAWCROOT_PROC_SHADOW_SELINUX_STATUS;
 		if (tawc_streq(path + 16, "enforce"))
 			return TAWCROOT_PROC_SHADOW_SELINUX_ENFORCE;
+		if (tawc_streq(path + 16, "policy"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_POLICY;
+		if (tawc_streq(path + 16, "policyvers"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_POLICYVERS;
 		return TAWCROOT_PROC_SHADOW_NONE;
 	}
 	if (!tawc_starts_with(path, "/proc/"))
@@ -776,6 +780,14 @@ long tawcroot_proc_shadow_open(int kind)
 			"androidboot.hardware=waydroid androidboot.selinux=permissive console=tty0\n";
 		return memfd_from_bytes("tawcroot-cmdline", cmdline, sizeof cmdline - 1);
 	}
+	case TAWCROOT_PROC_SHADOW_SELINUX_POLICY: {
+		long fd = tawc_openat(tawcroot_rootfs_fd,
+			"vendor/etc/selinux/precompiled_sepolicy", O_RDONLY | O_CLOEXEC, 0);
+		if (fd >= 0) return fd;
+		return memfd_from_bytes("tawcroot-policy", "", 0);
+	}
+	case TAWCROOT_PROC_SHADOW_SELINUX_POLICYVERS:
+		return memfd_from_bytes("tawcroot-policyvers", "33", 2);
 	default:
 		return TAWC_EINVAL;
 	}
