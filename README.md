@@ -17,6 +17,15 @@ app sandbox is modified, and uninstalling the app removes everything.
 produced by GitHub Actions (`.github/workflows/build-wayondroid.yml`), which
 publishes a Release APK per run.
 
+## Background GSI factory
+
+`.github/workflows/gsi-factory.yml` runs daily (or on manual dispatch) to
+research the latest ROMs from the configured SourceForge RSS feeds, download
+each box's `system.img`, pair it with the latest official Waydroid vendor
+image, build the `.vrom`, split it into <2 GB parts, and publish a
+`factory-<box>-<run>` GitHub Release with `manifest.json` (sizes + SHA-256).
+Run one box or all boxes via **Actions → GSI Factory → Run workflow**.
+
 ## Try UI catalog
 
 The **Try UI** tab lists popular skins to try and honest quick ways to run
