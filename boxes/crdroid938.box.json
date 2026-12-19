@@ -18,5 +18,9 @@
   "vendorSource": "https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json",
   "notes": "crDroid 9.38 arm64 GSI (microG) is Android 13 system-as-root, but raw GSI init segfaults under the rootless runtime. A Waydroid-patched crDroid build is required.",
   "build": "python3 rom/build_box.py boxes/crdroid938.box.json <images-dir> <out.vrom>",
-  "deviceTest": "Xiaomi 15 / HyperOS 3 / anYemu build-5: imported and started; guest init exited 139 (segfault) with official Waydroid vendor. Raw crDroid GSI lacks Waydroid patches."
+  "deviceTest": "Xiaomi 15 / HyperOS 3 / anYemu build-5: imported and started; guest init exited 139 (segfault) with official Waydroid vendor. Raw crDroid GSI lacks Waydroid patches.",
+  "research": {
+    "rss": "https://sourceforge.net/projects/crdroidos/rss?path=/GSI/crdroid-13-fork",
+    "include": "microG"
+  }
 }

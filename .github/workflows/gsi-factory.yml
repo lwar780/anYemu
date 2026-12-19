@@ -1,0 +1,96 @@
+name: GSI Factory
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      boxes:
+        description: 'Box keys (space/comma separated; default all)'
+        required: false
+        default: 'nothingos16 crdroid938 coloros17'
+      publish:
+        description: 'Publish .vrom parts as GitHub Release assets'
+        type: choice
+        options: ['true', 'false']
+        default: 'true'
+
+permissions:
+  contents: write
+
+env:
+  BOXES: ${{ github.event.inputs.boxes || 'nothingos16 crdroid938 coloros17' }}
+
+jobs:
+  research:
+    name: Research latest ROM sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Discover sources
+        id: plan
+        run: |
+          set -euo pipefail
+          python3 tools/gsi_factory.py discover --names "$BOXES" --output factory-plan.json
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          p=json.load(open('factory-plan.json'))
+          print('matrix='+json.dumps({'box':[e['box'] for e in p['boxes'] if e.get('resolvedSource')]}))
+          PY
+          echo '### GSI Factory plan' >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat factory-plan.json >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: factory-plan
+          path: factory-plan.json
+
+  prepare:
+    name: Prepare box ${{ matrix.box }}
+    needs: research
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.research.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: factory-plan
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download, verify, package and split
+        run: |
+          set -euo pipefail
+          python3 tools/gsi_factory.py prepare --box "boxes/${{ matrix.box }}.box.json" --plan factory-plan.json --out dist --chunk-mib 1700
+          find dist -type f -maxdepth 3 -printf '%p %s bytes\n'
+      - name: Publish factory release
+        if: ${{ github.event.inputs.publish != 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          BOX='${{ matrix.box }}'
+          TAG="factory-${BOX}-${{ github.run_number }}"
+          gh release create "$TAG" "dist/${BOX}"/* \
+            --title "GSI Factory: ${BOX} #${{ github.run_number }}" \
+            --notes-file "dist/${BOX}/RELEASE_NOTES.md"
+          echo "Published release $TAG"
