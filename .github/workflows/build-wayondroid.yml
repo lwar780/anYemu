@@ -69,6 +69,13 @@ jobs:
           path: build.log
           if-no-files-found: ignore
 
+      - name: Publish failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "fail-${GITHUB_RUN_NUMBER}" build.log             --repo "${{ github.repository }}"             --prerelease             --title "CI failure ${GITHUB_RUN_NUMBER}"             --notes "Build failure log for ${GITHUB_SHA}" || true
+
       - name: Verify APK exists
         run: |
           find app/build/outputs/apk -type f -name '*.apk' -ls
