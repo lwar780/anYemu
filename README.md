@@ -25,9 +25,11 @@ them:
 - **LineageOS 20 (Official Waydroid arm64)** — one tap: downloads the official
   Waydroid OTA system + vendor zips, verifies SHA-256, packs a `.vrom` and
   imports it.
-- **ColorOS 17, One UI 8, HyperOS 3, OriginOS 6, OxygenOS 11, Pixel Material 3,
-  Nothing OS** — marked as needing an adapted container-ready `.vrom`; import
-  one from storage or build a box below.
+- **ColorOS 17 (PLG110 GSI port)** — `boxes/coloros17.box.json`; ported
+  ColorOS 17 system paired with Waydroid vendor (experimental, device testing).
+- **One UI 8, HyperOS 3, OriginOS 6, OxygenOS 11, Pixel Material 3, Nothing OS** —
+  marked as needing an adapted container-ready `.vrom`; import one from storage
+  or build a box below.
 
 `boxes/` holds box definitions and `rom/build_box.py <box.json> <images-dir>
 <out.vrom>` packages a system/vendor image pair. A ready LineageOS box is

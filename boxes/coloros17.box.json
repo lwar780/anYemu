@@ -1,14 +1,15 @@
 {
   "boxVersion": 1,
-  "id": "coloros17",
-  "name": "ColorOS 17 box",
-  "uiName": "ColorOS 17 (OPPO)",
+  "id": "coloros17-plg110",
+  "name": "ColorOS 17 box (PLG110 GSI port)",
+  "uiName": "ColorOS 17 (PLG110 GSI)",
   "androidVersion": "16",
   "apiLevel": 36,
   "requiredAbis": ["arm64-v8a"],
   "payload": ["system.img", "vendor.img"],
-  "status": "needs-adapted-vrom",
-  "officialSource": "https://www.oppo.com/en/support/",
-  "notes": "Official ColorOS 17 images are dynamic-partition OEM ROMs tied to OPPO vendor HALs and are not container-ready. A box can only be built from an already adapted system/vendor pair that boots a Waydroid-style userspace.",
+  "status": "device-testing",
+  "systemSource": "https://sourceforge.net/projects/axisgsiupdates/files/coloros/ColorOS-17-PLG110-1789230151842-18092026-AxisGSI.zip",
+  "vendorSource": "https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json",
+  "notes": "ColorOS 17 PLG110 GSI port (unofficial AxisGSI) paired with the official Waydroid arm64 vendor for runtime testing. Not a stock OPPO image; Android 16 system against an Android 13 vendor is experimental.",
   "build": "python3 rom/build_box.py boxes/coloros17.box.json <images-dir> <out.vrom>"
 }
