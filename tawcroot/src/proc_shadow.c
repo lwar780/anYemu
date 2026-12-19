@@ -751,11 +751,11 @@ long tawcroot_proc_shadow_open(int kind)
 	case TAWCROOT_PROC_SHADOW_SELINUX_ENFORCE:
 		return memfd_from_bytes("tawcroot-selinux-enforce", "0", 1);
 	case TAWCROOT_PROC_SHADOW_KPTR_RESTRICT:
-		return memfd_from_bytes("tawcroot-kptr-restrict", "2\n", 2);
+		return memfd_from_bytes("tawcroot-kptr-restrict", "2", 1);
 	case TAWCROOT_PROC_SHADOW_MMAP_RND_BITS:
-		return memfd_from_bytes("tawcroot-mmap-rnd-bits", "32\n", 3);
+		return memfd_from_bytes("tawcroot-mmap-rnd-bits", "32", 2);
 	case TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT:
-		return memfd_from_bytes("tawcroot-mmap-rnd-compat-bits", "16\n", 3);
+		return memfd_from_bytes("tawcroot-mmap-rnd-compat-bits", "16", 2);
 	default:
 		return TAWC_EINVAL;
 	}
