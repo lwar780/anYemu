@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-wayondroid-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   apk:
     name: Debug APK (arm64-v8a)
@@ -30,12 +34,6 @@ jobs:
           key: gradle-v3-${{ runner.os }}-${{ hashFiles('gradle/libs.versions.toml', 'gradle/wrapper/gradle-wrapper.properties', '**/*.gradle.kts') }}
           restore-keys: |
             gradle-v3-${{ runner.os }}-
-
-      - name: Cache Android SDK and NDK
-        uses: actions/cache@v4
-        with:
-          path: /usr/local/lib/android/sdk
-          key: android-sdk-37-bt36-bt37-ndk28-cmake322-v1
 
       - name: Use stable CI debug keystore
         run: |
