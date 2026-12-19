@@ -1,0 +1,14 @@
+{
+  "boxVersion": 1,
+  "id": "coloros17",
+  "name": "ColorOS 17 box",
+  "uiName": "ColorOS 17 (OPPO)",
+  "androidVersion": "16",
+  "apiLevel": 36,
+  "requiredAbis": ["arm64-v8a"],
+  "payload": ["system.img", "vendor.img"],
+  "status": "needs-adapted-vrom",
+  "officialSource": "https://www.oppo.com/en/support/",
+  "notes": "Official ColorOS 17 images are dynamic-partition OEM ROMs tied to OPPO vendor HALs and are not container-ready. A box can only be built from an already adapted system/vendor pair that boots a Waydroid-style userspace.",
+  "build": "python3 rom/build_box.py boxes/coloros17.box.json <images-dir> <out.vrom>"
+}

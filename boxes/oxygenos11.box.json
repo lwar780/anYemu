@@ -1,0 +1,14 @@
+{
+  "boxVersion": 1,
+  "id": "oxygenos11",
+  "name": "OxygenOS 11 box",
+  "uiName": "OxygenOS 11 (OnePlus)",
+  "androidVersion": "11",
+  "apiLevel": 30,
+  "requiredAbis": ["arm64-v8a"],
+  "payload": ["system.img", "vendor.img"],
+  "status": "needs-adapted-vrom",
+  "officialSource": "https://www.oneplus.com/global/support",
+  "notes": "Official OxygenOS 11 packages are device-bound super images. Extract system/vendor from a compatible device dump and adapt for container boot before packaging; stock packages are not directly bootable in-app.",
+  "build": "python3 rom/build_box.py boxes/oxygenos11.box.json <images-dir> <out.vrom>"
+}

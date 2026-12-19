@@ -73,6 +73,12 @@ private val uiCatalog = listOf(
         ready = false,
     ),
     UiCatalogEntry(
+        name = "OxygenOS 11 (OnePlus)",
+        android = "Android 11 · Needs adapted .vrom",
+        note = "Official OxygenOS 11 is device-bound (dynamic partitions + OnePlus vendor HALs). Use an adapted .vrom box built from a device dump.",
+        ready = false,
+    ),
+    UiCatalogEntry(
         name = "OriginOS 6 (vivo)",
         android = "Android 16 · Needs adapted .vrom",
         note = "Stock image is not container-ready. Import an adapted .vrom.",
