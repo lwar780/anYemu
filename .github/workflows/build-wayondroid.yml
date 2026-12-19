@@ -21,6 +21,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      - name: Use stable CI debug keystore
+        run: |
+          mkdir -p ~/.android
+          cp ci/test-debug.keystore ~/.android/debug.keystore
+
       - name: Install Android SDK 37, build-tools, NDK, CMake
         run: |
           set -e
