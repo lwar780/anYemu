@@ -1,18 +1,43 @@
 <div align="center">
 
-# 🌿 Wayondroid
+# anYemu
 
-**Waydroid on Android: a second Android inside an ordinary app, without root.**
+**A second Android UI inside an ordinary app — no root, no reboot, no risk to the host ROM.**
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue.svg)](LICENSE)
 
 </div>
 
-Wayondroid boots Waydroid's LineageOS 20 (Android 13) images inside a normal
-Android app on a stock, unrooted phone. There is no VM and no kernel module:
-the guest's own `init`, `zygote`, `system_server`, SurfaceFlinger and apps
-run as the app's processes, on a userspace container runtime (**tawcroot**)
-and a userspace binder (**binderd**).
+anYemu is a ROM-first userspace runtime: it boots a real container-ready
+Android image (`.vrom` box) inside a normal app on a stock, unrooted phone.
+Nothing in the host system partition, boot chain or user data outside the
+app sandbox is modified, and uninstalling the app removes everything.
+
+**Built for phones like Xiaomi 15 (12 GB)**, arm64-only product builds are
+produced by GitHub Actions (`.github/workflows/build-wayondroid.yml`), which
+publishes a Release APK per run.
+
+## Try UI catalog
+
+The **Try UI** tab lists popular skins to try and honest quick ways to run
+them:
+
+- **LineageOS 20 (Official Waydroid arm64)** — one tap: downloads the official
+  Waydroid OTA system + vendor zips, verifies SHA-256, packs a `.vrom` and
+  imports it.
+- **ColorOS 17, One UI 8, HyperOS 3, OriginOS 6, OxygenOS 11, Pixel Material 3,
+  Nothing OS** — marked as needing an adapted container-ready `.vrom`; import
+  one from storage or build a box below.
+
+`boxes/` holds box definitions and `rom/build_box.py <box.json> <images-dir>
+<out.vrom>` packages a system/vendor image pair. A ready LineageOS box is
+published alongside the APK release process for device testing. Stock OEM
+packages are device-bound super images and are not directly bootable in-app;
+no unofficial ROM binaries are bundled.
+
+Original engine and architecture: [Wayondroid](https://github.com/yoro1836/wayondroid)
+(the guest's `init`, `zygote`, `system_server`, SurfaceFlinger and apps run as
+app processes on the **tawcroot** userspace container runtime and **binderd**).
 
 > **Status: alpha.** Developed and tested on a Galaxy S24 (Exynos 2400,
 > Android 17, arm64-only, SELinux enforcing). Other phones are untested.
