@@ -498,8 +498,15 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (is_regular_file(hw + "/gralloc.default_real.so") &&
         !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
         return false;
-    // $R/product is an absolute symlink, its files are in system/product
-    const std::string product_init = R + "/system/product/etc/init";
+    // Android <=15 images keep product content under system/product; Android
+    // 16 GSIs (NothingOS 16) have a real /product directory and a
+    // system/product -> /product symlink, which cannot be followed on the
+    // host extraction path. Pick the real directory when present.
+    struct stat product_st;
+    const std::string product_init =
+        (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode))
+            ? R + "/product/etc/init"
+            : R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
