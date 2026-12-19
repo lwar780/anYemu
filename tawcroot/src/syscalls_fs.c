@@ -341,9 +341,9 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * open; only fires when the absolute classify didn't match. */
 	if ((flags & O_DIRECTORY) == 0 && (flags & O_PATH) == 0) {
 		int kind = proc_shadow_classify_at(scratch, dirfd, path);
-		bool writable_sysctl = kind == TAWCROOT_PROC_SHADOW_KPTR_RESTRICT ||
-				       kind == TAWCROOT_PROC_SHADOW_MMAP_RND_BITS ||
-				       kind == TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT;
+		int writable_sysctl = kind == TAWCROOT_PROC_SHADOW_KPTR_RESTRICT ||
+				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_BITS ||
+				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT;
 		if (kind != TAWCROOT_PROC_SHADOW_NONE &&
 		    ((flags & O_ACCMODE) == O_RDONLY || writable_sysctl)) {
 			long shadow = tawcroot_proc_shadow_open(kind);

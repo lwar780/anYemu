@@ -3,6 +3,9 @@
 #include "../display/vinefb.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <map>
+#include <sstream>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -245,6 +248,50 @@ std::string tail_file(const std::string& path, size_t lines, size_t max_bytes = 
 
 const char* state_name(Instance::State s) { return kStateNames[(int)s]; }
 
+
+std::vector<std::string> split_words(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    std::string word;
+    while (in >> word) out.push_back(word);
+    return out;
+}
+
+// Optional ADB-controllable debug knobs under <instance>/debug/:
+//   preboot.sh     shell hook run as the app user before guest init
+//   init_cmd       guest command + args (default "/system/bin/init second_stage")
+//   tawcroot_args  extra libtawcroot flags before --
+//   extra_binds    one "-b src:dst[:ro]" spec per line
+//   env            one NAME=VALUE per line, merged into the guest env
+bool run_debug_preboot(const Layout& l, std::string* error) {
+    const std::string debug_dir = l.instance + "/debug";
+    const std::string script = debug_dir + "/preboot.sh";
+    if (!is_regular_file(script)) return true;
+    const int log = open_log(l.logs + "/preboot.log", true);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        redirect_stdio(log);
+        close_other_fds();
+        if (chdir(l.instance.c_str()) != 0) _exit(126);
+        setenv("INSTANCE", l.instance.c_str(), 1);
+        setenv("WORK", l.work.c_str(), 1);
+        setenv("ROOTFS", l.rootfs.c_str(), 1);
+        execl("/system/bin/sh", "sh", script.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+    if (log >= 0) close(log);
+    if (pid < 0) {
+        if (error) *error = std::string("preboot fork: ") + strerror(errno);
+        return false;
+    }
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return true;
+    if (error) *error = "debug/preboot.sh failed (exit " + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st)) + "), see preboot.log";
+    return false;
+}
+
 Instance::Instance(InstanceConfig cfg) : cfg_(std::move(cfg)), layout_(layout_for(cfg_.path)) {}
 
 Instance::~Instance() { teardown(); }
@@ -348,10 +395,48 @@ std::vector<std::string> Instance::guest_env() const {
 }
 
 bool Instance::launch_init(std::string* error) {
+    const std::string debug_dir = layout_.instance + "/debug";
+    if (!run_debug_preboot(layout_, error)) return false;
     std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
+    for (const auto& a : split_words(read_file(debug_dir + "/tawcroot_args").value_or(""))) argv.push_back(a);
     for (const auto& b : binds(layout_)) argv.push_back(b);
-    for (const char* a : {"--", "/system/bin/init", "second_stage"}) argv.push_back(a);
-    const auto env = guest_env();
+    if (const auto extra = read_file(debug_dir + "/extra_binds")) {
+        std::istringstream in(*extra);
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.pop_back();
+            if (line.empty() || line[0] == '#') continue;
+            argv.push_back("-b");
+            argv.push_back(line);
+        }
+    }
+    argv.push_back("--");
+    auto cmd = split_words(read_file(debug_dir + "/init_cmd").value_or(""));
+    if (cmd.empty()) cmd = {"/system/bin/init", "second_stage"};
+    for (const auto& a : cmd) argv.push_back(a);
+    auto env = guest_env();
+    if (const auto extra_env = read_file(debug_dir + "/env")) {
+        std::map<std::string, std::string> overrides;
+        std::istringstream in(*extra_env);
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            const size_t eq = line.find('=');
+            if (eq != std::string::npos && eq > 0 && line[0] != '#') overrides[line.substr(0, eq)] = line.substr(eq + 1);
+        }
+        for (auto& entry : env) {
+            const size_t eq = entry.find('=');
+            if (eq == std::string::npos) continue;
+            auto it = overrides.find(entry.substr(0, eq));
+            if (it != overrides.end()) {
+                entry = it->first + "=" + it->second;
+                it->second.clear();
+            }
+        }
+        for (const auto& [k, v] : overrides) {
+            if (!v.empty()) env.push_back(k + "=" + v);
+        }
+    }
 
     int report[2];
     if (pipe2(report, O_CLOEXEC) != 0) {
