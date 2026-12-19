@@ -47,7 +47,9 @@ struct statx;
 #define TAWCROOT_PROC_SHADOW_KPTR_RESTRICT   13  /* /proc/sys/kernel/kptr_restrict */
 #define TAWCROOT_PROC_SHADOW_MMAP_RND_BITS   14  /* /proc/sys/vm/mmap_rnd_bits */
 #define TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT 15  /* /proc/sys/vm/mmap_rnd_compat_bits */
-#define TAWCROOT_PROC_SHADOW_KIND_MAX   15
+#define TAWCROOT_PROC_SHADOW_FILESYSTEMS    16  /* /proc/filesystems */
+#define TAWCROOT_PROC_SHADOW_CMDLINE        17  /* /proc/cmdline */
+#define TAWCROOT_PROC_SHADOW_KIND_MAX   17
 int tawcroot_proc_shadow_classify(const char *path);
 
 /* Synthesize the shadow fd for a classified kind. Returns the new fd or

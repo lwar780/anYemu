@@ -393,6 +393,10 @@ int tawcroot_proc_shadow_classify(const char *path)
 		return TAWCROOT_PROC_SHADOW_MMAP_RND_BITS;
 	if (tawc_streq(path, "/proc/sys/vm/mmap_rnd_compat_bits"))
 		return TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT;
+	if (tawc_streq(path, "/proc/filesystems"))
+		return TAWCROOT_PROC_SHADOW_FILESYSTEMS;
+	if (tawc_streq(path, "/proc/cmdline"))
+		return TAWCROOT_PROC_SHADOW_CMDLINE;
 	if (tawc_streq(path, "/proc/bus/pci/devices"))
 		return TAWCROOT_PROC_SHADOW_PCI_DEVICES;
 	if (tawc_streq(path, "/proc/stat"))
@@ -756,6 +760,22 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-mmap-rnd-bits", "32", 2);
 	case TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT:
 		return memfd_from_bytes("tawcroot-mmap-rnd-compat-bits", "16", 2);
+	case TAWCROOT_PROC_SHADOW_FILESYSTEMS: {
+		static const char fs[] =
+			"nodev\tsysfs\nnodev\ttmpfs\nnodev\tbdev\nnodev\tproc\n"
+			"nodev\tcgroup\nnodev\tcgroup2\nnodev\tcpuset\nnodev\tdevtmpfs\n"
+			"nodev\tconfigfs\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tsecurityfs\n"
+			"nodev\tsockfs\nnodev\tpipefs\nnodev\tramfs\nnodev\thugetlbfs\n"
+			"nodev\tdevpts\nnodev\tmqueue\nnodev\tpstore\nnodev\tbpf\n"
+			"nodev\tselinuxfs\nnodev\tfunctionfs\nnodev\tfuse\nnodev\tfusectl\n"
+			"nodev\toverlay\n\text4\n\tf2fs\n";
+		return memfd_from_bytes("tawcroot-filesystems", fs, sizeof fs - 1);
+	}
+	case TAWCROOT_PROC_SHADOW_CMDLINE: {
+		static const char cmdline[] =
+			"androidboot.hardware=waydroid androidboot.selinux=permissive console=tty0\n";
+		return memfd_from_bytes("tawcroot-cmdline", cmdline, sizeof cmdline - 1);
+	}
 	default:
 		return TAWC_EINVAL;
 	}

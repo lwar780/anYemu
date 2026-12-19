@@ -124,6 +124,8 @@ static const struct { const char *path; int kind; } shadow_paths[] = {
 	{ "/proc/sys/kernel/kptr_restrict",  TAWCROOT_PROC_SHADOW_KPTR_RESTRICT },
 	{ "/proc/sys/vm/mmap_rnd_bits",      TAWCROOT_PROC_SHADOW_MMAP_RND_BITS },
 	{ "/proc/sys/vm/mmap_rnd_compat_bits", TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT },
+	{ "/proc/filesystems",               TAWCROOT_PROC_SHADOW_FILESYSTEMS },
+	{ "/proc/cmdline",                   TAWCROOT_PROC_SHADOW_CMDLINE },
 	{ "/proc/bus/pci/devices",           TAWCROOT_PROC_SHADOW_PCI_DEVICES },
 	{ "/proc/stat",                      TAWCROOT_PROC_SHADOW_STAT },
 	{ "/proc/version",                   TAWCROOT_PROC_SHADOW_VERSION },
