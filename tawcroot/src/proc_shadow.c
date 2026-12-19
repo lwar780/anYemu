@@ -384,6 +384,15 @@ int tawcroot_proc_shadow_classify(const char *path)
 		return TAWCROOT_PROC_SHADOW_OVERFLOWUID;
 	if (tawc_streq(path, "/proc/sys/kernel/overflowgid"))
 		return TAWCROOT_PROC_SHADOW_OVERFLOWGID;
+	/* Stock/GSI Android 13+ init treats these sysctl reads as fatal
+	 * (SetKptrRestrict / SetMmapRndBits abort init), but untrusted_app
+	 * cannot read the host's files. Report safe values. */
+	if (tawc_streq(path, "/proc/sys/kernel/kptr_restrict"))
+		return TAWCROOT_PROC_SHADOW_KPTR_RESTRICT;
+	if (tawc_streq(path, "/proc/sys/vm/mmap_rnd_bits"))
+		return TAWCROOT_PROC_SHADOW_MMAP_RND_BITS;
+	if (tawc_streq(path, "/proc/sys/vm/mmap_rnd_compat_bits"))
+		return TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT;
 	if (tawc_streq(path, "/proc/bus/pci/devices"))
 		return TAWCROOT_PROC_SHADOW_PCI_DEVICES;
 	if (tawc_streq(path, "/proc/stat"))
@@ -741,6 +750,12 @@ long tawcroot_proc_shadow_open(int kind)
 		return open_selinux_status_shadow();
 	case TAWCROOT_PROC_SHADOW_SELINUX_ENFORCE:
 		return memfd_from_bytes("tawcroot-selinux-enforce", "0", 1);
+	case TAWCROOT_PROC_SHADOW_KPTR_RESTRICT:
+		return memfd_from_bytes("tawcroot-kptr-restrict", "2\n", 2);
+	case TAWCROOT_PROC_SHADOW_MMAP_RND_BITS:
+		return memfd_from_bytes("tawcroot-mmap-rnd-bits", "32\n", 3);
+	case TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT:
+		return memfd_from_bytes("tawcroot-mmap-rnd-compat-bits", "16\n", 3);
 	default:
 		return TAWC_EINVAL;
 	}

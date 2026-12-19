@@ -44,7 +44,10 @@ struct statx;
 #define TAWCROOT_PROC_SHADOW_TCP6       10
 #define TAWCROOT_PROC_SHADOW_SELINUX_STATUS  11  /* /sys/fs/selinux/status */
 #define TAWCROOT_PROC_SHADOW_SELINUX_ENFORCE 12  /* /sys/fs/selinux/enforce */
-#define TAWCROOT_PROC_SHADOW_KIND_MAX   12
+#define TAWCROOT_PROC_SHADOW_KPTR_RESTRICT   13  /* /proc/sys/kernel/kptr_restrict */
+#define TAWCROOT_PROC_SHADOW_MMAP_RND_BITS   14  /* /proc/sys/vm/mmap_rnd_bits */
+#define TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT 15  /* /proc/sys/vm/mmap_rnd_compat_bits */
+#define TAWCROOT_PROC_SHADOW_KIND_MAX   15
 int tawcroot_proc_shadow_classify(const char *path);
 
 /* Synthesize the shadow fd for a classified kind. Returns the new fd or
