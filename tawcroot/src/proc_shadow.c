@@ -771,7 +771,7 @@ long tawcroot_proc_shadow_open(int kind)
 			"nodev\tconfigfs\nnodev\tdebugfs\nnodev\ttracefs\nnodev\tsecurityfs\n"
 			"nodev\tsockfs\nnodev\tpipefs\nnodev\tramfs\nnodev\thugetlbfs\n"
 			"nodev\tdevpts\nnodev\tmqueue\nnodev\tpstore\nnodev\tbpf\n"
-			"nodev\tselinuxfs\nnodev\tfunctionfs\nnodev\tfuse\nnodev\tfusectl\n"
+			"nodev\tfunctionfs\nnodev\tfuse\nnodev\tfusectl\n"
 			"nodev\toverlay\n\text4\n\tf2fs\n";
 		return memfd_from_bytes("tawcroot-filesystems", fs, sizeof fs - 1);
 	}

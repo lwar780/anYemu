@@ -2945,6 +2945,13 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 	const char *gpath = (const char *)(uintptr_t)args->a;
 	void       *out   = (void *)(uintptr_t)args->b;
 	if (!gpath || !out) return TAWC_EFAULT;
+	/* The guest runs SELinux-blind (permissive, no policy load). Android's
+	 * libselinux only treats SELinux as enabled if statfs("/sys/fs/selinux")
+	 * succeeds and /proc/filesystems lists selinuxfs; hide the host mount so
+	 * GSI/stock processes skip AV checks instead of discovering an empty
+	 * policy and failing every service registration with "Unknown class". */
+	if (tawc_streq(gpath, "/sys/fs/selinux") || tawc_streq(gpath, "/selinux"))
+		return TAWC_ENOENT;
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	struct fs_path t;
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath,
