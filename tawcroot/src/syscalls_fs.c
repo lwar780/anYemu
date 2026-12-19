@@ -2949,7 +2949,7 @@ static int current_is_guest_init(void)
 	long fd = TAWC_RAW(TAWC_SYS_openat, AT_FDCWD, (long)"/proc/self/comm",
 			   O_RDONLY | O_CLOEXEC, 0, 0, 0);
 	if (fd < 0) return 0;
-	long n = TAWC_RAW(TAWC_SYS_read, fd, (long)buf, sizeof buf - 1, 0, 0);
+	long n = TAWC_RAW(TAWC_SYS_read, fd, (long)buf, (long)(sizeof buf - 1), 0, 0, 0);
 	(void)TAWC_RAW(TAWC_SYS_close, fd, 0, 0, 0, 0, 0);
 	if (n < 4) return 0;
 	buf[n] = 0;
