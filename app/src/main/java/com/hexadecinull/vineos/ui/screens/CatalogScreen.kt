@@ -55,6 +55,12 @@ private val uiCatalog = listOf(
         ready = true,
     ),
     UiCatalogEntry(
+        name = "crDroid 9.38 (microG GSI)",
+        android = "Android 13 · Needs Waydroid-patched build",
+        note = "Raw crDroid GSI was tested on Xiaomi 15 and guest init segfaulted; an adapted crDroid .vrom built with Waydroid patches is required.",
+        ready = false,
+    ),
+    UiCatalogEntry(
         name = "ColorOS 17 (OPPO)",
         android = "Android 16 · Needs adapted .vrom",
         note = "Official image is not container-ready. Import a skin-ROM .vrom packaged from a Waydroid/Lineage base.",
