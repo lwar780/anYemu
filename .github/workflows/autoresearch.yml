@@ -1,0 +1,42 @@
+name: Autoresearch
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  research:
+    name: Research ROM/GSI sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Collect report
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 tools/autoresearch.py
+      - name: Publish report summary
+        run: |
+          echo '## Autoresearch report' >> "$GITHUB_STEP_SUMMARY"
+          cat research-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: autoresearch-report
+          path: |
+            research-report.md
+            research-report.json
+      - name: Publish report release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="autoresearch-${{ github.run_number }}"
+          gh release create "$TAG" research-report.md research-report.json \
+            --title "Autoresearch #${{ github.run_number }}" \
+            --notes "Automated ROM/GSI source research report ($(date -u +%Y-%m-%d))."
