@@ -82,6 +82,7 @@ jobs:
           APK=$(find app/build/outputs/apk/debug -type f -name '*.apk' | head -1)
           test -n "$APK"
           cp "$APK" Wayondroid-debug-arm64.apk
+          { sha256sum ci/test-debug.keystore; keytool -printcert -jarfile Wayondroid-debug-arm64.apk || true; } > signing.txt
 
       - uses: actions/upload-artifact@v4
         with:
