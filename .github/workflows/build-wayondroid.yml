@@ -56,7 +56,7 @@ jobs:
       - name: Report build errors
         if: failure()
         run: |
-          tail -40 build.log | while IFS= read -r line; do
+          { grep -nE "e: |error:|FAILED|What went wrong|tawcroot/build|test_|make: \*\*\*|Assertion|segmentation" build.log | tail -35; echo "--- tail ---"; tail -15 build.log; } | while IFS= read -r line; do
             line="${line//$'\r'/}"
             echo "::error::$line"
           done
