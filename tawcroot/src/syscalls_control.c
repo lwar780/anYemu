@@ -396,6 +396,14 @@ static long handle_umount(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return e == TAWC_ENOENT ? e : TAWC_EINVAL;
 }
 
+static long handle_setns_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	(void)a; (void)uc;
+	/* Namespace fds are opaque dummy fds; switching is a logical no-op. */
+	return 0;
+}
+
+
 void tawcroot_control_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_set_robust_list, handle_set_robust_list);
@@ -477,5 +485,5 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_pivot_root,      tawcroot_deny_eperm);
 	tawcroot_dispatch_install(TAWC_SYS_mount,           handle_mount);
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
-	tawcroot_dispatch_install(TAWC_SYS_setns,           tawcroot_deny_eperm);
+	tawcroot_dispatch_install(TAWC_SYS_setns,           handle_setns_fake);
 }

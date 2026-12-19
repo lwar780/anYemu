@@ -320,6 +320,14 @@ long tawcroot_namespace_proc_open(const char *path, int flags)
         if (*p++ != '/') return TAWC_ENOSYS;
     }
     TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+    /* Android 16 init keeps fds to /proc/self/ns/mnt for its bootstrap and
+     * default mount namespaces. Return an opaque dummy fd; setns is a no-op
+     * in tawcroot, and the guest only uses these fds to switch between two
+     * views that are identical here. */
+    if (tawc_streq(p, "ns/mnt") && (tawcroot_namespace.session & TAWC_NS_INIT_SESSION)) {
+        long fd = tawc_memfd_create("tawcroot-ns-mnt", (flags & O_CLOEXEC) ? 1 : 0);
+        return fd;
+    }
     /* An init session looks like a user-namespaced container: root
      * maps to the app's single id, so inits skip what needs real root. */
     int map = tawc_streq(p, "uid_map") ? 1 : tawc_streq(p, "gid_map") ? 2 :

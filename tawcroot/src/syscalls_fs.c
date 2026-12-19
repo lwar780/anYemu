@@ -981,6 +981,13 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	/* Kernel checks bufsiz first: <= 0 is EINVAL, not EFAULT. */
 	if (size <= 0) return TAWC_EINVAL;
 	if (!gpath || !buf) return TAWC_EFAULT;
+	if (tawc_streq(gpath, "/proc/self/ns/mnt") || tawc_streq(gpath, "/proc/thread-self/ns/mnt")) {
+		const char *id = "mnt:[4026531840]";
+		size_t len = sizeof("mnt:[4026531840]") - 1;
+		if (len > (size_t)size) len = (size_t)size;
+		long ce = tawc_copy_to_guest(buf, id, len);
+		return ce < 0 ? ce : (long)len;
+	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 
 	/* Phase 2e: synthesize the /proc self-magic links.
