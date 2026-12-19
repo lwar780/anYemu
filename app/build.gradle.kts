@@ -47,6 +47,15 @@ android {
     }
 
     signingConfigs {
+        create("cidbg") {
+            val ciKey = rootProject.file("ci/test-debug.keystore")
+            if (ciKey.exists()) {
+                storeFile = ciKey
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         if (hasReleaseSigning) {
             create("release") {
                 storeFile = file(keystoreProperties.getProperty("storeFile"))
@@ -71,6 +80,9 @@ android {
             }
         }
         debug {
+            if (rootProject.file("ci/test-debug.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("cidbg")
+            }
             applicationIdSuffix = ".debug"
             versionNameSuffix = "-debug"
             isDebuggable = true
