@@ -1,0 +1,19 @@
+{
+  "boxVersion": 1,
+  "id": "oneui8-a16",
+  "name": "One UI 8 box (Android 16, AxisGSI)",
+  "uiName": "One UI 8 (Android 16 GSI)",
+  "androidVersion": "16",
+  "apiLevel": 36,
+  "requiredAbis": ["arm64-v8a"],
+  "payload": ["system.img", "vendor.img"],
+  "status": "device-testing",
+  "systemSource": "https://sourceforge.net/projects/axisgsiupdates/files/oneui/OneUI8-16-a17-A175FXXS5BZE6-30072026-AxisGSI.zip",
+  "vendorSource": "https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json",
+  "research": {
+    "rss": "https://sourceforge.net/projects/axisgsiupdates/rss?path=/oneui",
+    "include": "OneUI8-16"
+  },
+  "notes": "Samsung One UI 8 community GSI port (AxisGSI) paired with official Waydroid arm64 vendor. Ported GSI, not a stock Samsung firmware.",
+  "build": "python3 rom/build_box.py boxes/oneui.box.json <images-dir> <out.vrom>"
+}

@@ -8,7 +8,7 @@ on:
       boxes:
         description: 'Box keys (space/comma separated; default all)'
         required: false
-        default: 'nothingos16 crdroid938 coloros17'
+        default: 'nothingos16 crdroid938 coloros17 oneui originos'
       publish:
         description: 'Publish .vrom parts as GitHub Release assets'
         type: choice
@@ -19,7 +19,7 @@ permissions:
   contents: write
 
 env:
-  BOXES: ${{ github.event.inputs.boxes || 'nothingos16 crdroid938 coloros17' }}
+  BOXES: ${{ github.event.inputs.boxes || 'nothingos16 crdroid938 coloros17 oneui originos' }}
 
 jobs:
   research:
