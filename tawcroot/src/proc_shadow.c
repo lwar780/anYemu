@@ -357,6 +357,13 @@ static int is_proc_self_maps(const char *path)
  * /proc/bus/pci: only the `devices` file matches. The directory itself
  * and its per-bus subdirs are not shadowed — guests that want to walk
  * them get the kernel's normal -EACCES, same as before. */
+static int tawc_ends_with(const char *s, const char *suf)
+{
+	size_t a = tawc_strlen(s), b = tawc_strlen(suf);
+	if (a < b) return 0;
+	return tawc_streq(s + a - b, suf);
+}
+
 int tawcroot_proc_shadow_classify(const char *path)
 {
 	/* selinuxfs: an app may neither read nor map these; Android's
@@ -379,6 +386,17 @@ int tawcroot_proc_shadow_classify(const char *path)
 	}
 	if (!tawc_starts_with(path, "/proc/"))
 		return TAWCROOT_PROC_SHADOW_NONE;
+	/* Android libselinux writes process attributes through /proc/self/attr/*;
+	 * in an app sandbox those writes fail with EACCES and abort init
+	 * services. Give guest processes a successful, side-effect-free
+	 * process-attribute fd (guest policy is permissive anyway). */
+	if (tawc_ends_with(path, "/attr/exec") ||
+	    tawc_ends_with(path, "/attr/fscreate") ||
+	    tawc_ends_with(path, "/attr/sockcreate") ||
+	    tawc_ends_with(path, "/attr/keycreate") ||
+	    tawc_ends_with(path, "/attr/current") ||
+	    tawc_ends_with(path, "/attr/prev"))
+		return TAWCROOT_PROC_SHADOW_PROC_ATTR;
 	long tid;
 	const char *tail = strip_proc_pid_prefix(path, &tid);
 	if (!tail) tail = path + 6;
@@ -796,6 +814,8 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-deny-unknown", "0\n", 2);
 	case TAWCROOT_PROC_SHADOW_SELINUX_REJECT_UNKNOWN:
 		return memfd_from_bytes("tawcroot-reject-unknown", "0\n", 2);
+	case TAWCROOT_PROC_SHADOW_PROC_ATTR:
+		return memfd_from_bytes("tawcroot-proc-attr", "u:r:init:s0", 12);
 	default:
 		return TAWC_EINVAL;
 	}
