@@ -469,6 +469,17 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
         bump();
         return 0;
     }
+    /* Flattened-APEX rootless guests keep /apex in the rootfs; init's
+     * early tmpfs mount over /apex would hide it before apexd can mount
+     * anything (and apexd cannot use loop devices in an app sandbox). */
+    if (!(flags & (MS_BIND | MS_MOVE | MS_REMOUNT)) && gtarget) {
+        char raw_target[64], raw_type[32];
+        if (tawc_copy_string_from_guest(raw_target, sizeof raw_target, gtarget) >= 0 &&
+            (tawc_streq(raw_target, "/apex") || tawc_streq(raw_target, "/apex/")) &&
+            gtype && tawc_copy_string_from_guest(raw_type, sizeof raw_type, gtype) >= 0 &&
+            tawc_streq(raw_type, "tmpfs"))
+            return 0;
+    }
     if (flags & MS_BIND) {
         long e = host_source(gsource, buf);
         if (!e) e = guest_target(gtarget, abs, 1);
