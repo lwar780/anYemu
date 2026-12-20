@@ -484,6 +484,7 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
     if (e) return e;
     static const char *const api[] = {
         "/proc", "/sys", "/dev", "/dev/shm", "/dev/pts", "/run", "/sys/fs/cgroup",
+        "/apex",
     };
     /* The runtime already provides these; an init mounting them again
      * gets the existing view. */
