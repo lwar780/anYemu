@@ -491,12 +491,10 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
             }
         }
     }
-    if (!(flags & (MS_BIND | MS_MOVE | MS_REMOUNT)) && gtarget) {
-        char raw_target[64], raw_type[32];
+    if (!(flags & (MS_MOVE | MS_REMOUNT)) && gtarget) {
+        char raw_target[64];
         if (tawc_copy_string_from_guest(raw_target, sizeof raw_target, gtarget) >= 0 &&
-            (tawc_streq(raw_target, "/apex") || tawc_streq(raw_target, "/apex/")) &&
-            gtype && tawc_copy_string_from_guest(raw_type, sizeof raw_type, gtype) >= 0 &&
-            tawc_streq(raw_type, "tmpfs"))
+            (tawc_streq(raw_target, "/apex") || tawc_streq(raw_target, "/apex/")))
             return 0;
     }
     if (flags & MS_BIND) {
