@@ -276,6 +276,22 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	char *path = scratch->buf[0];
 	long fe = fetch_guest_path(scratch, 0, gpath);
 	if (fe) return fe;
+	/* /proc/self/exe must open the guest executable file itself, not the
+	 * host /proc magic link that points at libtawcroot.so. bionic's
+	 * realpath() opens O_PATH, fstats the fd, readlinks
+	 * /proc/self/fd/<fd> and then requires stat(target) to match the fd's
+	 * dev/ino; the host-inode mismatch makes it fail. The dynamic linker
+	 * calls realpath("/proc/self/exe") in get_executable_info() and
+	 * falls back to the literal "/proc/self/exe" when it fails — which
+	 * matches no dir.* entry in ld.config.txt, so every /system/bin
+	 * binary ends up in the default namespace without APEX links
+	 * (keystore2: "library libandroidicu.so not found ... namespace
+	 * (default)"). */
+	if ((flags & O_NOFOLLOW) == 0 && tawcroot_is_proc_self_exe(path) &&
+	    tawcroot_guest_exe_path_len > 0 &&
+	    tawcroot_guest_exe_path_len < TAWCROOT_PATH_SCRATCH_SIZE) {
+		memcpy(path, tawcroot_guest_exe_path, tawcroot_guest_exe_path_len + 1);
+	}
 	long gamepad = tawcroot_gamepad_open(dirfd, path, flags);
 	if (gamepad != TAWC_ENOSYS) return gamepad;
 	long binder = tawcroot_binder_open(dirfd, path, flags);

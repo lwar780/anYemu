@@ -577,6 +577,12 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     for (const char* d : {"/dev/socket", "/dev/pts", "/dev/input", "/mnt/vendor", "/mnt/product", "/run/user/1000"}) {
         if (!mkdirs_or_fail(R + d, error)) return false;
     }
+    // apexd-bootstrap polls for /dev/loop-control for 20s before sighing
+    // "Failed to pre-allocate loop devices" (APEXes are flattened here,
+    // 0 packages activated). A placeholder ends the wait immediately.
+    if (!path_exists(R + "/dev/loop-control") &&
+        !write_mode(R + "/dev/loop-control", "", 0600, error))
+        return false;
     return mkdirs_or_fail(l.run + "/pulse", error);
 }
 

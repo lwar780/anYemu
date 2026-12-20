@@ -279,10 +279,14 @@ bool mkdir_p(const std::string& path) {
 
 bool copy_one_file(const std::string& src, const std::string& dst, std::string* error) {
     struct stat st;
-    if (stat(src.c_str(), &st) != 0) { if (error) *error = "overlay stat " + src + ": " + strerror(errno); return false; }
+    if (stat(src.c_str(), &st) != 0) { if (error) *error = "overlay stat " + src + ": " + strerror(errno); return false;
+    int mode = st.st_mode & 0777;
+    // init silently skips any *.rc that is group/other-writable
+    // ("Skipping insecure file"), dropping the whole override.
+    if (dst.size() >= 3 && dst.compare(dst.size() - 3, 3, ".rc") == 0) mode &= ~0022;
     const int in = open(src.c_str(), O_RDONLY | O_CLOEXEC);
     if (in < 0) { if (error) *error = "overlay open " + src + ": " + strerror(errno); return false; }
-    const int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, st.st_mode & 0777);
+    const int out = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
     if (out < 0) { close(in); if (error) *error = "overlay create " + dst + ": " + strerror(errno); return false; }
     char buf[65536];
     bool ok = true;
@@ -298,7 +302,7 @@ bool copy_one_file(const std::string& src, const std::string& dst, std::string* 
         }
         if (!ok) break;
     }
-    if (ok) fchmod(out, st.st_mode & 0777);
+    if (ok) fchmod(out, (mode_t)mode);
     close(in);
     close(out);
     if (!ok && error) *error = "overlay copy " + src + " -> " + dst + ": " + strerror(errno);
