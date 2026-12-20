@@ -7,6 +7,7 @@ on:
       - .github/workflows/cleanup-releases.yml
 
 permissions:
+  actions: write
   contents: write
 
 jobs:
@@ -16,28 +17,35 @@ jobs:
       - uses: actions/github-script@v7
         with:
           script: |
-            const keep = new Set(['build-58', 'build-57', 'build-56', 'build-55', 'build-54']);
+            const { owner, repo } = context.repo;
             const releases = await github.paginate(github.rest.repos.listReleases, {
-              owner: context.repo.owner, repo: context.repo.repo, per_page: 100,
+              owner, repo, per_page: 100,
             });
+            const builds = releases
+              .filter((r) => /^build-\d+$/.test(r.tag_name || ''))
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            const keep = new Set(builds.slice(0, 4).map((r) => r.tag_name));
+            core.info(`keeping: ${[...keep].join(', ')}`);
             let deleted = 0;
             for (const r of releases) {
               const tag = r.tag_name || '';
               if (keep.has(tag)) continue;
-              if (!/^(build|fail)-/.test(tag)) continue;
-              await github.rest.repos.deleteRelease({ owner: context.repo.owner, repo: context.repo.repo, release_id: r.id });
+              if (!/^(build|fail)-\d+$/.test(tag)) continue;
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id });
               try {
-                await github.rest.git.deleteRef({ owner: context.repo.owner, repo: context.repo.repo, ref: `tags/${tag}` });
+                await github.rest.git.deleteRef({ owner, repo, ref: `tags/${tag}` });
               } catch (e) { core.info(`tag ${tag}: ${e.message}`); }
               deleted++;
             }
             core.info(`deleted ${deleted} releases`);
             const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
-              owner: context.repo.owner, repo: context.repo.repo, per_page: 100,
+              owner, repo, per_page: 100,
             });
             let gone = 0;
             for (const a of artifacts) {
-              await github.rest.actions.deleteArtifact({ owner: context.repo.owner, repo: context.repo.repo, artifact_id: a.id });
-              gone++;
+              try {
+                await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: a.id });
+                gone++;
+              } catch (e) { core.info(`artifact ${a.id}: ${e.message}`); }
             }
             core.info(`deleted ${gone} artifacts`);

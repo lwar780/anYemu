@@ -545,6 +545,20 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             : R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
+    // Waydroid's arm64 vendor HALs link the Waydroid-patched libhidlbase
+    // (host-hwbinder support adds IBinder::isHostHwBinder and
+    // IInterface::isHostHwBinder; waydroid-patches base-patches-33
+    // system/libhwbinder/0001). System images without that patch fail to
+    // link vendor HIDL services. The vendor namespace searches
+    // /vendor/lib64 before the VNDK APEX, so a VNDK33 libhidlbase that
+    // NEEDs the shim there wins.
+    {
+        const std::string vlib = R + "/vendor/lib64";
+        if (!mkdirs_or_fail(vlib, error) ||
+            !copy_mode(o.lib_dir + "/libwaydroid_compat.so", vlib + "/libwaydroid_compat.so", 0644, error) ||
+            !copy_mode(o.lib_dir + "/libwaydroid_vndk33_hidlbase.so", vlib + "/libhidlbase.so", 0644, error))
+            return false;
+    }
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
                   !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
         return false;
