@@ -1,5 +1,6 @@
 #include "rootless_prep.h"
 #include "ext4_extract.h"
+#include "apex_flatten.h"
 #include "../utils/vine_utils.h"
 
 #include <cerrno>
@@ -14,7 +15,7 @@ namespace vine::rootless {
 
 namespace {
 
-const char* const kStampVersion = "vine-rootfs 1";
+const char* const kStampVersion = "vine-rootfs 2";
 
 bool fail(std::string* error, const std::string& what) {
     if (error) *error = what;
@@ -412,6 +413,8 @@ bool extract_rootfs(const Layout& l, std::string* error) {
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
+
+    if (!flatten_apex_files(R, l.store + "/owners", error)) return false;
 
     // Flattened APEXes, where /apex/<name> is expected
     if (DIR* d = opendir((R + "/system/apex").c_str())) {
