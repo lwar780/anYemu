@@ -386,7 +386,7 @@ int tawcroot_proc_shadow_classify(const char *path)
 	}
 	if (!tawc_starts_with(path, "/proc/"))
 		return TAWCROOT_PROC_SHADOW_NONE;
-	/* Android libselinux writes process attributes through /proc/self/attr/*;
+	/* Android libselinux writes process attributes through proc attr files;
 	 * in an app sandbox those writes fail with EACCES and abort init
 	 * services. Give guest processes a successful, side-effect-free
 	 * process-attribute fd (guest policy is permissive anyway). */
