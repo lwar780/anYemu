@@ -279,22 +279,29 @@ bool flatten_one(const std::string& rootfs, const std::string& owners,
 
 bool flatten_apex_files(const std::string& rootfs, const std::string& owners_path,
                         std::string* error) {
-    const std::string dir_path = rootfs + "/system/apex";
-    DIR* d = opendir(dir_path.c_str());
-    if (!d) return true;  // no APEX dir
-    std::vector<std::string> files;
-    while (dirent* e = readdir(d)) {
-        const std::string n = e->d_name;
-        if (n == "." || n == "..") continue;
-        if (!ends_with(n, ".apex") && !ends_with(n, ".capex")) continue;
-        files.push_back(n);
-    }
-    closedir(d);
-    for (const auto& n : files) {
-        const std::string p = dir_path + "/" + n;
-        struct stat st{};
-        if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        if (!flatten_one(rootfs, owners_path, p, n, error)) return false;
+    static const char* const kDirs[] = {
+        "/system/apex", "/system_ext/apex", "/product/apex", "/vendor/apex", "/odm/apex",
+    };
+    const std::string dest_root = rootfs + "/system/apex";
+    mkdir(dest_root.c_str(), 0755);
+    for (const char* rel : kDirs) {
+        const std::string dir_path = rootfs + rel;
+        DIR* d = opendir(dir_path.c_str());
+        if (!d) continue;
+        std::vector<std::string> files;
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            if (!ends_with(n, ".apex") && !ends_with(n, ".capex")) continue;
+            files.push_back(n);
+        }
+        closedir(d);
+        for (const auto& n : files) {
+            const std::string p = dir_path + "/" + n;
+            struct stat st{};
+            if (lstat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (!flatten_one(rootfs, owners_path, p, n, error)) return false;
+        }
     }
     return true;
 }
