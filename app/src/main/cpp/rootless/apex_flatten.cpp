@@ -30,6 +30,43 @@ uint32_t rd32(const uint8_t* p) {
 }
 
 bool parse_local_entries(const std::vector<uint8_t>& d, std::vector<ZipEntry>& out) {
+    // Prefer the central directory: APEX/CAPEX zips use data descriptors
+    // (flag bit 3), so local header sizes are zero until after the payload.
+    if (d.size() >= 22) {
+        size_t min = d.size() > 0x10000 + 22 ? d.size() - (0x10000 + 22) : 0;
+        size_t eocd = SIZE_MAX;
+        for (size_t i = d.size() - 22; i + 1 > min; i--) {
+            if (rd32(&d[i]) == 0x06054b50u) { eocd = i; break; }
+            if (i == 0) break;
+        }
+        if (eocd != SIZE_MAX) {
+            uint32_t cd_off = rd32(&d[eocd + 16]);
+            uint16_t count = rd16(&d[eocd + 10]);
+            size_t p = cd_off;
+            for (uint16_t k = 0; k < count && p + 46 <= d.size(); k++) {
+                if (rd32(&d[p]) != 0x02014b50u) break;
+                ZipEntry e;
+                e.method = rd16(&d[p + 10]);
+                e.csize = rd32(&d[p + 20]);
+                e.usize = rd32(&d[p + 24]);
+                uint16_t nlen = rd16(&d[p + 28]);
+                uint16_t elen = rd16(&d[p + 30]);
+                uint16_t clen = rd16(&d[p + 32]);
+                uint32_t loc = rd32(&d[p + 42]);
+                if (p + 46 + nlen > d.size()) break;
+                e.name.assign(reinterpret_cast<const char*>(&d[p + 46]), nlen);
+                if (loc + 30 > d.size()) break;
+                uint16_t lnlen = rd16(&d[loc + 26]);
+                uint16_t lelen = rd16(&d[loc + 28]);
+                size_t data_at = size_t(loc) + 30 + lnlen + lelen;
+                if (data_at + e.csize > d.size()) break;
+                e.data_off = data_at;
+                out.push_back(e);
+                p = p + 46 + nlen + elen + clen;
+            }
+            if (!out.empty()) return true;
+        }
+    }
     size_t p = 0;
     while (p + 30 <= d.size()) {
         if (rd32(&d[p]) != 0x04034b50u) break;
