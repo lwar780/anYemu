@@ -279,7 +279,7 @@ bool mkdir_p(const std::string& path) {
 
 bool copy_one_file(const std::string& src, const std::string& dst, std::string* error) {
     struct stat st;
-    if (stat(src.c_str(), &st) != 0) { if (error) *error = "overlay stat " + src + ": " + strerror(errno); return false;
+    if (stat(src.c_str(), &st) != 0) { if (error) *error = "overlay stat " + src + ": " + strerror(errno); return false; }
     int mode = st.st_mode & 0777;
     // init silently skips any *.rc that is group/other-writable
     // ("Skipping insecure file"), dropping the whole override.
