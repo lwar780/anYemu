@@ -212,13 +212,9 @@ bool flatten_one(const std::string& rootfs, const std::string& owners,
         }()) {
         if (read_entry(raw, *me, manifest)) pkg = manifest_name(manifest);
     }
-    if (ends_with(base, ".capex")) {
-        const ZipEntry* orig = nullptr;
-        for (auto& e : entries) if (e.name == "original_apex") orig = &e;
-        if (!orig) {
-            if (error) *error = "capex has no original_apex: " + file_path;
-            return false;
-        }
+    const ZipEntry* orig = nullptr;
+    for (auto& e : entries) if (e.name == "original_apex") orig = &e;
+    if (orig) {
         if (!read_entry(raw, *orig, payload_zip)) {
             if (error) *error = "cannot inflate original_apex in " + file_path;
             return false;
