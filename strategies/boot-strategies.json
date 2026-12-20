@@ -1,0 +1,98 @@
+{
+  "version": 1,
+  "description": "Known boot failure signatures for anYemu rootless GSI boxes and the runtime/build action to try for each.",
+  "strategies": [
+    {
+      "id": "android16_product_layout",
+      "description": "Android 16 GSIs expect /product as a real directory with system/product -> /product.",
+      "match": [
+        "Read-only file system.*product",
+        "Failed to create.*?/product",
+        "symlink.*product.*(Operation not permitted|Permission denied)"
+      ],
+      "action": {
+        "type": "append_preboot",
+        "script": "if [ -d \"$ROOTFS/system/product\" ] && [ ! -e \"$ROOTFS/product\" ]; then mv \"$ROOTFS/system/product\" \"$ROOTFS/product\" && ln -s /product \"$ROOTFS/system/product\"; fi\n"
+      }
+    },
+    {
+      "id": "disable_apex_updatable",
+      "description": "Avoid Android 16 init's updatable-APEX mount namespace requirement.",
+      "match": [
+        "SetupMountNamespaces failed",
+        "Cannot open fd for current mount namespace",
+        "Cannot switch back to bootstrap mount namespace"
+      ],
+      "action": {
+        "type": "append_preboot",
+        "script": "for f in \"$ROOTFS/system/build.prop\" \"$ROOTFS/product/etc/build.prop\" \"$ROOTFS/system/etc/prop.default\"; do [ -f \"$f\" ] && grep -q '^ro.apex.updatable=' \"$f\" || echo 'ro.apex.updatable=false' >> \"$f\"; done\n"
+      }
+    },
+    {
+      "id": "selinux_unknown_class",
+      "description": "Guest libselinux cannot resolve classes from the stripped policy (Unknown class ...).",
+      "match": [
+        "Unknown class (property_service|service_manager|file|process)",
+        "Unknown permission .* for class"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "commit": "2eb9cbf",
+        "hint": "Keep guest init on selinuxfs; shadow deny_unknown/reject_unknown=0 in tawcroot (build-36+); unknown classes then return allowed for permissive guest."
+      }
+    },
+    {
+      "id": "proc_attr_setexeccon_denied",
+      "description": "Guest init cannot write /proc/*/attr/exec inside the app sandbox.",
+      "match": [
+        "Could not set execcon for '[^']+'",
+        "cannot setexeccon\\('[^']+'\\)",
+        "setexeccon.*Permission denied"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "commit": "893895a",
+        "hint": "tawcroot shadows /proc/*/attr/{exec,fscreate,sockcreate,keycreate,current,prev} with a successful memfd."
+      }
+    },
+    {
+      "id": "mount_namespace_emulation",
+      "description": "Android 16 init calls setns/nsfd; app sandbox cannot use the host mount namespace directly.",
+      "match": [
+        "SetupMountNamespaces failed",
+        "Cannot open fd for current mount namespace",
+        "Cannot switch back to bootstrap mount namespace"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "commit": "433de52",
+        "hint": "tawcroot emulates /proc/self/ns/mnt open/readlink and makes setns a logical no-op."
+      }
+    },
+    {
+      "id": "android16_apex_prop",
+      "description": "Set ro.apex.updatable=false for Android 16 GSIs.",
+      "match": [
+        "apex.*(Operation not permitted|Permission denied)",
+        "apexd.*failed",
+        "Cannot open.*apex"
+      ],
+      "action": {
+        "type": "append_preboot",
+        "script": "for f in \"$ROOTFS/system/build.prop\" \"$ROOTFS/product/etc/build.prop\" \"$ROOTFS/system/etc/prop.default\"; do [ -f \"$f\" ] && grep -q '^ro.apex.updatable=' \"$f\" || echo 'ro.apex.updatable=false' >> \"$f\"; done\n"
+      }
+    },
+    {
+      "id": "waydroid_vendor_paths",
+      "description": "Legacy Waydroid-style path aliases for guests that expect /vendor and /system_ext at root.",
+      "match": [
+        "No such file or directory.*(/vendor|/system_ext|/odm)",
+        "Failed to find.*(vendor|system_ext).*path"
+      ],
+      "action": {
+        "type": "append_preboot",
+        "script": "for d in vendor system_ext odm product; do [ -e \"$ROOTFS/$d\" ] || { [ -d \"$ROOTFS/system/$d\" ] && ln -s \"/system/$d\" \"$ROOTFS/$d\" || true; }; done\n"
+      }
+    }
+  ]
+}
