@@ -524,7 +524,10 @@ static long unshare_namespace(const tawcroot_syscall_args *a, ucontext_t *uc)
     if (flags & CLONE_NEWNS) flags |= CLONE_FS;
     long result = (flags & CLONE_FS) ? TAWC_RAW(TAWC_SYS_unshare, CLONE_FS, 0, 0, 0, 0, 0) : 0;
     if (!result && (flags & CLONE_FS)) tawcroot_fs_detach();
-    if (!result && (flags & CLONE_NEWNS)) result = tawcroot_mounts_unshare();
+    /* Guest init uses unshare(CLONE_NEWNS) to split bootstrap/default views,
+     * but ns/mnt fds are synthetic and setns is a no-op: creating a new table
+     * would strand init and its services in different views. Keep one view. */
+    if (!result && (flags & CLONE_NEWNS) && !init) result = tawcroot_mounts_unshare();
     if (!result && (flags & CLONE_NEWUSER)) result = new_user();
     return result;
 }

@@ -2948,33 +2948,25 @@ struct tawc_statfs64 {
 };
 #define TAWC_ST_RDONLY 0x0001
 
-static int current_is_guest_init(void)
-{
-	char buf[8];
-	long fd = TAWC_RAW(TAWC_SYS_openat, AT_FDCWD, (long)"/proc/self/comm",
-			   O_RDONLY | O_CLOEXEC, 0, 0, 0);
-	if (fd < 0) return 0;
-	long n = TAWC_RAW(TAWC_SYS_read, fd, (long)buf, (long)(sizeof buf - 1), 0, 0, 0);
-	(void)TAWC_RAW(TAWC_SYS_close, fd, 0, 0, 0, 0, 0);
-	if (n < 4) return 0;
-	buf[n] = 0;
-	return buf[0] == 'i' && buf[1] == 'n' && buf[2] == 'i' && buf[3] == 't';
-}
-
 static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
 	const char *gpath = (const char *)(uintptr_t)args->a;
 	void       *out   = (void *)(uintptr_t)args->b;
 	if (!gpath || !out) return TAWC_EFAULT;
-	/* The guest runs SELinux-blind (permissive, no policy load). Android's
-	 * libselinux only treats SELinux as enabled if statfs("/sys/fs/selinux")
-	 * succeeds and /proc/filesystems lists selinuxfs; hide the host mount so
-	 * GSI/stock processes skip AV checks instead of discovering an empty
-	 * policy and failing every service registration with "Unknown class". */
-	if ((tawc_streq(gpath, "/sys/fs/selinux") || tawc_streq(gpath, "/selinux")) &&
-	    !current_is_guest_init())
-		return TAWC_ENOENT;
+	/* libselinux resolves selinux_mnt with statfs(); if this fails,
+	 * selinux_status_open() returns -1 and servicemanager aborts. Present a
+	 * synthetic permissive selinuxfs: the proc_shadow layer serves
+	 * /sys/fs/selinux/{status,enforce,policy,class,create} consistently. */
+	if (tawc_streq(gpath, "/sys/fs/selinux") || tawc_streq(gpath, "/selinux")) {
+		struct tawc_statfs64 local = {0};
+		local.f_type = 0xf97cff8c; /* SELINUX_MAGIC */
+		local.f_bsize = 4096;
+		local.f_namelen = 255;
+		local.f_frsize = 4096;
+		long ce = tawc_copy_to_guest(out, &local, sizeof local);
+		return ce < 0 ? ce : 0;
+	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 	struct fs_path t;
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath,

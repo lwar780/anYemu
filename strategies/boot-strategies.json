@@ -93,6 +93,44 @@
         "type": "append_preboot",
         "script": "for d in vendor system_ext odm product; do [ -e \"$ROOTFS/$d\" ] || { [ -d \"$ROOTFS/system/$d\" ] && ln -s \"/system/$d\" \"$ROOTFS/$d\" || true; }; done\n"
       }
+    },
+    {
+      "id": "servicemanager_selinux_status",
+      "description": "servicemanager aborts because libselinux selinux_status_open() fails (selinux_mnt NULL or status mmap).",
+      "match": [
+        "Check failed: selinux_status_open\\(true\\)",
+        "selinux_status_open.*failed"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "hint": "Provide a valid synthetic selinuxfs statfs and the /sys/fs/selinux/status shadow page."
+      }
+    },
+    {
+      "id": "vold_cryptfs_hw_missing",
+      "description": "vold fails to link because OEM libcryptfs_hw.so needs a QTI vendor HAL missing from the generic Waydroid vendor.",
+      "match": [
+        "libcryptfs_hw\\.so.*not found",
+        "vendor\\.qti\\.hardware\\.cryptfshw@1\\.0\\.so",
+        "Service 'vold'.*exited with status 1",
+        "reboot,vold-failed"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "hint": "rootless_prep replaces system_ext/lib64/libcryptfs_hw.so with the SONAME-matched libvine_cryptfs_stub when present."
+      }
+    },
+    {
+      "id": "linker_missing_partition_libs",
+      "description": "Services cannot resolve system_ext/APEX libraries because the guest mount namespace/config diverged (bootstrap vs default).",
+      "match": [
+        "CANNOT LINK EXECUTABLE.*library \\\"(libntf|libnativeloader|libandroidicu|libstatspull|libmedia_codecserviceregistrant)\\.so\\\" not found",
+        "CANNOT LINK EXECUTABLE.*system_ext"
+      ],
+      "action": {
+        "type": "requires_build_fix",
+        "hint": "tawcroot keeps one guest mount view (no unshare(CLONE_NEWNS) table split); early mounts are visible to every service."
+      }
     }
   ]
 }

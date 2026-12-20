@@ -100,9 +100,16 @@ def fetch_device_logs(serial, package, instance):
     base = f"files/instances/{instance}"
     files = {
         "kmsg": f"{base}/rootless/rootfs/dev/kmsg",
+        "last_kmsg.log": f"{base}/rootless/logs/last_kmsg.log",
         "init.log": f"{base}/rootless/logs/init.log",
         "preboot.log": f"{base}/rootless/logs/preboot.log",
         "prepare.log": f"{base}/rootless/logs/prepare.log",
+        "boot_logcat.log": f"{base}/rootless/data/boot_logcat.log",
+        "last_logcat.log": f"{base}/rootless/data/last_logcat.log",
+        "boot_props.txt": f"{base}/rootless/data/boot_props.txt",
+        "boot_ps.txt": f"{base}/rootless/data/boot_ps.txt",
+        "boot_probe.log": f"{base}/rootless/data/boot_probe.log",
+        "vold.log": f"{base}/rootless/data/vold.log",
     }
     texts = {}
     for name, path in files.items():

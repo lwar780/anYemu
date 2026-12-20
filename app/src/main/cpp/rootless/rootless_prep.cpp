@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -15,7 +16,7 @@ namespace vine::rootless {
 
 namespace {
 
-const char* const kStampVersion = "vine-rootfs 2";
+const char* const kStampVersion = "vine-rootfs 3";
 
 bool fail(std::string* error, const std::string& what) {
     if (error) *error = what;
@@ -110,6 +111,21 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "    disabled\n"
         "    oneshot\n"
         "    override\n"
+        "\n"
+        // One-boot diagnostics: capture the logcat ring even when a boot
+        // hangs or crashes; on shutdown capture again before exit.
+        "service vine_logcat /system/bin/sh -c \"sleep 12; /system/bin/logcat -d -b all > /data/boot_logcat.log 2>&1; /system/bin/getprop > /data/boot_props.txt 2>&1; /system/bin/ps -A > /data/boot_ps.txt 2>&1\"\n"
+        "    class core\n"
+        "    oneshot\n"
+        "    disabled\n"
+        "    user root\n"
+        "    group root\n"
+        "\n"
+        "on early-fs\n"
+        "    start vine_logcat\n"
+        "\n"
+        "on shutdown\n"
+        "    exec - root root -- /system/bin/sh -c \"/system/bin/logcat -d -b all > /data/last_logcat.log 2>&1\"\n"
         "\n"
         // llvmpipe rasterizes in the drawing thread: with its own
         // rasterizer threads, now and then one runs a shader whose JIT
@@ -449,6 +465,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!remove_if_exists(l.store + "/" + n, error)) return false;
     }
     unlink((l.run + "/boot_completed").c_str());
+    if (const auto prev = read_file(R + "/dev/kmsg"); prev && !prev->empty())
+        (void)write_file(l.logs + "/last_kmsg.log", *prev);
     if (!write_file(R + "/dev/kmsg", "")) return fail(error, "could not create /dev/kmsg");
 
     // A host without AArch32 can't run the ROM's 32-bit ABIs: present it
@@ -481,6 +499,13 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         !drop_vendor_hals(R, {"android.hardware.media.omx"}, error))
         return false;
     if (!copy_mode(o.lib_dir + "/libvine_lmkd.so", R + "/system/bin/vine_lmkd", 0755, error)) return false;
+    // OEM vold links libcryptfs_hw.so, which in NothingOS pulls a QTI vendor
+    // HAL absent from Waydroid's generic vendor; vold imports no symbols from
+    // it and rootless storage uses the FUSE shim, so replace it with a stub.
+    const std::string cryptfs_hw = R + "/system_ext/lib64/libcryptfs_hw.so";
+    if (is_regular_file(cryptfs_hw) &&
+        !copy_mode(o.lib_dir + "/libvine_cryptfs_stub.so", cryptfs_hw, 0644, error))
+        return false;
     // vold mounts emulated storage only through FUSE: the shim fakes that
     // part over the binds vine-rootless.rc makes
     const std::string vold_rc = R + "/system/etc/init/vold.rc";
