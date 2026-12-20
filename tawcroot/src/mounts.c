@@ -473,14 +473,18 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
      * early tmpfs mount over /apex would hide it before apexd can mount
      * anything (and apexd cannot use loop devices in an app sandbox). */
     if (gtarget && tawcroot_rootfs_fd >= 0) {
-        char dt[64]; long de = tawc_copy_string_from_guest(dt, sizeof dt, gtarget);
+        char dt[64], dty[32]; long de = tawc_copy_string_from_guest(dt, sizeof dt, gtarget);
         if (de >= 0) {
+            dty[0] = 0;
+            if (gtype) (void)tawc_copy_string_from_guest(dty, sizeof dty, gtype);
             long dfd = TAWC_RAW(TAWC_SYS_openat, tawcroot_rootfs_fd, (long)"data/mount-debug.log",
                                 O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600, 0, 0);
             if (dfd >= 0) {
-                char line[128]; size_t n = 0;
+                char line[160]; size_t n = 0;
                 const char *pre = "mount target="; while (*pre && n < sizeof line - 2) line[n++] = *pre++;
-                for (size_t i = 0; dt[i] && n < sizeof line - 3; ++i) line[n++] = dt[i];
+                for (size_t i = 0; dt[i] && n < sizeof line - 20; ++i) line[n++] = dt[i];
+                pre = " type="; while (*pre && n < sizeof line - 2) line[n++] = *pre++;
+                for (size_t i = 0; dty[i] && n < sizeof line - 3; ++i) line[n++] = dty[i];
                 line[n++] = '\n';
                 (void)TAWC_RAW(TAWC_SYS_write, dfd, (long)line, (long)n, 0, 0, 0);
                 (void)TAWC_RAW(TAWC_SYS_close, dfd, 0, 0, 0, 0, 0);
