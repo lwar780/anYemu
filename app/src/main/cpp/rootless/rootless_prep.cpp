@@ -451,6 +451,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, l.instance + "/shared"}) {
         if (!mkdirs_or_fail(dir, error)) return false;
     }
+    if (!mkdirs_or_fail(R + "/system/etc/selinux/perms_shadow", error)) return false;
 
     // The previous boot's runtime state: the guest's /dev, tawcroot's
     // per-session store files (the ownership table stays), the boot signal

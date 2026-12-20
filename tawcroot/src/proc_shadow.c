@@ -841,8 +841,16 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-proc-attr", "u:r:init:s0", 12);
 	case TAWCROOT_PROC_SHADOW_SELINUX_CLASS_INDEX:
 		return memfd_from_bytes("tawcroot-selinux-class-index", "1\n", 2);
-	case TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS:
+	case TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS: {
+		/* libselinux string_to_security_class() opendir()s this path.
+		 * An empty real directory gives it "." and ".." and lets the
+		 * class index resolve; unknown perms then fall through to
+		 * security_deny_unknown()==0. */
+		long fd = tawc_openat(tawcroot_rootfs_fd, "system/etc/selinux/perms_shadow",
+				      O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+		if (fd >= 0) return fd;
 		return memfd_from_bytes("tawcroot-selinux-class-perms", "", 0);
+	}
 	case TAWCROOT_PROC_SHADOW_SELINUX_CREATE: {
 		int sv[2];
 		long rv = TAWC_RAW(__NR_socketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0,

@@ -339,23 +339,29 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * "self/maps", ...) or openat(proc_dir_fd, "sys/kernel/overflowuid",
 	 * ...). One extra readlinkat per non-AT_FDCWD relative O_RDONLY-ish
 	 * open; only fires when the absolute classify didn't match. */
-	if ((flags & O_DIRECTORY) == 0 && (flags & O_PATH) == 0) {
+	if ((flags & O_PATH) == 0) {
 		int kind = proc_shadow_classify_at(scratch, dirfd, path);
-		int writable_shadow = kind == TAWCROOT_PROC_SHADOW_KPTR_RESTRICT ||
-				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_BITS ||
-				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT ||
-				      kind == TAWCROOT_PROC_SHADOW_PROC_ATTR ||
-				      kind == TAWCROOT_PROC_SHADOW_SELINUX_CREATE;
-		if (kind != TAWCROOT_PROC_SHADOW_NONE &&
-		    ((flags & O_ACCMODE) == O_RDONLY || writable_shadow)) {
-			long shadow = tawcroot_proc_shadow_open(kind);
-			/* The shadow memfds are created MFD_CLOEXEC.
-			 * If the guest didn't ask for O_CLOEXEC, clear
-			 * FD_CLOEXEC so the fd survives the guest's next
-			 * exec like a real /proc file would. */
-			if (shadow >= 0 && (flags & O_CLOEXEC) == 0)
-				(void)tawc_fcntl((int)shadow, F_SETFD, 0);
-			return shadow;
+		if (kind == TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS &&
+		    (flags & O_DIRECTORY) != 0) {
+			return tawcroot_proc_shadow_open(kind);
+		}
+		if ((flags & O_DIRECTORY) == 0) {
+			int writable_shadow = kind == TAWCROOT_PROC_SHADOW_KPTR_RESTRICT ||
+					      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_BITS ||
+					      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT ||
+					      kind == TAWCROOT_PROC_SHADOW_PROC_ATTR ||
+					      kind == TAWCROOT_PROC_SHADOW_SELINUX_CREATE;
+			if (kind != TAWCROOT_PROC_SHADOW_NONE &&
+			    ((flags & O_ACCMODE) == O_RDONLY || writable_shadow)) {
+				long shadow = tawcroot_proc_shadow_open(kind);
+				/* The shadow memfds are created MFD_CLOEXEC.
+				 * If the guest didn't ask for O_CLOEXEC, clear
+				 * FD_CLOEXEC so the fd survives the guest's next
+				 * exec like a real /proc file would. */
+				if (shadow >= 0 && (flags & O_CLOEXEC) == 0)
+					(void)tawc_fcntl((int)shadow, F_SETFD, 0);
+				return shadow;
+			}
 		}
 	}
 
