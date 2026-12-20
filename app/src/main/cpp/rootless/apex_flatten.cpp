@@ -254,7 +254,7 @@ bool flatten_one(const std::string& rootfs, const std::string& owners,
         return false;
     }
     const std::string tmp = rootfs + "/apex/.apex-payload.tmp";
-    const std::string dest = rootfs + "/system/apex/" + pkg;
+    const std::string dest = rootfs + "/apex/" + pkg;
     if (!write_file(tmp, image)) {
         if (error) *error = "cannot write temp apex payload for " + file_path;
         return false;
@@ -282,7 +282,7 @@ bool flatten_apex_files(const std::string& rootfs, const std::string& owners_pat
     static const char* const kDirs[] = {
         "/system/apex", "/system_ext/apex", "/product/apex", "/vendor/apex", "/odm/apex",
     };
-    const std::string dest_root = rootfs + "/system/apex";
+    const std::string dest_root = rootfs + "/apex";
     mkdir(dest_root.c_str(), 0755);
     for (const char* rel : kDirs) {
         const std::string dir_path = rootfs + rel;
