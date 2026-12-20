@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <asm/unistd.h>
 
 #include <sys/stat.h>
 
@@ -364,12 +365,34 @@ static int tawc_ends_with(const char *s, const char *suf)
 	return tawc_streq(s + a - b, suf);
 }
 
+static int tawc_has_substr(const char *s, const char *needle)
+{
+	size_t n = tawc_strlen(needle);
+	if (!n) return 1;
+	for (; *s; s++) {
+		size_t i = 0;
+		while (i < n && s[i] == needle[i]) i++;
+		if (i == n) return 1;
+	}
+	return 0;
+}
+
 int tawcroot_proc_shadow_classify(const char *path)
 {
 	/* selinuxfs: an app may neither read nor map these; Android's
 	 * userspace (installd, libselinux's status page) gives up without
 	 * them. The guest's policy is enforced by nothing, so: permissive. */
 	if (tawc_starts_with(path, "/sys/fs/selinux/")) {
+		if (tawc_starts_with(path, "/sys/fs/selinux/class/")) {
+			if (tawc_ends_with(path, "/index"))
+				return TAWCROOT_PROC_SHADOW_SELINUX_CLASS_INDEX;
+			if (tawc_ends_with(path, "/perms") ||
+			    tawc_has_substr(path, "/perms/"))
+				return TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS;
+			return TAWCROOT_PROC_SHADOW_NONE;
+		}
+		if (tawc_streq(path, "/sys/fs/selinux/create"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_CREATE;
 		if (tawc_streq(path + 16, "status"))
 			return TAWCROOT_PROC_SHADOW_SELINUX_STATUS;
 		if (tawc_streq(path + 16, "enforce"))
@@ -816,6 +839,21 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-reject-unknown", "0\n", 2);
 	case TAWCROOT_PROC_SHADOW_PROC_ATTR:
 		return memfd_from_bytes("tawcroot-proc-attr", "u:r:init:s0", 12);
+	case TAWCROOT_PROC_SHADOW_SELINUX_CLASS_INDEX:
+		return memfd_from_bytes("tawcroot-selinux-class-index", "1\n", 2);
+	case TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS:
+		return memfd_from_bytes("tawcroot-selinux-class-perms", "", 0);
+	case TAWCROOT_PROC_SHADOW_SELINUX_CREATE: {
+		int sv[2];
+		long rv = TAWC_RAW(__NR_socketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0,
+				   (long)sv, 0, 0);
+		if (rv != 0) return rv;
+		const char ctx[] = "u:r:init:s0";
+		(void)TAWC_RAW(TAWC_SYS_write, sv[1], (long)ctx, (long)(sizeof ctx - 1), 0, 0, 0);
+		/* Keep sv[1] open so guest writes to sv[0] succeed; guest reads
+		 * the preloaded context. Kernel selinuxfs is write-then-read RPC. */
+		return sv[0];
+	}
 	default:
 		return TAWC_EINVAL;
 	}

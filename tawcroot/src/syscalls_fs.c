@@ -344,7 +344,8 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		int writable_shadow = kind == TAWCROOT_PROC_SHADOW_KPTR_RESTRICT ||
 				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_BITS ||
 				      kind == TAWCROOT_PROC_SHADOW_MMAP_RND_COMPAT ||
-				      kind == TAWCROOT_PROC_SHADOW_PROC_ATTR;
+				      kind == TAWCROOT_PROC_SHADOW_PROC_ATTR ||
+				      kind == TAWCROOT_PROC_SHADOW_SELINUX_CREATE;
 		if (kind != TAWCROOT_PROC_SHADOW_NONE &&
 		    ((flags & O_ACCMODE) == O_RDONLY || writable_shadow)) {
 			long shadow = tawcroot_proc_shadow_open(kind);

@@ -54,7 +54,10 @@ struct statx;
 #define TAWCROOT_PROC_SHADOW_SELINUX_DENY_UNKNOWN   20 /* /sys/fs/selinux/deny_unknown */
 #define TAWCROOT_PROC_SHADOW_SELINUX_REJECT_UNKNOWN 21 /* /sys/fs/selinux/reject_unknown */
 #define TAWCROOT_PROC_SHADOW_PROC_ATTR      22  /* /proc attr files */
-#define TAWCROOT_PROC_SHADOW_KIND_MAX   22
+#define TAWCROOT_PROC_SHADOW_SELINUX_CLASS_INDEX 23 /* /sys/fs/selinux/class/<name>/index */
+#define TAWCROOT_PROC_SHADOW_SELINUX_CLASS_PERMS 24 /* /sys/fs/selinux/class/<name>/perms* */
+#define TAWCROOT_PROC_SHADOW_SELINUX_CREATE 25 /* /sys/fs/selinux/create */
+#define TAWCROOT_PROC_SHADOW_KIND_MAX   25
 int tawcroot_proc_shadow_classify(const char *path);
 
 /* Synthesize the shadow fd for a classified kind. Returns the new fd or
