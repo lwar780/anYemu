@@ -3,6 +3,11 @@ name: GSI Factory
 on:
   schedule:
     - cron: '0 0 * * *'
+  push:
+    paths:
+      - 'boxes/**'
+      - 'tools/gsi_factory.py'
+      - '.github/workflows/gsi-factory.yml'
   workflow_dispatch:
     inputs:
       boxes:
