@@ -504,8 +504,15 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // HAL absent from Waydroid's generic vendor; vold imports no symbols from
     // it and rootless storage uses the FUSE shim, so replace it with a stub.
     const std::string cryptfs_hw = R + "/system_ext/lib64/libcryptfs_hw.so";
+    const std::string cryptfs_stub = o.lib_dir + "/libcryptfs_hw.so";
+    if (!mkdirs_or_fail(R + "/system/lib64", error)) return false;
     if (is_regular_file(cryptfs_hw) &&
-        !copy_mode(o.lib_dir + "/libvine_cryptfs_stub.so", cryptfs_hw, 0644, error))
+        !copy_mode(cryptfs_stub, cryptfs_hw, 0644, error))
+        return false;
+    // Also expose it on the default /system/lib64 search path: with a
+    // half-initialised /linkerconfig the guest linker can miss /system_ext.
+    if (is_regular_file(cryptfs_stub) &&
+        !copy_mode(cryptfs_stub, R + "/system/lib64/libcryptfs_hw.so", 0644, error))
         return false;
     // vold mounts emulated storage only through FUSE: the shim fakes that
     // part over the binds vine-rootless.rc makes

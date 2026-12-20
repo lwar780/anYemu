@@ -129,7 +129,8 @@ target_link_options(vine_vold_shim PRIVATE -Wl,-z,max-page-size=16384)
 
 # Replaces OEM libcryptfs_hw.so when its QTI vendor dependency is absent
 add_library(vine_cryptfs_stub SHARED rootless/vold_cryptfs_stub.c)
-target_link_options(vine_cryptfs_stub PRIVATE -Wl,-soname,libcryptfs_hw.so -Wl,-z,max-page-size=16384)
+set_target_properties(vine_cryptfs_stub PROPERTIES OUTPUT_NAME "cryptfs_hw")
+target_link_options(vine_cryptfs_stub PRIVATE -Wl,-z,max-page-size=16384)
 
 foreach(tool vine_wl vine_lmkd vine_pulse vine_hal_service)
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
