@@ -127,6 +127,16 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "on shutdown\n"
         "    exec - root root -- /system/bin/sh -c \"/system/bin/logcat -d -b all > /data/last_logcat.log 2>&1\"\n"
         "\n"
+        // Continuous logcat: the one-shot capture above runs too late for
+        // boots that die within the first few seconds.
+        "service vine_live_logcat /system/bin/sh -c \"/system/bin/logcat -b all -v time -f /data/vine_live_logcat.log\"\n"
+        "    class core\n"
+        "    user root\n"
+        "    group root\n"
+        "\n"
+        "on early-fs\n"
+        "    start vine_live_logcat\n"
+        "\n"
         // llvmpipe rasterizes in the drawing thread: with its own
         // rasterizer threads, now and then one runs a shader whose JIT
         // code was already released (SEGV_ACCERR in llvmpipe-N), which
@@ -427,6 +437,75 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     return write_file_atomic(stamp_path, stamp) || fail(error, "could not write " + stamp_path);
 }
 
+// init turns a failed `reboot_on_failure` service into an immediate system
+// power-off; under tawcroot reboot() is ENOSYS and init then loops on
+// InitFatalReboot. Remove the option from every rc init parses so a
+// service that cannot work here (bpfloader: no eBPF, exits 23) fails
+// without killing the boot.
+bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return true;
+    bool ok = true;
+    while (ok && dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        const std::string p = dir + "/" + n;
+        struct stat st{};
+        if (lstat(p.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            ok = strip_reboot_on_failure_dir(p, error);
+            continue;
+        }
+        if (!S_ISREG(st.st_mode) || p.size() < 3 || p.compare(p.size() - 3, 3, ".rc") != 0) continue;
+        const auto text = read_file(p);
+        if (!text || text->find("reboot_on_failure") == std::string::npos) continue;
+        std::string out;
+        out.reserve(text->size());
+        size_t pos = 0;
+        while (pos < text->size()) {
+            const size_t nl = text->find('\n', pos);
+            const size_t len = nl == std::string::npos ? text->size() - pos : nl - pos;
+            const std::string line = text->substr(pos, len);
+            const size_t first = line.find_first_not_of(" \t");
+            const bool drop = first != std::string::npos &&
+                              line.compare(first, 18, "reboot_on_failure") == 0 &&
+                              (line.size() == first + 18 || line[first + 18] == ' ' ||
+                               line[first + 18] == '\t' || line[first + 18] == '\r');
+            if (!drop) {
+                out += line;
+                if (nl != std::string::npos) out += '\n';
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        const mode_t mode = st.st_mode & 0777;
+        if (!write_file_atomic(p, out, mode) || chmod(p.c_str(), mode) != 0) {
+            ok = fail_errno(error, "rewrite " + p);
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+bool strip_reboot_on_failure(const std::string& R, std::string* error) {
+    for (const char* d : {"/system/etc/init", "/system_ext/etc/init", "/product/etc/init",
+                          "/vendor/etc/init", "/odm/etc/init"}) {
+        if (!strip_reboot_on_failure_dir(R + d, error)) return false;
+    }
+    // APEX rc files are parsed after the directories above and carry override
+    if (DIR* d = opendir((R + "/apex").c_str())) {
+        bool ok = true;
+        while (ok && dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n == "." || n == "..") continue;
+            ok = strip_reboot_on_failure_dir(R + "/apex/" + n + "/etc", error);
+        }
+        closedir(d);
+        if (!ok) return false;
+    }
+    return true;
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -446,6 +525,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         closedir(d);
     }
+
+    if (!strip_reboot_on_failure(R, error)) return false;
 
     if (!remove_if_exists(l.binderfs, error)) return false;
     for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, l.instance + "/shared"}) {
@@ -545,18 +626,20 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             : R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
-    // Waydroid's arm64 vendor HALs link the Waydroid-patched libhidlbase
-    // (host-hwbinder support adds IBinder::isHostHwBinder and
-    // IInterface::isHostHwBinder; waydroid-patches base-patches-33
-    // system/libhwbinder/0001). System images without that patch fail to
-    // link vendor HIDL services. The vendor namespace searches
-    // /vendor/lib64 before the VNDK APEX, so a VNDK33 libhidlbase that
-    // NEEDs the shim there wins.
+    // Waydroid's arm64 vendor HALs are built against the Waydroid-patched
+    // libhidlbase (host-hwbinder support: IBinder/IInterface::isHostHwBinder,
+    // Parcel::Parcel(bool), ProcessState::self(bool), ...; waydroid-patches
+    // base-patches-33 system/libhwbinder/0001). System images without that
+    // patch fail to link vendor HIDL services (keymaster@4.0 exits 1 with
+    // "cannot locate symbol ...isHostHwBinder"). The vendor namespace searches
+    // /vendor/lib64 before the VNDK APEX, so install the VNDK33 libhidlbase
+    // from the Waydroid LineageOS 20 image there (lineage-20.0-20260927-VANILLA
+    // waydroid_arm64-system.zip /system/apex/com.android.vndk.current/lib64/
+    // libhidlbase.so, the same VNDK major as this vendor's ro.vndk.version=33).
     {
         const std::string vlib = R + "/vendor/lib64";
         if (!mkdirs_or_fail(vlib, error) ||
-            !copy_mode(o.lib_dir + "/libwaydroid_compat.so", vlib + "/libwaydroid_compat.so", 0644, error) ||
-            !copy_mode(o.lib_dir + "/libwaydroid_vndk33_hidlbase.so", vlib + "/libhidlbase.so", 0644, error))
+            !copy_mode(o.lib_dir + "/libwaydroid_libhidlbase.so", vlib + "/libhidlbase.so", 0644, error))
             return false;
     }
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
