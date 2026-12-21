@@ -446,7 +446,9 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
     DIR* d = opendir(dir.c_str());
     if (!d) return true;
     bool ok = true;
-    while (ok && dirent* e = readdir(d)) {
+    while (ok) {
+        dirent* e = readdir(d);
+        if (!e) break;
         const std::string n = e->d_name;
         if (n == "." || n == "..") continue;
         const std::string p = dir + "/" + n;
@@ -495,7 +497,9 @@ bool strip_reboot_on_failure(const std::string& R, std::string* error) {
     // APEX rc files are parsed after the directories above and carry override
     if (DIR* d = opendir((R + "/apex").c_str())) {
         bool ok = true;
-        while (ok && dirent* e = readdir(d)) {
+        while (ok) {
+            dirent* e = readdir(d);
+            if (!e) break;
             const std::string n = e->d_name;
             if (n == "." || n == "..") continue;
             ok = strip_reboot_on_failure_dir(R + "/apex/" + n + "/etc", error);
