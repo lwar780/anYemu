@@ -470,9 +470,9 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
             const std::string line = text->substr(pos, len);
             const size_t first = line.find_first_not_of(" \t");
             const bool drop = first != std::string::npos &&
-                              line.compare(first, 18, "reboot_on_failure") == 0 &&
-                              (line.size() == first + 18 || line[first + 18] == ' ' ||
-                               line[first + 18] == '\t' || line[first + 18] == '\r');
+                              line.compare(first, 17, "reboot_on_failure") == 0 &&
+                              (line.size() == first + 17 || line[first + 17] == ' ' ||
+                               line[first + 17] == '\t' || line[first + 17] == '\r');
             if (!drop) {
                 out += line;
                 if (nl != std::string::npos) out += '\n';
