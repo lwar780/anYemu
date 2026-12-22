@@ -716,6 +716,14 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			struct node *n = find_node(sp, fo.binder);
 			if (!n) n = new_node(sp, fo.binder, fo.cookie, fo.flags);
 			else if (n->cookie != fo.cookie) { err = BR_FAILED_REPLY; break; }
+			if (sp == tp) {
+				/* Same-process transfer: like the kernel binder driver, deliver the
+				 * sender's own binder pointer back (BINDER_TYPE_BINDER) instead of a
+				 * handle, so the receiver keeps object identity (libbinder returns
+				 * the local BBinder, not a BinderProxy). */
+				inc_node(n, type == BINDER_TYPE_BINDER, false, NULL);
+				continue;
+			}
 			struct ref *r = get_ref_for_node(tp, n);
 			inc_ref(r, type == BINDER_TYPE_BINDER, sender);
 			fo.hdr.type = type == BINDER_TYPE_BINDER ? BINDER_TYPE_HANDLE : BINDER_TYPE_WEAK_HANDLE;
