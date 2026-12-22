@@ -720,6 +720,17 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 	size_t count = sec->offsets_size / 8;
 	struct ptr_slot *slots = count ? xcalloc(count, sizeof *slots) : NULL;
 	uint32_t err = 0;
+	/* Early-boot workaround (see below): system_server's display thread
+	 * reads DeviceConfig "settings" before setSystemProcess() registered the
+	 * system ProcessRecord, so AMS getContentProviderImpl throws
+	 * "Unable to find app for caller". Drop strong-binder arguments of
+	 * system-uid settings lookups (same shape as getContentProviderExternal). */
+	const bool early_settings = !t->is_reply &&
+		sp->euid == 1000 && tp && tp->euid == 1000 &&
+		parcel_has_u16(data, sec->data_size, "settings");
+	if (early_settings)
+		logf_("settings txn code=%u sp=%d tp=%d same=%d objs=%zu", t->code,
+		      sp->guest_pid, tp->guest_pid, sp == tp, count);
 	size_t i = 0;
 	for (; i < count; i++) {
 		uint32_t type;
@@ -732,21 +743,17 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			struct node *n = find_node(sp, fo.binder);
 			if (!n) n = new_node(sp, fo.binder, fo.cookie, fo.flags);
 			else if (n->cookie != fo.cookie) { err = BR_FAILED_REPLY; break; }
+			if (early_settings) {
+				fo.hdr.type = BINDER_TYPE_BINDER;
+				fo.flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
+				fo.binder = 0;
+				fo.cookie = 0;
+				memcpy(obj, &fo, sizeof fo);
+				logf_("nulled binder arg for settings txn pid=%d type=%u",
+				      sp->guest_pid, type);
+				continue;
+			}
 			if (sp == tp) {
-				if (parcel_has_u16(data, sec->data_size, "settings")) {
-					/* Early-boot workaround: system_server's
-					 * DisplayModeDirector reads DeviceConfig before
-					 * ActivityManagerService.setSystemProcess registered its
-					 * ProcessRecord, so AMS getContentProviderImpl throws
-					 * "Unable to find app for caller". Drop the caller binder
-					 * (like getContentProviderExternal does) so AMS skips
-					 * the lookup. */
-					fo.binder = 0;
-					fo.cookie = 0;
-					memcpy(obj, &fo, sizeof fo);
-					logf_("nulled caller for settings txn pid=%d", sp->guest_pid);
-					continue;
-				}
 				/* Same-process transfer: like the kernel binder driver, deliver the
 				 * sender's own binder pointer back (BINDER_TYPE_BINDER) instead of a
 				 * handle, so the receiver keeps object identity (libbinder returns
@@ -770,6 +777,16 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			if (!sr) { err = BR_FAILED_REPLY; break; }
 			struct node *n = sr->node;
 			bool strong = type == BINDER_TYPE_HANDLE;
+			if (early_settings) {
+				fo.hdr.type = BINDER_TYPE_BINDER;
+				fo.flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
+				fo.binder = 0;
+				fo.cookie = 0;
+				memcpy(obj, &fo, sizeof fo);
+				logf_("nulled handle arg for settings txn pid=%d type=%u",
+				      sp->guest_pid, type);
+				continue;
+			}
 			if (n->proc == tp) {
 				fo.hdr.type = strong ? BINDER_TYPE_BINDER : BINDER_TYPE_WEAK_BINDER;
 				fo.binder = n->ptr;
