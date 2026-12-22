@@ -394,6 +394,8 @@ int tawcroot_proc_shadow_classify(const char *path)
 		}
 		if (tawc_streq(path, "/sys/fs/selinux/create"))
 			return TAWCROOT_PROC_SHADOW_SELINUX_CREATE;
+		if (tawc_streq(path, "/sys/fs/selinux/context"))
+			return TAWCROOT_PROC_SHADOW_SELINUX_CONTEXT;
 		if (tawc_streq(path + 16, "status"))
 			return TAWCROOT_PROC_SHADOW_SELINUX_STATUS;
 		if (tawc_streq(path + 16, "enforce"))
@@ -852,6 +854,11 @@ long tawcroot_proc_shadow_open(int kind)
 		if (fd >= 0) return fd;
 		return memfd_from_bytes("tawcroot-selinux-class-perms", "", 0);
 	}
+	case TAWCROOT_PROC_SHADOW_SELINUX_CONTEXT:
+		/* libselinux security_check_context_raw(): open /sys/fs/selinux/context
+		 * O_RDWR and write the context string; host SELinux denies app uids
+		 * (EACCES), aborting zygote selinux_android_setcontext for system_server. */
+		return memfd_from_bytes("tawcroot-selinux-context", "", 0);
 	case TAWCROOT_PROC_SHADOW_SELINUX_CREATE: {
 		/* libselinux security_compute_create_raw() opens /sys/fs/selinux/
 		 * create, writes "<scon> <tcon> <class>", reads the computed
