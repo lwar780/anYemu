@@ -631,7 +631,48 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             ? R + "/product/etc/init"
             : R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
-    if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
+    const std::string wprop = waydroid_prop(o.dpi, o.gpu);
+    if (!write_mode(R + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
+    // OEM GSIs ship an init without Waydroid's system/core patch "Import
+    // waydroid.prop last", so /vendor/waydroid.prop is never loaded: zygote
+    // aborts in libEGL ("couldn't find an OpenGL ES implementation ...") and
+    // ro.hardware.egl/gralloc/vulkan stay unset. /vendor/build.prop is read
+    // by every init; carry the same properties there between markers (prep
+    // re-runs on each launch, so replace any previous block).
+    {
+        const std::string path = R + "/vendor/build.prop";
+        const char* kBegin = "# --- anYemu waydroid.prop begin";
+        const char* kEnd = "# --- anYemu waydroid.prop end";
+        std::string out;
+        mode_t mode = 0644;
+        if (struct stat st{}; stat(path.c_str(), &st) == 0) mode = st.st_mode & 0777;
+        if (const auto old = read_file(path)) {
+            bool in_block = false;
+            size_t pos = 0;
+            while (pos < old->size()) {
+                const size_t nl = old->find('\n', pos);
+                const std::string line = old->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                if (line == kBegin) {
+                    in_block = true;
+                } else if (in_block) {
+                    if (line == kEnd) in_block = false;
+                } else {
+                    out += line;
+                    if (nl != std::string::npos) out += '\n';
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+        }
+        if (!out.empty() && out.back() != '\n') out += '\n';
+        out += kBegin;
+        out += '\n';
+        out += wprop;
+        out += kEnd;
+        out += '\n';
+        if (!write_file_atomic(path, out, mode) || chmod(path.c_str(), mode) != 0)
+            return fail_errno(error, "write " + path);
+    }
     // Waydroid's arm64 vendor HALs are built against the Waydroid-patched
     // libhidlbase (host-hwbinder support: IBinder/IInterface::isHostHwBinder,
     // Parcel::Parcel(bool), ProcessState::self(bool), ...; waydroid-patches
