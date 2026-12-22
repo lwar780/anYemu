@@ -673,6 +673,94 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!write_file_atomic(path, out, mode) || chmod(path.c_str(), mode) != 0)
             return fail_errno(error, "write " + path);
     }
+    // Waydroid's patched libhidlbase calls isHostHalAllowed() which does
+    // tinyxml2 doc.LoadFile("/system/etc/hosthals.xml") and dereferences
+    // FirstChildElement("hosthals") without a null check: on OEM GSIs
+    // without the file every passthrough registration segfaults
+    // (vendor.gralloc-2-0 SIGSEGV -> surfaceflinger restart loop).
+    // Ship the same file as the Waydroid LineageOS image.
+    if (!is_regular_file(R + "/system/etc/hosthals.xml")) {
+        static const char kHostHalsXml[] = R"XML(<hosthals version="1.0">
+    <hal>
+        <name>android.hardware.camera.provider</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.cas</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.configstore</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.drm</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.gnss</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.graphics.allocator</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.graphics.mapper</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.ir</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.nfc</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.power</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.thermal</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.vibrator</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.broadcastradio</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.contexthub</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.memtrack</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.neuralnetworks</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.renderscript</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>vendor.mediatek.hardware.mms</name>
+        <priority>true</priority>
+    </hal>
+    <hal>
+        <name>android.hardware.media.c2</name>
+        <priority>true</priority>
+    </hal>
+</hosthals>
+)XML";
+        if (!write_mode(R + "/system/etc/hosthals.xml", kHostHalsXml, 0644, error)) return false;
+    }
     // Waydroid's arm64 vendor HALs are built against the Waydroid-patched
     // libhidlbase (host-hwbinder support: IBinder/IInterface::isHostHwBinder,
     // Parcel::Parcel(bool), ProcessState::self(bool), ...; waydroid-patches
