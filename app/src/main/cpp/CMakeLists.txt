@@ -157,6 +157,8 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     add_executable(vine_apex_service
         apex_service/apex_service_main.cpp
     )
+    target_include_directories(vine_apex_service PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal)
     target_compile_options(vine_apex_service PRIVATE --target=aarch64-linux-android30)
     target_link_libraries(vine_apex_service PRIVATE binder_ndk log)
     target_link_options(vine_apex_service PRIVATE --target=aarch64-linux-android30
