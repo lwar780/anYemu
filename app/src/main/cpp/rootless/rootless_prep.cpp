@@ -122,6 +122,20 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "    oneshot\n"
         "    disabled\n"
         "    override\n"
+        // 32-bit zygote_secondary exits on 64-bit-only setups and has
+        // "onrestart restart zygote", spawning duplicate system_servers.
+        "service zygote_secondary /system/bin/true\n"
+        "    disabled\n"
+        "    oneshot\n"
+        "    override\n"
+        "\n"
+        // Stock Android 16 audioserver SIGSEGVs when vendor only exposes
+        // audio@4.0; vine_apex_service registers instant-return audio stubs.
+        "service audioserver /system/bin/true\n"
+        "    disabled\n"
+        "    oneshot\n"
+        "    override\n"
+        "\n"
         "\n"
         "\n"
         // One-boot diagnostics: capture the logcat ring even when a boot

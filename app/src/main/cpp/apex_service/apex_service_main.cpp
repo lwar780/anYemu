@@ -103,6 +103,15 @@ binder_status_t on_transact(AIBinder*, transaction_code_t code,
     }
     return STATUS_OK;
 }
+
+binder_status_t on_audio_stub_transact(AIBinder*, transaction_code_t,
+                                       const AParcel*, AParcel* out) {
+    // EX_UNSUPPORTED_OPERATION (-7): AudioSystem gets an immediate error
+    // instead of sleeping 5s per call waiting for crashing audioserver.
+    AParcel_writeInt32(out, -7);
+    AParcel_writeString(out, "stub", 4);
+    return STATUS_OK;
+}
 }  // namespace
 
 int main() {
@@ -119,6 +128,12 @@ int main() {
     AIBinder* binder = AIBinder_new(cls, nullptr);
     binder_status_t st = AServiceManager_addService(binder, "apexservice");
     LOGI("AServiceManager_addService(apexservice) = %d", (int)st);
+    AIBinder_Class* af_cls = AIBinder_Class_define(
+        "android.media.IAudioFlingerService", on_create, on_destroy, on_audio_stub_transact);
+    AIBinder_Class* ap_cls = AIBinder_Class_define(
+        "android.media.IAudioPolicyService", on_create, on_destroy, on_audio_stub_transact);
+    AServiceManager_addService(AIBinder_new(af_cls, nullptr), "media.audio_flinger");
+    AServiceManager_addService(AIBinder_new(ap_cls, nullptr), "media.audio_policy");
     ABinderProcess_joinThreadPool();
     return 0;
 }
