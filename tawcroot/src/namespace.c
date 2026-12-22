@@ -29,6 +29,27 @@
 #define NS_FLAGS (CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET)
 struct tawc_namespace tawcroot_namespace;
 
+#define MNT_NS_BASE 4026531840u
+
+uint32_t tawcroot_mnt_ns_id(void)
+{
+    return tawcroot_namespace.mnt_ns_cur ? tawcroot_namespace.mnt_ns_cur : MNT_NS_BASE;
+}
+
+void tawcroot_mnt_ns_new(void)
+{
+    tawcroot_namespace.mnt_ns_cur = MNT_NS_BASE + 1 + tawcroot_namespace.mnt_ns_seq++;
+}
+
+void tawcroot_mnt_ns_setns(int fd)
+{
+    for (int i = 0; i < tawcroot_namespace.mnt_fd_n; i++)
+        if (tawcroot_namespace.mnt_fd[i] == fd) {
+            tawcroot_namespace.mnt_ns_cur = tawcroot_namespace.mnt_fd_id[i];
+            return;
+        }
+}
+
 int tawcroot_namespace_probe(const char *path)
 {
     return tawc_streq(path, "/proc/self/ns/user") ||
@@ -326,6 +347,11 @@ long tawcroot_namespace_proc_open(const char *path, int flags)
      * views that are identical here. */
     if (tawc_streq(p, "ns/mnt") && (tawcroot_namespace.session & TAWC_NS_INIT_SESSION)) {
         long fd = tawc_memfd_create("tawcroot-ns-mnt", (flags & O_CLOEXEC) ? 1 : 0);
+        if (fd >= 0 && tawcroot_namespace.mnt_fd_n < 8) {
+            uint8_t i = tawcroot_namespace.mnt_fd_n++;
+            tawcroot_namespace.mnt_fd[i] = (int32_t)fd;
+            tawcroot_namespace.mnt_fd_id[i] = tawcroot_mnt_ns_id();
+        }
         return fd;
     }
     /* An init session looks like a user-namespaced container: root
@@ -527,7 +553,10 @@ static long unshare_namespace(const tawcroot_syscall_args *a, ucontext_t *uc)
     /* Guest init uses unshare(CLONE_NEWNS) to split bootstrap/default views,
      * but ns/mnt fds are synthetic and setns is a no-op: creating a new table
      * would strand init and its services in different views. Keep one view. */
-    if (!result && (flags & CLONE_NEWNS) && !init) result = tawcroot_mounts_unshare();
+    if (!result && (flags & CLONE_NEWNS)) {
+        if (init) tawcroot_mnt_ns_new();
+        else result = tawcroot_mounts_unshare();
+    }
     if (!result && (flags & CLONE_NEWUSER)) result = new_user();
     return result;
 }

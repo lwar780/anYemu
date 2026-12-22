@@ -398,8 +398,11 @@ static long handle_umount(const tawcroot_syscall_args *args, ucontext_t *uc)
 
 static long handle_setns_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 {
-	(void)a; (void)uc;
-	/* Namespace fds are opaque dummy fds; switching is a logical no-op. */
+	(void)uc;
+	/* Namespace fds are opaque dummy fds; switching is a logical no-op,
+	 * except we track which synthetic ns/mnt fd init switched to so
+	 * /proc/self/ns/mnt readlink distinguishes bootstrap vs default. */
+	tawcroot_mnt_ns_setns((int)a->a);
 	return 0;
 }
 

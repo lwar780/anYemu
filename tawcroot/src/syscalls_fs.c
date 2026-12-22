@@ -1020,10 +1020,18 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	if (size <= 0) return TAWC_EINVAL;
 	if (!gpath || !buf) return TAWC_EFAULT;
 	if (tawc_streq(gpath, "/proc/self/ns/mnt") || tawc_streq(gpath, "/proc/thread-self/ns/mnt")) {
-		const char *id = "mnt:[4026531840]";
-		size_t len = sizeof("mnt:[4026531840]") - 1;
+		uint32_t id = tawcroot_mnt_ns_id();
+		char num[16];
+		int nn = 0;
+		do { num[nn++] = (char)('0' + id % 10); id /= 10; } while (id);
+		char out[32];
+		size_t len = 0;
+		out[len++] = 'm'; out[len++] = 'n'; out[len++] = 't';
+		out[len++] = ':'; out[len++] = '[';
+		while (nn > 0) out[len++] = num[--nn];
+		out[len++] = ']';
 		if (len > (size_t)size) len = (size_t)size;
-		long ce = tawc_copy_to_guest(buf, id, len);
+		long ce = tawc_copy_to_guest(buf, out, len);
 		return ce < 0 ? ce : (long)len;
 	}
 	TAWCROOT_PATH_SCRATCH_AUTO(scratch);

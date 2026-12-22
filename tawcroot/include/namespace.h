@@ -10,6 +10,11 @@ struct tawc_namespace {
     uint32_t capbset_dropped[2];  /* --init: emulated bounding set */
     uint32_t securebits;  /* --init: emulated, SECBIT_KEEP_CAPS included */
     uint32_t mnt_ns[2];  /* emulated mount namespace: 0 = the session's, else creator pid + seq */
+    uint32_t mnt_ns_cur;  /* emulated /proc/self/ns/mnt id (0 = 4026531840) */
+    uint32_t mnt_ns_seq;  /* allocator for emulated namespace ids */
+    int32_t mnt_fd[8];    /* synthetic ns/mnt open fds */
+    uint32_t mnt_fd_id[8]; /* id each fd refers to */
+    uint8_t mnt_fd_n;
 };
 #define TAWC_NS_INIT_SESSION 1u
 #define TAWC_NS_CGROUP 2u        /* --cgroup: fake cgroupfs (cgroup.h) */
@@ -26,6 +31,11 @@ void tawcroot_namespace_restore(void);
 long tawcroot_namespace_init_session(void);
 void tawcroot_namespace_all_caps(void);
 long tawcroot_namespace_open(const char *path, int flags);
+/* Emulated mount namespace identity for /proc/self/ns/mnt readlink and the
+ * synthetic open fds handed to Android init (bootstrap vs default). */
+uint32_t tawcroot_mnt_ns_id(void);
+void tawcroot_mnt_ns_new(void);
+void tawcroot_mnt_ns_setns(int fd);
 /* /proc/<pid>/stat|status with the fake init as pid 1, or TAWC_ENOSYS. */
 long tawcroot_namespace_proc_open(const char *path, int flags);
 /* --init capability prctls (bounding/ambient sets, securebits), or TAWC_ENOSYS. */
