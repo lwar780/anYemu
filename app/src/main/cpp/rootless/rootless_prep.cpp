@@ -191,6 +191,15 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
           "    class hal\n"
           "    user system\n"
           "    group system\n";
+    // Android 16 GSIs' HintManagerService requires the AIDL power HAL
+    // (android.hardware.power.IPower/default). The Waydroid arm64 vendor only
+    // ships the HIDL power@1.0 service, so system_server's
+    // IPower.Stub.asInterface() is null and HintManagerService.<init> NPEs.
+    rc += "\n"
+          "service vendor.power-hal-aidl /vendor/bin/hw/vendor.waydroid.power-service\n"
+          "    class hal\n"
+          "    user system\n"
+          "    group system\n";
     // NothingOS init.rc only starts class main/late_start in `on nonencrypted`,
     // which init queues from fs_mgr_mount_all's result; without a device fstab
     // mount_all fails and installd never starts. Start the classes at boot.
@@ -867,6 +876,29 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!mkdirs_or_fail(R + "/vendor/bin/hw", error) ||
             !copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
                        R + "/vendor/bin/hw/vendor.waydroid.task@1.0-service", 0755, error))
+            return false;
+
+        // Minimal AIDL android.hardware.power.IPower/default (Android 16
+        // HintManagerService requires it; Waydroid vendor is HIDL power@1.0
+        // only). servicemanager's waitForDeclaredService also requires the
+        // instance to be declared in a VINTF manifest fragment.
+        if (!copy_mode(o.lib_dir + "/libvine_power_hal.so",
+                       R + "/vendor/bin/hw/vendor.waydroid.power-service", 0755, error))
+            return false;
+        const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
+        if (!mkdirs_or_fail(vintf_dir, error) ||
+            !write_mode(vintf_dir + "/anymeu_power.xml",
+                        "<manifest version=\"1.0\" type=\"device\">\n"
+                        "    <hal format=\"aidl\">\n"
+                        "        <name>android.hardware.power</name>\n"
+                        "        <version>6</version>\n"
+                        "        <interface>\n"
+                        "            <name>IPower</name>\n"
+                        "            <instance>default</instance>\n"
+                        "        </interface>\n"
+                        "    </hal>\n"
+                        "</manifest>\n",
+                        0644, error))
             return false;
 
         // Stock-GSI VNDK interface libs (android.hardware.*@x.y.so in the

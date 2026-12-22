@@ -132,7 +132,35 @@ add_library(vine_cryptfs_stub SHARED rootless/vold_cryptfs_stub.c)
 set_target_properties(vine_cryptfs_stub PROPERTIES OUTPUT_NAME "cryptfs_hw")
 target_link_options(vine_cryptfs_stub PRIVATE -Wl,-z,max-page-size=16384)
 
-foreach(tool vine_wl vine_lmkd vine_pulse vine_hal_service)
+# Copied into the guest as vendor.waydroid.power-service: minimal AIDL
+# android.hardware.power.IPower/default (Android 16 GSIs' HintManagerService
+# requires the AIDL power HAL; the Waydroid arm64 vendor only has HIDL
+# power@1.0). The generated AIDL stubs target API 30; the binary only ever
+# runs inside the guest (Android 16), never in the host app.
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    file(GLOB VINE_POWER_HAL_AIDL
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen/android/hardware/power/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen/android/hardware/common/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen/android/hardware/common/fmq/*.cpp)
+    add_executable(vine_power_hal
+        power_hal/power_hal_main.cpp
+        ${VINE_POWER_HAL_AIDL}
+    )
+    target_include_directories(vine_power_hal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen)
+    target_compile_options(vine_power_hal PRIVATE --target=aarch64-linux-android30)
+    target_link_libraries(vine_power_hal PRIVATE binder_ndk log)
+    target_link_options(vine_power_hal PRIVATE --target=aarch64-linux-android30
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+endif()
+
+set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service)
+if(TARGET vine_power_hal)
+    list(APPEND VINE_GUEST_TOOLS vine_power_hal)
+endif()
+foreach(tool ${VINE_GUEST_TOOLS})
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
     if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
         set_target_properties(${tool} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
