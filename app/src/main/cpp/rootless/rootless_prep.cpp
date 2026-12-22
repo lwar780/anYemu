@@ -181,6 +181,23 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
               "    onrestart restart audioserver\n"
               "    override\n";
     }
+    // Waydroid's graphics.composer@2.1-service waits forever for
+    // vendor.waydroid.task@1.0::IWaydroidTask/default (its implementation,
+    // vendor.waydroid.task@1.0-service, ships in the Waydroid *system* image,
+    // not its vendor). Without it SurfaceFlinger never gets IComposer.
+    rc += "\n"
+          "service task-hal-1-0 /vendor/bin/hw/vendor.waydroid.task@1.0-service\n"
+          "    interface vendor.waydroid.task@1.0::IWaydroidTask default\n"
+          "    class hal\n"
+          "    user system\n"
+          "    group system\n";
+    // NothingOS init.rc only starts class main/late_start in `on nonencrypted`,
+    // which init queues from fs_mgr_mount_all's result; without a device fstab
+    // mount_all fails and installd never starts. Start the classes at boot.
+    rc += "\n"
+          "on boot\n"
+          "    class_start main\n"
+          "    class_start late_start\n";
     return rc;
 }
 
@@ -523,6 +540,58 @@ bool strip_reboot_on_failure(const std::string& R, std::string* error) {
     return true;
 }
 
+// APEX payloads are flattened into /apex/<name> because this sandbox cannot
+// loop-mount them, so apexd reports no active APEXes and PackageManager
+// never scans the privileged APKs inside them (GooglePermissionController,
+// GoogleExtServices, ...). system_server treats those as required packages
+// ("There must be exactly one permissions manager"), so expose the APK
+// payloads as ordinary system packages.
+bool copy_apex_packages(const std::string& R, std::string* error) {
+    const std::string apex_root = R + "/apex";
+    DIR* d = opendir(apex_root.c_str());
+    if (!d) return true;
+    std::vector<std::string> apexes;
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        struct stat st{};
+        if (stat((apex_root + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) apexes.push_back(n);
+    }
+    closedir(d);
+    for (const auto& apex : apexes) {
+        for (const char* kind : {"priv-app", "app"}) {
+            const std::string dir = apex_root + "/" + apex + "/" + kind;
+            DIR* kd = opendir(dir.c_str());
+            if (!kd) continue;
+            std::vector<std::string> pkg_dirs;
+            while (dirent* e = readdir(kd)) {
+                const std::string n = e->d_name;
+                if (n == "." || n == "..") continue;
+                struct stat st{};
+                if (stat((dir + "/" + n).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) pkg_dirs.push_back(n);
+            }
+            closedir(kd);
+            for (const auto& pkg : pkg_dirs) {
+                const std::string src_dir = dir + "/" + pkg;
+                DIR* ad = opendir(src_dir.c_str());
+                if (!ad) continue;
+                std::string apk;
+                while (dirent* e = readdir(ad)) {
+                    const std::string n = e->d_name;
+                    if (n.size() > 4 && n.compare(n.size() - 4, 4, ".apk") == 0) { apk = n; break; }
+                }
+                closedir(ad);
+                if (apk.empty()) continue;
+                const std::string dst_dir = R + "/system/" + kind + "/" + pkg;
+                if (is_directory(dst_dir)) continue;
+                if (!mkdirs_or_fail(dst_dir, error)) return false;
+                if (!copy_mode(src_dir + "/" + apk, dst_dir + "/" + apk, 0644, error)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -542,6 +611,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         closedir(d);
     }
+
+    if (!copy_apex_packages(R, error)) return false;
 
     if (!strip_reboot_on_failure(R, error)) return false;
 
@@ -786,6 +857,16 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         const std::string vlib = R + "/vendor/lib64";
         if (!mkdirs_or_fail(vlib, error) ||
             !copy_mode(o.lib_dir + "/libwaydroid_libhidlbase.so", vlib + "/libhidlbase.so", 0644, error))
+            return false;
+
+        // vendor.waydroid.task@1.0-service ships in Waydroid's *system* image
+        // (lineage-20.0-20260927-VANILLA .../system/bin/hw), not in its vendor
+        // image. The Waydroid graphics.composer@2.1-service blocks on
+        // IWaydroidTask/default before it registers IComposer, so put the
+        // service in the vendor partition where its libs/rc belong.
+        if (!mkdirs_or_fail(R + "/vendor/bin/hw", error) ||
+            !copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
+                       R + "/vendor/bin/hw/vendor.waydroid.task@1.0-service", 0755, error))
             return false;
 
         // Stock-GSI VNDK interface libs (android.hardware.*@x.y.so in the
