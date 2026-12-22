@@ -921,8 +921,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         const std::string perm_dir = R + "/vendor/etc/permissions";
         if (mkdirs_or_fail(perm_dir, error)) {
             const std::string wd_xml = perm_dir + "/android.hardware.wifi.direct.xml";
-            if (!exists(wd_xml)) {
-                (void)write_file(wd_xml,
+            if (access(wd_xml.c_str(), F_OK) != 0) {
+                (void)write_mode(wd_xml,
                     "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                     "<permissions>\n"
                     "    <feature name=\"android.hardware.wifi.direct\" />\n"
