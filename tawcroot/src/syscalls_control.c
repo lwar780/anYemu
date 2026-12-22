@@ -405,6 +405,44 @@ static long handle_setns_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	tawcroot_mnt_ns_setns((int)a->a);
 	return 0;
 }
+struct bpf_stub_meta {
+	unsigned int type;
+	unsigned int key_size;
+	unsigned int value_size;
+};
+
+static struct bpf_stub_meta g_bpf_meta[1024];
+
+static int bpf_path_has(const char *s, const char *sub)
+{
+	if (!s || !sub) return 0;
+	for (size_t i = 0; s[i] && i < 256; i++) {
+		size_t j = 0;
+		while (sub[j] && s[i + j] == sub[j]) j++;
+		if (!sub[j]) return 1;
+	}
+	return 0;
+}
+
+static struct bpf_stub_meta bpf_meta_for_path(const char *p)
+{
+	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 4};
+	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8};
+	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1};
+	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8};
+	if (bpf_path_has(p, "app_uid_stats_map"))       return (struct bpf_stub_meta){1, 4, 32};
+	if (bpf_path_has(p, "iface_stats_map"))         return (struct bpf_stub_meta){1, 4, 32};
+	if (bpf_path_has(p, "iface_index_name_map"))    return (struct bpf_stub_meta){1, 4, 16};
+	if (bpf_path_has(p, "stats_map"))               return (struct bpf_stub_meta){1, 16, 32};
+	if (bpf_path_has(p, "uid_counterset_map"))      return (struct bpf_stub_meta){1, 4, 1};
+	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1};
+	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8};
+	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4};
+	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 24, 1};
+	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 8};
+	return (struct bpf_stub_meta){1, 4, 4};
+}
+
 static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 {
 	(void)uc;
@@ -412,20 +450,44 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 		return TAWC_EPERM;
 	switch ((int)a->a) {
 	case 0: /* BPF_MAP_CREATE */
-	case 5: /* BPF_PROG_LOAD */
-	case 7: /* BPF_OBJ_GET */
-		return tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
+	case 5: /* BPF_PROG_LOAD */ {
+		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
+		if (fd >= 0) g_bpf_meta[fd & 1023] = (struct bpf_stub_meta){1, 4, 4};
+		return fd;
+	}
+	case 7: { /* BPF_OBJ_GET */
+		unsigned long long path_ptr = 0;
+		if (a->b && a->c >= 8)
+			__builtin_memcpy(&path_ptr, (const void *)a->b, 8);
+		const char *p = (const char *)(uintptr_t)path_ptr;
+		/* Only emulate netd/connectivity BPF maps; let optional subsystems
+		 * (e.g. /sys/fs/bpf/memevents/*) see ENOENT and degrade cleanly. */
+		if (!p || (!bpf_path_has(p, "netd_shared/") && !bpf_path_has(p, "net_shared/")))
+			return TAWC_ENOENT;
+		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
+		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
+		return fd;
+	}
 	case 4: /* BPF_MAP_GET_NEXT_KEY */
 		return TAWC_ENOENT;
 	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
 		if (a->b && a->c >= 16) {
-			unsigned int info_len = 0;
+			unsigned int bpf_fd = 0, info_len = 0;
 			unsigned long long info_ptr = 0;
 			const unsigned char *u = (const unsigned char *)a->b;
+			__builtin_memcpy(&bpf_fd, u + 0, 4);
 			__builtin_memcpy(&info_len, u + 4, 4);
 			__builtin_memcpy(&info_ptr, u + 8, 8);
-			if (info_ptr && info_len > 0 && info_len <= 4096)
-				__builtin_memset((void *)(uintptr_t)info_ptr, 0, info_len);
+			if (info_ptr && info_len > 0 && info_len <= 4096) {
+				unsigned char *dst = (unsigned char *)(uintptr_t)info_ptr;
+				struct bpf_stub_meta m = g_bpf_meta[bpf_fd & 1023];
+				unsigned int hdr[5] = {m.type ? m.type : 1U, 1U,
+						       m.key_size ? m.key_size : 4U,
+						       m.value_size ? m.value_size : 4U, 64U};
+				__builtin_memset(dst, 0, info_len);
+				unsigned int n = info_len < sizeof(hdr) ? info_len : (unsigned int)sizeof(hdr);
+				__builtin_memcpy(dst, hdr, n);
+			}
 		}
 		return 0;
 	}
