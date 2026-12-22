@@ -38,6 +38,7 @@
 #include "binder_wire.h"
 
 static int g_verbose;
+static int g_xlate_log;
 /* Listen on abstract sockets named like the socket paths, for hosts
  * that forbid socket files in DIR (adb shell in /data/local/tmp). */
 static int g_abstract;
@@ -722,6 +723,8 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 				 * handle, so the receiver keeps object identity (libbinder returns
 				 * the local BBinder, not a BinderProxy). */
 				inc_node(n, type == BINDER_TYPE_BINDER, false, NULL);
+				if (g_xlate_log++ < 400) logf_("sameproc binder pid=%d type=%u ptr=%llu", sp->guest_pid, type,
+				      (unsigned long long)fo.binder);
 				continue;
 			}
 			struct ref *r = get_ref_for_node(tp, n);
@@ -743,12 +746,16 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 				fo.binder = n->ptr;
 				fo.cookie = n->cookie;
 				inc_node(n, strong, false, NULL);
+				if (g_xlate_log++ < 400) logf_("sameproc handle pid=%d -> binder ptr=%llu",
+				      tp->guest_pid, (unsigned long long)n->ptr);
 			} else {
 				struct ref *r = get_ref_for_node(tp, n);
 				inc_ref(r, strong, NULL);
 				fo.binder = 0;
 				fo.handle = r->desc;
 				fo.cookie = 0;
+				if (g_xlate_log++ < 400) logf_("handle pid=%d owner=%d -> proxy handle=%u",
+				      tp->guest_pid, n->proc ? n->proc->guest_pid : -1, r->desc);
 			}
 			memcpy(obj, &fo, sizeof fo);
 		} else if (type == BINDER_TYPE_FD) {
