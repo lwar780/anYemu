@@ -601,6 +601,22 @@ bool copy_apex_packages(const std::string& R, std::string* error) {
     return true;
 }
 
+// Replace `n` bytes at `off` if they match `from`; silent no-op on images
+// whose binaries differ (other GSIs), so the caller need not check.
+bool patch_at(const std::string& path, size_t off, const unsigned char* from,
+              const unsigned char* to, size_t n) {
+    const auto f = read_file(path);
+    if (!f || f->size() < off + n ||
+        f->compare(off, n, reinterpret_cast<const char*>(from), n) != 0)
+        return false;
+    std::string out = *f;
+    out.replace(off, n, reinterpret_cast<const char*>(to), n);
+    struct stat st{};
+    mode_t mode = 0644;
+    if (stat(path.c_str(), &st) == 0) mode = st.st_mode & 0777;
+    return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -1029,6 +1045,28 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (!path_exists(R + "/dev/loop-control") &&
         !write_mode(R + "/dev/loop-control", "", 0600, error))
         return false;
+
+    // netd has no netfilter (iptables) / eBPF privileges in the app sandbox.
+    // Without these it dies before registering its service, leaving
+    // system_server stuck in NetdService.get() until the watchdog kills it.
+    {
+        // libnetd_updatable_init: return 0 instead of aborting when the BPF
+        // programs pinned by bpfloader cannot be fetched (bpf(2) denied).
+        static const unsigned char ud_from[8] = {0xff, 0xc3, 0x02, 0xd1, 0xfd, 0x7b, 0x08, 0xa9};
+        static const unsigned char ud_to[8] = {0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0xb5a4,
+                       ud_from, ud_to, sizeof ud_to);
+        // netd Controllers::init(): skip the exit(1)/(2)/(3) branches when
+        // BandwidthController / RouteController / XfrmController init fails.
+        const std::string netd = R + "/system/bin/netd";
+        static const unsigned char cbnz_bw[4] = {0xc0, 0x07, 0x00, 0x35};
+        static const unsigned char cbnz_rt[4] = {0xc0, 0x06, 0x00, 0x35};
+        static const unsigned char cbnz_xf[4] = {0xe8, 0x05, 0x00, 0x35};
+        static const unsigned char nop[4] = {0x1f, 0x20, 0x03, 0xd5};
+        (void)patch_at(netd, 0x57a2c, cbnz_bw, nop, sizeof nop);
+        (void)patch_at(netd, 0x57a74, cbnz_rt, nop, sizeof nop);
+        (void)patch_at(netd, 0x57ab8, cbnz_xf, nop, sizeof nop);
+    }
     return mkdirs_or_fail(l.run + "/pulse", error);
 }
 
