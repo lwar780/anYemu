@@ -449,6 +449,8 @@ int tawcroot_proc_shadow_classify(const char *path)
 		return TAWCROOT_PROC_SHADOW_FILESYSTEMS;
 	if (tawc_streq(path, "/proc/cmdline"))
 		return TAWCROOT_PROC_SHADOW_CMDLINE;
+	if (tawc_streq(path, "/proc/config.gz"))
+		return TAWCROOT_PROC_SHADOW_CONFIG_GZ;
 	if (tawc_streq(path, "/proc/bus/pci/devices"))
 		return TAWCROOT_PROC_SHADOW_PCI_DEVICES;
 	if (tawc_streq(path, "/proc/stat"))
@@ -827,6 +829,19 @@ long tawcroot_proc_shadow_open(int kind)
 		static const char cmdline[] =
 			"androidboot.hardware=waydroid androidboot.selinux=permissive console=tty0\n";
 		return memfd_from_bytes("tawcroot-cmdline", cmdline, sizeof cmdline - 1);
+	}
+	case TAWCROOT_PROC_SHADOW_CONFIG_GZ: {
+		/* gzip("CONFIG_ARM64=y\nCONFIG_ARM64_4K_PAGES=y\nCONFIG_ANDROID_BINDER_IPC=y\n") */
+		static const unsigned char cfg_gz[] = {
+			0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff,
+			0x73, 0xf6, 0xf7, 0x73, 0xf3, 0x74, 0x8f, 0x77, 0x0c, 0xf2,
+			0x35, 0x33, 0xb1, 0xad, 0xe4, 0x72, 0x46, 0xe2, 0xc6, 0x9b,
+			0x78, 0xc7, 0x07, 0x38, 0xba, 0xbb, 0x06, 0x23, 0x89, 0xfb,
+			0xb9, 0x04, 0xf9, 0x7b, 0xba, 0xc4, 0x3b, 0x79, 0xfa, 0xb9,
+			0xb8, 0x06, 0xc5, 0x7b, 0x06, 0x38, 0x03, 0xe5, 0x00, 0x83,
+			0xc6, 0x51, 0xa0, 0x43, 0x00, 0x00, 0x00
+		};
+		return memfd_from_bytes("tawcroot-config-gz", (const char *)cfg_gz, sizeof cfg_gz);
 	}
 	case TAWCROOT_PROC_SHADOW_SELINUX_POLICY: {
 		long fd = tawc_openat(tawcroot_rootfs_fd,
