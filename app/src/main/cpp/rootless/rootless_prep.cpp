@@ -1066,6 +1066,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(netd, 0x57a2c, cbnz_bw, nop, sizeof nop);
         (void)patch_at(netd, 0x57a74, cbnz_rt, nop, sizeof nop);
         (void)patch_at(netd, 0x57ab8, cbnz_xf, nop, sizeof nop);
+        // libnetd_resolv DnsProxyListener: skip abort() if DnsBpfHelper::init fails.
+        static const unsigned char cbnz_dns[4] = {0x60, 0x04, 0x00, 0x35};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_resolv.so", 0x1a1cdc,
+                       cbnz_dns, nop, sizeof nop);
+        // libservice-connectivity ClatCoordinator JNI_OnLoad: skip abort() on /sys/fs/bpf check.
+        static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
+                       beq_clat, nop, sizeof nop);
     }
     return mkdirs_or_fail(l.run + "/pulse", error);
 }

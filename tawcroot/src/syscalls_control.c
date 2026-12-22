@@ -405,6 +405,34 @@ static long handle_setns_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	tawcroot_mnt_ns_setns((int)a->a);
 	return 0;
 }
+static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	(void)uc;
+	if (!(tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return TAWC_EPERM;
+	switch ((int)a->a) {
+	case 0: /* BPF_MAP_CREATE */
+	case 5: /* BPF_PROG_LOAD */
+	case 7: /* BPF_OBJ_GET */
+		return tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
+	case 4: /* BPF_MAP_GET_NEXT_KEY */
+		return TAWC_ENOENT;
+	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
+		if (a->b && a->c >= 16) {
+			unsigned int info_len = 0;
+			unsigned long long info_ptr = 0;
+			const unsigned char *u = (const unsigned char *)a->b;
+			__builtin_memcpy(&info_len, u + 4, 4);
+			__builtin_memcpy(&info_ptr, u + 8, 8);
+			if (info_ptr && info_len > 0 && info_len <= 4096)
+				__builtin_memset((void *)(uintptr_t)info_ptr, 0, info_len);
+		}
+		return 0;
+	}
+	default:
+		return 0;
+	}
+}
 
 
 void tawcroot_control_register(void)
@@ -489,4 +517,5 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_mount,           handle_mount);
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
 	tawcroot_dispatch_install(TAWC_SYS_setns,           handle_setns_fake);
+	tawcroot_dispatch_install(TAWC_SYS_bpf,             handle_bpf_fake);
 }

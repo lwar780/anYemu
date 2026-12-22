@@ -348,11 +348,12 @@ struct ShmPool : Object {
         case 0: { // create_buffer
             const uint32_t nid = m.u32();
             const int32_t offset = m.i32(), w = m.i32(), h = m.i32(), stride = m.i32();
-            const uint32_t format = m.u32();
+            uint32_t format = m.u32();
             if (!m.ok) return;
             if (format != kShmArgb8888 && format != kShmXrgb8888 && format != kShmAbgr8888 && format != kShmXbgr8888) {
-                client->error(id, 0, "unsupported shm format");
-                return;
+                // Waydroid hwcomposer passes 0/invalid for HAL_PIXEL_FORMAT_0 dummy/cursor layers;
+                // tolerate it as ABGR8888 rather than tearing down the compositor connection.
+                format = kShmAbgr8888;
             }
             if (Buffer* b = client->add<Buffer>(nid, 1)) {
                 b->mem = mem;
