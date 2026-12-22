@@ -439,6 +439,7 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8};
 	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4};
 	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 24, 1};
+	if (bpf_path_has(p, "gpuMem") || bpf_path_has(p, "gpu_mem")) return (struct bpf_stub_meta){1, 8, 8};
 	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 8};
 	return (struct bpf_stub_meta){1, 4, 4};
 }
@@ -460,9 +461,10 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 		if (a->b && a->c >= 8)
 			__builtin_memcpy(&path_ptr, (const void *)a->b, 8);
 		const char *p = (const char *)(uintptr_t)path_ptr;
-		/* Only emulate netd/connectivity BPF maps; let optional subsystems
-		 * (e.g. memevents) see ENOENT and degrade cleanly. */
-		if (!p || (!bpf_path_has(p, "netd_shared/") && !bpf_path_has(p, "net_shared/")))
+		/* Emulate netd/connectivity and gpuMem BPF maps; let optional
+		 * subsystems (e.g. memevents) see ENOENT and degrade cleanly. */
+		if (!p || (!bpf_path_has(p, "netd_shared/") && !bpf_path_has(p, "net_shared/") &&
+			   !bpf_path_has(p, "gpuMem") && !bpf_path_has(p, "gpu_mem")))
 			return TAWC_ENOENT;
 		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
 		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);

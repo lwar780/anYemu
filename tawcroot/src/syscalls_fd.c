@@ -367,9 +367,13 @@ static long handle_fcntl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * or above the base, which broke guests holding that many fds.) */
 	long sr;
 	if (tawcroot_shm_seal_fcntl(fd, op, a3, &sr)) return sr;
-	return TAWC_RAW(TAWC_SYS_fcntl, fd, op, a3, 0, 0, 0);
+	long rv = TAWC_RAW(TAWC_SYS_fcntl, fd, op, a3, 0, 0, 0);
+	if ((rv == TAWC_EACCES || rv == TAWC_EINVAL) &&
+	    (op == 37 /* F_OFD_SETLK */ || op == 38 /* F_OFD_SETLKW */) &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return 0;
+	return rv;
 }
-
 /* glibc's __closefrom_fallback opens /proc/self/fd, getdents64-iterates,
  * and close()s every fd >= start_fd. Each pass that closed at least one
  * fd triggers an lseek(0)+retry to handle "closes mid-iteration may

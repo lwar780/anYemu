@@ -1252,6 +1252,19 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 			return tawcroot_proc_shadow_access(kind, mode);
 	}
 
+	/* Android 14+ Safer DCL rejects APKs/JARs if access(path, W_OK) == 0.
+	 * Report read-only system partitions as EROFS for W_OK in init sessions. */
+	if ((mode & 2 /* W_OK */) &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION)) {
+		const char *p = scratch->buf[0];
+		if ((p[0] == '/' &&
+		    ((memcmp(p, "/system/", 8) == 0) ||
+		     (memcmp(p, "/system_ext/", 12) == 0) ||
+		     (memcmp(p, "/product/", 9) == 0) ||
+		     (memcmp(p, "/vendor/", 8) == 0) ||
+		     (memcmp(p, "/apex/", 6) == 0))))
+			return TAWC_EROFS;
+	}
 	/* W_OK probes declare write intent: the kernel answers EROFS for
 	 * access(W_OK) on a read-only fs, which is exactly what the
 	 * central check produces. R_OK/X_OK/F_OK observe only. */
