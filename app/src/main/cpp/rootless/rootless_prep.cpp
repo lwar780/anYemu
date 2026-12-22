@@ -111,6 +111,18 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "    disabled\n"
         "    oneshot\n"
         "    override\n"
+        // Flattened APEXes cannot be loop-mounted by stock apexd, so apexd
+        // reports no active APEXes and PackageManager skips /apex/*/priv-app.
+        // vine_apex_service serves android.apex.IApexService for /apex/*.
+        "service apexd /system/bin/vine_apex_service\n"
+        "    interface aidl apexservice\n"
+        "    class core\n"
+        "    user root\n"
+        "    group system\n"
+        "    oneshot\n"
+        "    disabled\n"
+        "    override\n"
+        "\n"
         "\n"
         // One-boot diagnostics: capture the logcat ring even when a boot
         // hangs or crashes; on shutdown capture again before exit.
@@ -637,7 +649,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         closedir(d);
     }
 
-    if (!copy_apex_packages(R, error)) return false;
+    // APEX APKs are now scanned directly from /apex/<name>/{priv-app,app} via vine_apex_service.
+    (void)copy_apex_packages;
 
     if (!strip_reboot_on_failure(R, error)) return false;
 
@@ -901,6 +914,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!copy_mode(o.lib_dir + "/libvine_power_hal.so",
                        R + "/vendor/bin/hw/vendor.waydroid.power-service", 0755, error))
             return false;
+        if (!copy_mode(o.lib_dir + "/libvine_apex_service.so",
+                       R + "/system/bin/vine_apex_service", 0755, error))
+            return false;
         const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
         if (!mkdirs_or_fail(vintf_dir, error) ||
             !write_mode(vintf_dir + "/anymeu_power.xml",
@@ -1074,6 +1090,16 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
                        beq_clat, nop, sizeof nop);
+        // libandroid_net_connectivity_com_android_net_module_util_jni.so:
+        // skip KeySize/ValueSize checks and F_OFD_SETLK on stub BPF memfds.
+        const std::string bpfjni = R + "/apex/com.android.tethering/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so";
+        static const unsigned char bne_key[4] = {0x21, 0x0a, 0x00, 0x54};
+        static const unsigned char bne_val[4] = {0xa1, 0x05, 0x00, 0x54};
+        static const unsigned char bl_fcntl[4] = {0xe1, 0x0a, 0x00, 0x94};
+        static const unsigned char mov_w0_0[4] = {0x00, 0x00, 0x80, 0x52};
+        (void)patch_at(bpfjni, 0x4a08, bne_key, nop, sizeof nop);
+        (void)patch_at(bpfjni, 0x4aa4, bne_val, nop, sizeof nop);
+        (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
     }
     return mkdirs_or_fail(l.run + "/pulse", error);
 }

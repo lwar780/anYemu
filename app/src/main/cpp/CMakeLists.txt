@@ -154,11 +154,21 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_link_libraries(vine_power_hal PRIVATE binder_ndk log)
     target_link_options(vine_power_hal PRIVATE --target=aarch64-linux-android30
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    add_executable(vine_apex_service
+        apex_service/apex_service_main.cpp
+    )
+    target_compile_options(vine_apex_service PRIVATE --target=aarch64-linux-android30)
+    target_link_libraries(vine_apex_service PRIVATE binder_ndk log)
+    target_link_options(vine_apex_service PRIVATE --target=aarch64-linux-android30
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service)
 if(TARGET vine_power_hal)
     list(APPEND VINE_GUEST_TOOLS vine_power_hal)
+if(TARGET vine_apex_service)
+    list(APPEND VINE_GUEST_TOOLS vine_apex_service)
+endif()
 endif()
 foreach(tool ${VINE_GUEST_TOOLS})
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
