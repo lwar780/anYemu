@@ -647,16 +647,12 @@ bool patch_at(const std::string& path, size_t off, const unsigned char* from,
     return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
 }
 
-// The guest's screen times out after 30 s (settings_system.xml
-// screen_off_timeout=30000) and SurfaceFlinger sets display power mode 0 ->
-// black screen right after boot animation, because no touch input arrives
-// until the user touches the window. Keep the display awake.
-static void disable_guest_screen_timeout(const Layout& l) {
-    const std::string path = l.data + "/system/users/0/settings_system.xml";
+static void set_settings_xml_value(const std::string& path, const std::string& name,
+                                   const std::string& value) {
     const auto text = read_file(path);
     if (!text) return;
     std::string out = *text;
-    const std::string key = "name=\"screen_off_timeout\"";
+    const std::string key = "name=\"" + name + "\"";
     size_t pos = 0;
     bool changed = false;
     while ((pos = out.find(key, pos)) != std::string::npos) {
@@ -669,16 +665,29 @@ static void disable_guest_screen_timeout(const Layout& l) {
         const size_t start = vpos + 7;
         const size_t end = out.find('"', start);
         if (end == std::string::npos) break;
-        if (out.compare(start, end - start, "2147483647") != 0) {
-            out.replace(start, end - start, "2147483647");
+        if (out.compare(start, end - start, value) != 0) {
+            out.replace(start, end - start, value);
             changed = true;
         }
-        pos = start + 10;
+        pos = start + value.size();
     }
     if (changed) {
         std::string err;
         (void)write_mode(path, out, 0600, &err);
     }
+}
+
+// Keep the guest display awake without touch input:
+// - screen_off_timeout (settings_system.xml) defaults to 30 s.
+// - SystemUI's keyguard window sets WindowManager.LayoutParams.userActivityTimeout
+//   to 10 s ("user_activity_timeout_override" event); PowerManagerService takes
+//   min(screenOffTimeout, override) and sleeps ~10 s after boot animation.
+// Disabling the keyguard (Settings.Secure lockscreen.disabled=1) removes that
+// override.
+static void keep_guest_awake(const Layout& l) {
+    const std::string user0 = l.data + "/system/users/0/";
+    set_settings_xml_value(user0 + "settings_system.xml", "screen_off_timeout", "2147483647");
+    set_settings_xml_value(user0 + "settings_secure.xml", "lockscreen.disabled", "1");
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
@@ -1179,7 +1188,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(bpfjni, 0x4aa4, bne_val, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
     }
-    disable_guest_screen_timeout(l);
+    keep_guest_awake(l);
     return mkdirs_or_fail(l.run + "/pulse", error);
 }
 
