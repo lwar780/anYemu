@@ -916,6 +916,19 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         // image. The Waydroid graphics.composer@2.1-service blocks on
         // IWaydroidTask/default before it registers IComposer, so put the
         // service in the vendor partition where its libs/rc belong.
+        // OEM GSIs with config_enableWifiDisplay=true require FEATURE_WIFI_DIRECT
+        // during OnBootPhase_520 or WifiDisplayAdapter throws RuntimeException.
+        const std::string perm_dir = R + "/vendor/etc/permissions";
+        if (mkdirs_or_fail(perm_dir, error)) {
+            const std::string wd_xml = perm_dir + "/android.hardware.wifi.direct.xml";
+            if (!exists(wd_xml)) {
+                (void)write_file(wd_xml,
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                    "<permissions>\n"
+                    "    <feature name=\"android.hardware.wifi.direct\" />\n"
+                    "</permissions>\n", 0644, error);
+            }
+        }
         if (!mkdirs_or_fail(R + "/vendor/bin/hw", error) ||
             !copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
                        R + "/vendor/bin/hw/vendor.waydroid.task@1.0-service", 0755, error))

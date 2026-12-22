@@ -1101,6 +1101,15 @@ static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 			if (stub >= 0) return stub;
 		}
 	}
+	/* PF_KEY (AF_KEY = 15): Android's synchronizeKernelRCU() opens and
+	 * immediately closes a PF_KEY socket; host SELinux denies it with
+	 * EACCES (-13), causing NetworkStats / netd trafficSwapActiveStatsMap
+	 * to throw ServiceSpecificException and crash system_server. */
+	if ((rv == TAWC_EACCES || rv == TAWC_EPERM) && (int)args->a == 15 &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION)) {
+		long stub = open_uevent_stub(args->b, 0);
+		if (stub >= 0) return stub;
+	}
 	return tawcroot_ports_socket(rv, args->a, args->b);
 }
 
