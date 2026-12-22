@@ -688,6 +688,11 @@ static void keep_guest_awake(const Layout& l) {
     const std::string user0 = l.data + "/system/users/0/";
     set_settings_xml_value(user0 + "settings_system.xml", "screen_off_timeout", "2147483647");
     set_settings_xml_value(user0 + "settings_secure.xml", "lockscreen.disabled", "1");
+    // The keyguard still shows while the device is unprovisioned, and its
+    // window keeps the 10 s userActivityTimeout override. Mark provisioning
+    // done so the keyguard stays off and no override sleeps the display.
+    set_settings_xml_value(user0 + "settings_secure.xml", "user_setup_complete", "1");
+    set_settings_xml_value(user0 + "settings_global.xml", "device_provisioned", "1");
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {

@@ -609,6 +609,18 @@ void Instance::poll() {
             fail("Android did not finish booting in " + std::to_string(cfg_.boot_timeout_s) + " s");
         }
     }
+    // Keep the guest awake without host touch input: SystemUI's keyguard
+    // window sets WindowManager.LayoutParams.userActivityTimeout=10 s
+    // (user_activity_timeout_override), so PowerManagerService sleeps the
+    // display ~10 s after boot animation. A KEYCODE_WAKEUP injection is user
+    // activity and resets that timer.
+    if (phase_ == Phase::Up) {
+        const int64_t now = monotonic_ms();
+        if (now - last_wake_ms_ >= 4000) {
+            last_wake_ms_ = now;
+            exec_detached({"input", "keyevent", "224"});
+        }
+    }
 }
 
 void Instance::fail(const std::string& why) {
