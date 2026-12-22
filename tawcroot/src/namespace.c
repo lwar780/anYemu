@@ -838,6 +838,9 @@ static long namespace_signal(const tawcroot_syscall_args *a, ucontext_t *uc)
     if (!init) return TAWC_RAW(a->nr, a->a, a->b, a->c, a->d, 0, 0);
     switch (a->nr) {
     case __NR_kill:
+        /* ART Signal Catcher aborts in GetOatQuickMethodHeader when walking
+         * threads currently inside tawcroot's SIGSYS frame on SIGQUIT. */
+        if (a->b == 3 /* SIGQUIT */) return 0;
         if (pid == -1) return kill_many(-1, a->b);
         if (pid <= 0) return kill_many(pid ? -pid : TAWC_RAW(__NR_getpgid, 0, 0, 0, 0, 0, 0), a->b);
         if (!tawcroot_namespace_is_guest(pid)) return TAWC_ESRCH;
@@ -852,6 +855,7 @@ static long namespace_signal(const tawcroot_syscall_args *a, ucontext_t *uc)
         return TAWC_RAW(__NR_tkill, pid, a->b, 0, 0, 0, 0);
     case __NR_tgkill:
     case __NR_rt_tgsigqueueinfo:
+        if (a->c == 3 /* SIGQUIT */) return 0;
         if (pid <= 0 || !tawcroot_namespace_is_guest(pid)) return pid <= 0 ? TAWC_EINVAL : TAWC_ESRCH;
         if (tid == init && init_drops(pid, a->c)) {
             long probe = TAWC_RAW(__NR_tgkill, pid, tid, 0, 0, 0, 0);
