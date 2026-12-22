@@ -727,6 +727,8 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 	 * system-uid settings lookups (same shape as getContentProviderExternal). */
 	const bool early_settings = !t->is_reply &&
 		sp->euid == 1000 && tp && tp->euid == 1000 &&
+		/* Not service_manager (addService("settings") must keep its binder). */
+		b->target_node && b->target_node != tp->ctx->mgr &&
 		parcel_has_u16(data, sec->data_size, "settings");
 	if (early_settings)
 		logf_("settings txn code=%u sp=%d tp=%d same=%d objs=%zu", t->code,
