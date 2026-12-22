@@ -1809,7 +1809,7 @@ static long handle_symlinkat(const tawcroot_syscall_args *args,
 		 * after a no-op tmpfs mount on /data/user; /data/user/0 is already
 		 * bound to /data/data, so report success instead of EINVAL. */
 		if ((tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
-		    strcmp(tgt, "/data/data") == 0)
+		    tn == 10 && memcmp(tgt, "/data/data", 10) == 0)
 			return 0;
 		return TAWC_EINVAL; /* can't create / */
 	}
@@ -1817,7 +1817,7 @@ static long handle_symlinkat(const tawcroot_syscall_args *args,
 			   (long)t.path, 0, 0, 0);
 	if ((rv == TAWC_EEXIST || rv == TAWC_EACCES) &&
 	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
-	    strcmp(tgt, "/data/data") == 0)
+	    tn == 10 && memcmp(tgt, "/data/data", 10) == 0)
 		return 0;
 	if (!rv && tawcroot_owners_on()) tawcroot_owners_created_at(t.fd, t.path);
 	return rv;
