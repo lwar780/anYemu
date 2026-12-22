@@ -103,7 +103,6 @@ binder_status_t on_transact(AIBinder*, transaction_code_t code,
     }
     return STATUS_OK;
 }
-
 }  // namespace
 
 int main() {
@@ -111,10 +110,10 @@ int main() {
     scan_flattened_apexes();
     write_apex_info_list_xml();
     __system_property_set("apexd.status", "activated");
-    __system_property_set("apexd.status", "ready");
     LOGI("vine_apex_service: serving %zu flattened apexes", g_apexes.size());
 
     ABinderProcess_setThreadPoolMaxThreadCount(2);
+    ABinderProcess_startThreadPool();
     AIBinder_Class* cls = AIBinder_Class_define(
         "android.apex.IApexService", on_create, on_destroy, on_transact);
     AIBinder* binder = AIBinder_new(cls, nullptr);
