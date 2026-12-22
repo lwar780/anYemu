@@ -723,7 +723,7 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 				 * handle, so the receiver keeps object identity (libbinder returns
 				 * the local BBinder, not a BinderProxy). */
 				inc_node(n, type == BINDER_TYPE_BINDER, false, NULL);
-				if (g_xlate_log++ < 400) logf_("sameproc binder pid=%d type=%u ptr=%llu", sp->guest_pid, type,
+				logf_("sameproc binder pid=%d type=%u ptr=%llu", sp->guest_pid, type,
 				      (unsigned long long)fo.binder);
 				continue;
 			}
@@ -746,7 +746,7 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 				fo.binder = n->ptr;
 				fo.cookie = n->cookie;
 				inc_node(n, strong, false, NULL);
-				if (g_xlate_log++ < 400) logf_("sameproc handle pid=%d -> binder ptr=%llu",
+				logf_("sameproc handle pid=%d -> binder ptr=%llu",
 				      tp->guest_pid, (unsigned long long)n->ptr);
 			} else {
 				struct ref *r = get_ref_for_node(tp, n);
@@ -754,8 +754,7 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 				fo.binder = 0;
 				fo.handle = r->desc;
 				fo.cookie = 0;
-				if (g_xlate_log++ < 400) logf_("handle pid=%d owner=%d -> proxy handle=%u",
-				      tp->guest_pid, n->proc ? n->proc->guest_pid : -1, r->desc);
+				g_xlate_log++;
 			}
 			memcpy(obj, &fo, sizeof fo);
 		} else if (type == BINDER_TYPE_FD) {
