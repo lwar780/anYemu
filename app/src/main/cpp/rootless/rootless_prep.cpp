@@ -462,7 +462,10 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
         // the directory, whatever its name (e.g. netbpfload.35rc).
         if (!S_ISREG(st.st_mode)) continue;
         const auto text = read_file(p);
-        if (!text || text->find("reboot_on_failure") == std::string::npos) continue;
+        if (!text) continue;
+        const bool has_reboot = text->find("reboot_on_failure") != std::string::npos;
+        const bool has_memfd = text->find("use_memfd") != std::string::npos;
+        if (!has_reboot && !has_memfd) continue;
         std::string out;
         out.reserve(text->size());
         size_t pos = 0;
@@ -471,10 +474,18 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
             const size_t len = nl == std::string::npos ? text->size() - pos : nl - pos;
             const std::string line = text->substr(pos, len);
             const size_t first = line.find_first_not_of(" \t");
-            const bool drop = first != std::string::npos &&
-                              line.compare(first, 17, "reboot_on_failure") == 0 &&
-                              (line.size() == first + 17 || line[first + 17] == ' ' ||
-                               line[first + 17] == '\t' || line[first + 17] == '\r');
+            bool drop = first != std::string::npos &&
+                        line.compare(first, 17, "reboot_on_failure") == 0 &&
+                        (line.size() == first + 17 || line[first + 17] == ' ' ||
+                         line[first + 17] == '\t' || line[first + 17] == '\r');
+            // OEM init.rc forces sys.use_memfd=false (its kernel lacks the
+            // ashmem ioctls on memfd; we do have them). Without memfd
+            // libcutils opens /dev/ashmem, which does not exist here, and
+            // system_server dies in ApplicationSharedMemory ("Failed to
+            // create ashmem"). Drop the override so the waydroid.prop
+            // value sys.use_memfd=true stands.
+            if (first != std::string::npos && line.compare(first, 24, "setprop sys.use_memfd ") == 0)
+                drop = true;
             if (!drop) {
                 out += line;
                 if (nl != std::string::npos) out += '\n';
@@ -776,6 +787,96 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!mkdirs_or_fail(vlib, error) ||
             !copy_mode(o.lib_dir + "/libwaydroid_libhidlbase.so", vlib + "/libhidlbase.so", 0644, error))
             return false;
+
+        // Stock-GSI VNDK interface libs (android.hardware.*@x.y.so in the
+        // VNDK APEX) are compiled against the stock libhwbinder ABI: their
+        // BnHw* vtables place onTransact at +0x58, while Waydroid's
+        // libhidlbase dispatches it at +0x60 (IBinder gained isHostHwBinder
+        // after remoteBinder). A vendor service that implements such an
+        // interface (configstore@1.1, memtrack@1.0, cas@1.2, graphics
+        // allocators) therefore jumps to the destructor slot on the first
+        // interfaceChain and SIGSEGVs. Give those binaries the stock
+        // libhidlbase (from the guest's own VNDK APEX), renamed to the
+        // same 14-char length (libhidlbas2.so) and rewritten into their
+        // DT_NEEDED string in place. Services whose interface libs all
+        // live in /vendor/lib64 (Waydroid-built, patched ABI) keep the
+        // Waydroid libhidlbase.
+        std::string stock;
+        for (const char* p : {"/apex/com.android.vndk.v33/lib64/libhidlbase.so",
+                              "/apex/com.android.vndk.v34/lib64/libhidlbase.so",
+                              "/system/lib64/libhidlbase.so"}) {
+            const auto f = read_file(R + p);
+            if (f) { stock = *f; break; }
+        }
+        if (!stock.empty()) {
+            const std::string sp = vlib + "/libhidlbas2.so";
+            if (!write_file_atomic(sp, stock, 0644) || chmod(sp.c_str(), 0644) != 0)
+                return fail_errno(error, "write " + sp);
+            DIR* d = opendir((R + "/vendor/bin/hw").c_str());
+            if (d) {
+                bool ok = true;
+                while (ok) {
+                    dirent* e = readdir(d);
+                    if (!e) break;
+                    const std::string n = e->d_name;
+                    if (n == "." || n == "..") continue;
+                    const std::string fpath = R + "/vendor/bin/hw/" + n;
+                    struct stat st{};
+                    if (lstat(fpath.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+                    const auto f = read_file(fpath);
+                    if (!f || f->find("libhidlbase.so") == std::string::npos) continue;
+                    bool needs_stock = false;
+                    for (size_t i = 0; i + 17 < f->size() && !needs_stock; ++i) {
+                        const bool hw = f->compare(i, 17, "android.hardware.") == 0;
+                        const bool hidl = f->compare(i, 12, "android.hidl.") == 0;
+                        if (!hw && !hidl) continue;
+                        if (i > 0 && (unsigned char)(*f)[i - 1] >= 33) continue;  // tail of a longer string
+                        size_t j = i;
+                        while (j < f->size() && (unsigned char)(*f)[j] >= 33 && (unsigned char)(*f)[j] < 127) ++j;
+                        if (j >= f->size()) break;
+                        const std::string name = f->substr(i, j - i);
+                        if (name.size() > 3 && name.compare(name.size() - 3, 3, ".so") == 0 &&
+                            !path_exists(R + "/vendor/lib64/" + name))
+                            needs_stock = true;
+                        i = j;
+                    }
+                    if (!needs_stock) continue;
+                    std::string out = *f;
+                    const char from[] = "libhidlbase.so";
+                    for (size_t pos = 0; (pos = out.find(from, pos)) != std::string::npos; pos += 14)
+                        memcpy(&out[pos], "libhidlbas2.so", 14);
+                    const mode_t mode = st.st_mode & 0777;
+                    if (!write_file_atomic(fpath, out, mode) || chmod(fpath.c_str(), mode) != 0) {
+                        ok = fail_errno(error, "rewrite " + fpath);
+                        break;
+                    }
+                }
+                closedir(d);
+            }
+        }
+    }
+    // NothingOS' libntf.so declares the AArch64 BTI property but its
+    // GetNtFeature entry point has no BTI landing pad; the loader maps its
+    // pages PROT_BTI (the CPU advertises BTI) and surfaceflinger dies with
+    // SIGILL on the first PLT call into it. Clear the BTI bit from the GNU
+    // property note (keep PAC) so its pages load without PROT_BTI.
+    {
+        const std::string ntf = R + "/system_ext/lib64/libntf.so";
+        if (const auto f = read_file(ntf)) {
+            static const char from_bytes[16] = {0, 0, 0, (char)0xc0, 4, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0};
+            static const char to_bytes[16] = {0, 0, 0, (char)0xc0, 4, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0};
+            const std::string from(from_bytes, 16), to(to_bytes, 16);
+            const size_t pos = f->find(from);
+            if (pos != std::string::npos) {
+                std::string out = *f;
+                out.replace(pos, 16, to);
+                struct stat st{};
+                mode_t mode = 0644;
+                if (stat(ntf.c_str(), &st) == 0) mode = st.st_mode & 0777;
+                if (!write_file_atomic(ntf, out, mode) || chmod(ntf.c_str(), mode) != 0)
+                    return fail_errno(error, "write " + ntf);
+            }
+        }
     }
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
                   !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
