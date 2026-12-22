@@ -687,21 +687,6 @@ static int take_fd(struct req_cursor *c, int *budget)
 	return c->fds[c->next_fd++];
 }
 
-/* True if the parcel data contains the UTF-16 string. */
-static bool parcel_has_u16(const uint8_t *d, size_t n, const char *ascii)
-{
-	size_t len = strlen(ascii);
-	if (len > 127 || n < 2 * len) return false;
-	uint8_t pat[256];
-	for (size_t i = 0; i < len; i++) {
-		pat[2 * i] = (uint8_t)ascii[i];
-		pat[2 * i + 1] = 0;
-	}
-	for (size_t p = 0; p + 2 * len <= n; p++)
-		if (!memcmp(d + p, pat, 2 * len)) return true;
-	return false;
-}
-
 /* Copy the section into the target buffer and translate its objects.
  * Returns 0 or the BR_* error for the sender. */
 static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
@@ -720,19 +705,6 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 	size_t count = sec->offsets_size / 8;
 	struct ptr_slot *slots = count ? xcalloc(count, sizeof *slots) : NULL;
 	uint32_t err = 0;
-	/* Early-boot workaround (see below): system_server's display thread
-	 * reads DeviceConfig "settings" before setSystemProcess() registered the
-	 * system ProcessRecord, so AMS getContentProviderImpl throws
-	 * "Unable to find app for caller". Drop strong-binder arguments of
-	 * system-uid settings lookups (same shape as getContentProviderExternal). */
-	const bool early_settings = !t->is_reply &&
-		sp->euid == 1000 && tp && tp->euid == 1000 &&
-		/* Not service_manager (addService("settings") must keep its binder). */
-		b->target_node && b->target_node != tp->ctx->mgr &&
-		parcel_has_u16(data, sec->data_size, "settings");
-	if (early_settings)
-		logf_("settings txn code=%u sp=%d tp=%d same=%d objs=%zu", t->code,
-		      sp->guest_pid, tp->guest_pid, sp == tp, count);
 	size_t i = 0;
 	for (; i < count; i++) {
 		uint32_t type;
@@ -745,16 +717,6 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			struct node *n = find_node(sp, fo.binder);
 			if (!n) n = new_node(sp, fo.binder, fo.cookie, fo.flags);
 			else if (n->cookie != fo.cookie) { err = BR_FAILED_REPLY; break; }
-			if (early_settings) {
-				fo.hdr.type = BINDER_TYPE_BINDER;
-				fo.flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
-				fo.binder = 0;
-				fo.cookie = 0;
-				memcpy(obj, &fo, sizeof fo);
-				logf_("nulled binder arg for settings txn pid=%d type=%u",
-				      sp->guest_pid, type);
-				continue;
-			}
 			if (sp == tp) {
 				/* Same-process transfer: like the kernel binder driver, deliver the
 				 * sender's own binder pointer back (BINDER_TYPE_BINDER) instead of a
@@ -779,16 +741,6 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			if (!sr) { err = BR_FAILED_REPLY; break; }
 			struct node *n = sr->node;
 			bool strong = type == BINDER_TYPE_HANDLE;
-			if (early_settings) {
-				fo.hdr.type = BINDER_TYPE_BINDER;
-				fo.flags = 0x7f | FLAT_BINDER_FLAG_ACCEPTS_FDS;
-				fo.binder = 0;
-				fo.cookie = 0;
-				memcpy(obj, &fo, sizeof fo);
-				logf_("nulled handle arg for settings txn pid=%d type=%u",
-				      sp->guest_pid, type);
-				continue;
-			}
 			if (n->proc == tp) {
 				fo.hdr.type = strong ? BINDER_TYPE_BINDER : BINDER_TYPE_WEAK_BINDER;
 				fo.binder = n->ptr;
@@ -877,6 +829,45 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 	return err;
 }
 
+/* True if the parcel data contains the UTF-16 string. */
+static bool parcel_has_u16(const uint8_t *d, size_t n, const char *ascii)
+{
+	size_t len = strlen(ascii);
+	if (len > 127 || n < 2 * len) return false;
+	uint8_t pat[256];
+	for (size_t i = 0; i < len; i++) {
+		pat[2 * i] = (uint8_t)ascii[i];
+		pat[2 * i + 1] = 0;
+	}
+	for (size_t p = 0; p + 2 * len <= n; p++)
+		if (!memcmp(d + p, pat, 2 * len)) return true;
+	return false;
+}
+
+/* Reply to the caller with a null ContentProviderHolder: no-exception status 0
+ * followed by the typed-object presence 0. */
+static void send_null_provider_reply(struct thread *th)
+{
+	struct proc *p = th->proc;
+	struct buffer *b = alloc_buffer(p, 8);
+	if (!b) return;
+	memset(p->buf + b->off, 0, 8);
+	b->data_size = 8;
+	b->offsets_size = 0;
+	b->async = false;
+	struct txn *rt = xcalloc(1, sizeof *rt);
+	rt->work.type = W_TXN;
+	list_init(&rt->work.entry);
+	rt->buf = b;
+	b->txn = rt;
+	rt->to_proc = p;
+	rt->to_thread = th;
+	rt->is_reply = true;
+	enqueue_thread(th, new_work(W_COMPLETE, 0), true);
+	enqueue_thread(th, &rt->work, false);
+	wake_thread(th);
+}
+
 static void handle_transaction(struct thread *th, const struct binder_transaction_data *tr,
 			       bool is_reply, struct req_cursor *c)
 {
@@ -933,6 +924,27 @@ static void handle_transaction(struct thread *th, const struct binder_transactio
 				if (tmp->from && tmp->from->proc == tp) { target_thread = tmp->from; break; }
 			}
 		}
+	}
+
+	/* Early boot: system_server's display thread reads DeviceConfig("settings")
+	 * through AMS getContentProvider before setSystemProcess() registered
+	 * its ProcessRecord; AMS throws SecurityException on android.display
+	 * and kills the system process. Answer the lookup with a null
+	 * ContentProviderHolder: Settings tolerates a null provider and
+	 * DeviceConfig falls back to defaults. */
+	if (!is_reply && !(tr->flags & TF_ONE_WAY) && tr->code == 33 && data &&
+	    p->euid == 1000 && tp->euid == 1000 && target_node != p->ctx->mgr &&
+	    parcel_has_u16(data, sec.data_size, "settings")) {
+		int fdb = (int)sec.nfds;
+		while (fdb > 0) {
+			int fd = take_fd(c, &fdb);
+			if (fd < 0) break;
+			close(fd);
+		}
+		logf_("synthetic null holder for settings getContentProvider pid=%d",
+		      p->guest_pid);
+		send_null_provider_reply(th);
+		return;
 	}
 
 	bool secctx = !is_reply && target_node && target_node->secctx;
