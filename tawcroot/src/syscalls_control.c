@@ -461,7 +461,7 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 			__builtin_memcpy(&path_ptr, (const void *)a->b, 8);
 		const char *p = (const char *)(uintptr_t)path_ptr;
 		/* Only emulate netd/connectivity BPF maps; let optional subsystems
-		 * (e.g. /sys/fs/bpf/memevents/*) see ENOENT and degrade cleanly. */
+		 * (e.g. memevents) see ENOENT and degrade cleanly. */
 		if (!p || (!bpf_path_has(p, "netd_shared/") && !bpf_path_has(p, "net_shared/")))
 			return TAWC_ENOENT;
 		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
