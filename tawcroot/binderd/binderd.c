@@ -687,6 +687,21 @@ static int take_fd(struct req_cursor *c, int *budget)
 	return c->fds[c->next_fd++];
 }
 
+/* True if the parcel data contains the UTF-16 string. */
+static bool parcel_has_u16(const uint8_t *d, size_t n, const char *ascii)
+{
+	size_t len = strlen(ascii);
+	if (len > 127 || n < 2 * len) return false;
+	uint8_t pat[256];
+	for (size_t i = 0; i < len; i++) {
+		pat[2 * i] = (uint8_t)ascii[i];
+		pat[2 * i + 1] = 0;
+	}
+	for (size_t p = 0; p + 2 * len <= n; p++)
+		if (!memcmp(d + p, pat, 2 * len)) return true;
+	return false;
+}
+
 /* Copy the section into the target buffer and translate its objects.
  * Returns 0 or the BR_* error for the sender. */
 static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
@@ -718,6 +733,20 @@ static uint32_t translate(struct thread *sender, struct proc *tp, struct txn *t,
 			if (!n) n = new_node(sp, fo.binder, fo.cookie, fo.flags);
 			else if (n->cookie != fo.cookie) { err = BR_FAILED_REPLY; break; }
 			if (sp == tp) {
+				if (parcel_has_u16(data, sec->data_size, "settings")) {
+					/* Early-boot workaround: system_server's
+					 * DisplayModeDirector reads DeviceConfig before
+					 * ActivityManagerService.setSystemProcess registered its
+					 * ProcessRecord, so AMS getContentProviderImpl throws
+					 * "Unable to find app for caller". Drop the caller binder
+					 * (like getContentProviderExternal does) so AMS skips
+					 * the lookup. */
+					fo.binder = 0;
+					fo.cookie = 0;
+					memcpy(obj, &fo, sizeof fo);
+					logf_("nulled caller for settings txn pid=%d", sp->guest_pid);
+					continue;
+				}
 				/* Same-process transfer: like the kernel binder driver, deliver the
 				 * sender's own binder pointer back (BINDER_TYPE_BINDER) instead of a
 				 * handle, so the receiver keeps object identity (libbinder returns
