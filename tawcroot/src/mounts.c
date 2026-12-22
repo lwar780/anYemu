@@ -377,20 +377,25 @@ static long add_entry(const char *abs, const char *src, const char *type,
                       const char *source, int ro, uint32_t id)
 {
     if (!abs[1]) return TAWC_EBUSY;   /* over the root: not emulated */
+    int slot = -1;
     for (int i = 0; i < MAX_MOUNTS; ++i) {
-        struct entry *e = &g_tab->e[i];
-        if (e->id) continue;
-        if (tawc_str_copy(e->dst, sizeof e->dst, abs + 1) < 0 ||
-            tawc_str_copy(e->src, sizeof e->src, src) < 0) return TAWC_ENAMETOOLONG;
-        (void)tawc_str_copy(e->type, sizeof e->type, type);
-        if (tawc_str_copy(e->source, sizeof e->source, source) < 0)
-            (void)tawc_str_copy(e->source, sizeof e->source, type);
-        e->ro = ro ? 1 : 0;
-        e->id = id ? id : g_tab->next_id++;
-        bump();
-        return 0;
+        if (g_tab->e[i].id && tawc_streq(g_tab->e[i].dst, abs + 1)) {
+            slot = i;
+            break;
+        }
+        if (slot < 0 && !g_tab->e[i].id) slot = i;
     }
-    return TAWC_ENOSPC;
+    if (slot < 0) return TAWC_ENOSPC;
+    struct entry *e = &g_tab->e[slot];
+    if (tawc_str_copy(e->dst, sizeof e->dst, abs + 1) < 0 ||
+        tawc_str_copy(e->src, sizeof e->src, src) < 0) return TAWC_ENAMETOOLONG;
+    (void)tawc_str_copy(e->type, sizeof e->type, type);
+    if (tawc_str_copy(e->source, sizeof e->source, source) < 0)
+        (void)tawc_str_copy(e->source, sizeof e->source, type);
+    e->ro = ro ? 1 : 0;
+    e->id = id ? id : g_tab->next_id++;
+    bump();
+    return 0;
 }
 
 /* <store>/mnt/<id>, created with tmpfs's `mode=` (default 1777). */

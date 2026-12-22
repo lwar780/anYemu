@@ -515,7 +515,9 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
         if (!text) continue;
         const bool has_reboot = text->find("reboot_on_failure") != std::string::npos;
         const bool has_memfd = text->find("use_memfd") != std::string::npos;
-        if (!has_reboot && !has_memfd) continue;
+        const bool has_zygote_rst = text->find("onrestart restart") != std::string::npos &&
+                                    text->find("zygote") != std::string::npos;
+        if (!has_reboot && !has_memfd && !has_zygote_rst) continue;
         std::string out;
         out.reserve(text->size());
         size_t pos = 0;
@@ -535,6 +537,10 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
             // create ashmem"). Drop the override so the waydroid.prop
             // value sys.use_memfd=true stands.
             if (first != std::string::npos && line.compare(first, 24, "setprop sys.use_memfd ") == 0)
+                drop = true;
+            if (first != std::string::npos &&
+                line.compare(first, 17, "onrestart restart") == 0 &&
+                line.find("zygote", first + 17) != std::string::npos)
                 drop = true;
             if (!drop) {
                 out += line;
