@@ -468,7 +468,16 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
 		return fd;
 	}
-	case 4: /* BPF_MAP_GET_NEXT_KEY */
+	case 4:  /* BPF_MAP_GET_NEXT_KEY */
+	case 21: /* BPF_MAP_LOOKUP_AND_DELETE_ELEM */
+		return TAWC_ENOENT;
+	case 24: /* BPF_MAP_LOOKUP_BATCH */
+	case 25: /* BPF_MAP_LOOKUP_AND_DELETE_BATCH */
+	case 27: /* BPF_MAP_DELETE_BATCH */
+		if (a->b && a->c >= 36) {
+			unsigned int zero = 0;
+			__builtin_memcpy((unsigned char *)a->b + 32, &zero, 4);
+		}
 		return TAWC_ENOENT;
 	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
 		if (a->b && a->c >= 16) {
