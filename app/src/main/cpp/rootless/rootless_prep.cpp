@@ -1117,6 +1117,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
                        beq_clat, nop, sizeof nop);
+        // libnetworkstats.so: bypass BpfMap::abortOnMismatch() on stub BPF maps.
+        const std::string netstats = R + "/apex/com.android.tethering/lib64/libnetworkstats.so";
+        static const unsigned char sub_sp_160[4] = {0xff, 0x83, 0x05, 0xd1};
+        static const unsigned char ret_insn[4]   = {0xc0, 0x03, 0x5f, 0xd6};
+        for (off_t off : {off_t(0x1d3dc), off_t(0x1d74c), off_t(0x2504c),
+                          off_t(0x25284), off_t(0x2ed3c)}) {
+            (void)patch_at(netstats, off, sub_sp_160, ret_insn, sizeof ret_insn);
+        }
         // libandroid_net_connectivity_com_android_net_module_util_jni.so:
         // skip KeySize/ValueSize checks and F_OFD_SETLK on stub BPF memfds.
         const std::string bpfjni = R + "/apex/com.android.tethering/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so";

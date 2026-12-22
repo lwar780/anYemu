@@ -106,10 +106,10 @@ binder_status_t on_transact(AIBinder*, transaction_code_t code,
 
 binder_status_t on_audio_stub_transact(AIBinder*, transaction_code_t,
                                        const AParcel*, AParcel* out) {
-    // EX_UNSUPPORTED_OPERATION (-7): AudioSystem gets an immediate error
-    // instead of sleeping 5s per call waiting for crashing audioserver.
-    AParcel_writeInt32(out, -7);
-    AParcel_writeString(out, "stub", 4);
+    // EX_NONE + zeroed payload: prevents CaptureStateTracker and AudioService
+    // from treating the stub as dead and busy-looping at 100% CPU.
+    AParcel_writeInt32(out, 0);
+    for (int i = 0; i < 16; ++i) AParcel_writeInt32(out, 0);
     return STATUS_OK;
 }
 }  // namespace
