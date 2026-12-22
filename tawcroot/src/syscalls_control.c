@@ -514,6 +514,24 @@ static long handle_sched_setscheduler(const tawcroot_syscall_args *a, ucontext_t
 	return rv;
 }
 
+static long handle_kill(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	(void)uc;
+	if ((int)a->b == 3 /* SIGQUIT */ &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return 0;
+	return TAWC_RAW(TAWC_SYS_kill, a->a, a->b, 0, 0, 0, 0);
+}
+
+static long handle_tgkill(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	(void)uc;
+	if ((int)a->c == 3 /* SIGQUIT */ &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return 0;
+	return TAWC_RAW(TAWC_SYS_tgkill, a->a, a->b, a->c, 0, 0, 0);
+}
+
 
 void tawcroot_control_register(void)
 {
@@ -599,4 +617,6 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_setns,           handle_setns_fake);
 	tawcroot_dispatch_install(TAWC_SYS_bpf,             handle_bpf_fake);
 	tawcroot_dispatch_install(TAWC_SYS_sched_setscheduler, handle_sched_setscheduler);
+	tawcroot_dispatch_install(TAWC_SYS_kill,               handle_kill);
+	tawcroot_dispatch_install(TAWC_SYS_tgkill,             handle_tgkill);
 }
