@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 
 #include "errno_neg.h"
+#include "fdtab.h"
 #include "io.h"
 #include "loader_map.h"
 #include "path.h"
@@ -852,15 +853,42 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-selinux-class-perms", "", 0);
 	}
 	case TAWCROOT_PROC_SHADOW_SELINUX_CREATE: {
-		int sv[2];
-		long rv = TAWC_RAW(__NR_socketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0,
-				   (long)sv, 0, 0);
-		if (rv != 0) return rv;
-		const char ctx[] = "u:r:init:s0";
-		(void)TAWC_RAW(TAWC_SYS_write, sv[1], (long)ctx, (long)(sizeof ctx - 1), 0, 0, 0);
-		/* Keep sv[1] open so guest writes to sv[0] succeed; guest reads
-		 * the preloaded context. Kernel selinuxfs is write-then-read RPC. */
-		return sv[0];
+		/* libselinux security_compute_create_raw() opens /sys/fs/selinux/
+		 * create, writes "<scon> <tcon> <class>", reads the computed
+		 * context back and closes. One shared socketpair per process,
+		 * reserved (>= floor, hidden from guest /proc/self/fd listings):
+		 * each open drains stale bytes, enqueues the fallback context on
+		 * the write end and returns a CLOEXEC dup of the read end. A fresh
+		 * pair per open used to leak the peer forever: init calls this
+		 * for every service (~160x), and the inherited unnamed AF_UNIX
+		 * sockets aborted zygote's fork FD table ("Unable to get socket
+		 * name") and broke select() users (mdnsd FD_SET >= 1024). */
+		static int sv_r = -1, sv_w = -1;
+		if (sv_r < 0) {
+			int sv[2];
+			if (TAWC_RAW(__NR_socketpair, 1 /*AF_UNIX*/, 1 /*SOCK_STREAM*/, 0,
+				     (long)sv, 0, 0) != 0)
+				return TAWC_EMFILE;
+			long r0 = tawcroot_fd_reserve(sv[0]);
+			long r1 = tawcroot_fd_reserve(sv[1]);
+			if (r0 < 0 || r1 < 0) {
+				if (r0 >= 0) tawc_close((int)r0); else tawc_close(sv[0]);
+				if (r1 >= 0) tawc_close((int)r1); else tawc_close(sv[1]);
+				return r0 < 0 ? r0 : r1;
+			}
+			sv_r = (int)r0;
+			sv_w = (int)r1;
+		}
+		char junk[256];
+		while (TAWC_RAW(TAWC_SYS_recvfrom, sv_r, (long)junk, sizeof junk,
+				0x40 /*MSG_DONTWAIT*/, 0, 0) > 0) {}
+		while (TAWC_RAW(TAWC_SYS_recvfrom, sv_w, (long)junk, sizeof junk,
+				0x40 /*MSG_DONTWAIT*/, 0, 0) > 0) {}
+		static const char ctx[] = "u:r:init:s0";
+		(void)TAWC_RAW(TAWC_SYS_sendto, sv_w, (long)ctx, (long)(sizeof ctx - 1),
+			       0, 0, 0);
+		return TAWC_RAW(TAWC_SYS_fcntl, sv_r, 1030 /*F_DUPFD_CLOEXEC*/, 0,
+				0, 0, 0);
 	}
 	default:
 		return TAWC_EINVAL;
