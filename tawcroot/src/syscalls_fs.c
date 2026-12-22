@@ -276,6 +276,19 @@ static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	char *path = scratch->buf[0];
 	long fe = fetch_guest_path(scratch, 0, gpath);
 	if (fe) return fe;
+	/* Host SELinux (the app's untrusted_app domain) allows write on the
+	 * host's trace_marker but denies getattr: a guest that opens it (e.g.
+	 * zygote's atrace marker fd, which the guest remounts over /sys) gets
+	 * an fd whose fstat() fails with EACCES. Zygote's FileDescriptorTable::
+	 * Create then aborts the system_server fork with "Unable to stat N".
+	 * Serve this path from /dev/null instead: writable, stat-able and on
+	 * zygote's fd allowlist; guest tracing just goes nowhere. */
+	if (tawc_streq(path, "/sys/kernel/tracing/trace_marker") ||
+	    tawc_streq(path, "/sys/kernel/debug/tracing/trace_marker")) {
+		long nullfd = tawc_openat(AT_FDCWD, "/dev/null",
+					  O_RDWR | (flags & O_CLOEXEC), 0);
+		if (nullfd >= 0) return nullfd;
+	}
 	/* /proc/self/exe must open the guest executable file itself, not the
 	 * host /proc magic link that points at libtawcroot.so. bionic's
 	 * realpath() opens O_PATH, fstats the fd, readlinks
