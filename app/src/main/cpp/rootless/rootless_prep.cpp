@@ -458,7 +458,9 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
             ok = strip_reboot_on_failure_dir(p, error);
             continue;
         }
-        if (!S_ISREG(st.st_mode) || p.size() < 3 || p.compare(p.size() - 3, 3, ".rc") != 0) continue;
+        // AOSP init's Parser::ParseConfigDir parses every regular file in
+        // the directory, whatever its name (e.g. netbpfload.35rc).
+        if (!S_ISREG(st.st_mode)) continue;
         const auto text = read_file(p);
         if (!text || text->find("reboot_on_failure") == std::string::npos) continue;
         std::string out;
