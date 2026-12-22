@@ -1109,6 +1109,11 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(netd, 0x57a2c, cbnz_bw, nop, sizeof nop);
         (void)patch_at(netd, 0x57a74, cbnz_rt, nop, sizeof nop);
         (void)patch_at(netd, 0x57ab8, cbnz_xf, nop, sizeof nop);
+        // netd RouteController::sendNetlinkRequest: return 0 instead of -errno (-ENOTCONN)
+        // so ConnectivityService networkAdd/RemoveUidRangesParcel succeeds without CAP_NET_ADMIN.
+        static const unsigned char neg_w21_w0[4] = {0xf5, 0x03, 0x00, 0x4b};
+        static const unsigned char mov_w21_0[4]  = {0xf5, 0x03, 0x1f, 0x2a};
+        (void)patch_at(netd, 0x64bd0, neg_w21_w0, mov_w21_0, sizeof mov_w21_0);
         // libnetd_resolv DnsProxyListener: skip abort() if DnsBpfHelper::init fails.
         static const unsigned char cbnz_dns[4] = {0x60, 0x04, 0x00, 0x35};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_resolv.so", 0x1a1cdc,

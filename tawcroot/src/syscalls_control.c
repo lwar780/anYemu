@@ -505,6 +505,15 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	}
 }
 
+static long handle_sched_setscheduler(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	(void)uc;
+	long rv = TAWC_RAW(TAWC_SYS_sched_setscheduler, a->a, a->b, a->c, 0, 0, 0);
+	if (rv == TAWC_EPERM && (tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return 0;
+	return rv;
+}
+
 
 void tawcroot_control_register(void)
 {
@@ -589,4 +598,5 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
 	tawcroot_dispatch_install(TAWC_SYS_setns,           handle_setns_fake);
 	tawcroot_dispatch_install(TAWC_SYS_bpf,             handle_bpf_fake);
+	tawcroot_dispatch_install(TAWC_SYS_sched_setscheduler, handle_sched_setscheduler);
 }

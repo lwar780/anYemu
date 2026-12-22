@@ -1804,9 +1804,21 @@ static long handle_symlinkat(const tawcroot_syscall_args *args,
 			      TAWCROOT_PATH_PARENT_CREATE,
 			      TAWCROOT_PATH_INTENT_WRITE, &t);
 	if (e) return e;
-	if (t.is_root) return TAWC_EINVAL; /* can't create / */
+	if (t.is_root) {
+		/* Zygote IsolateAppData calls symlink("/data/data", "/data/user/0")
+		 * after a no-op tmpfs mount on /data/user; /data/user/0 is already
+		 * bound to /data/data, so report success instead of EINVAL. */
+		if ((tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
+		    strcmp(tgt, "/data/data") == 0)
+			return 0;
+		return TAWC_EINVAL; /* can't create / */
+	}
 	long rv = TAWC_RAW(TAWC_SYS_symlinkat, (long)tgt, t.fd,
 			   (long)t.path, 0, 0, 0);
+	if ((rv == TAWC_EEXIST || rv == TAWC_EACCES) &&
+	    (tawcroot_namespace.session & TAWC_NS_INIT_SESSION) &&
+	    strcmp(tgt, "/data/data") == 0)
+		return 0;
 	if (!rv && tawcroot_owners_on()) tawcroot_owners_created_at(t.fd, t.path);
 	return rv;
 }
