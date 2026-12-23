@@ -638,6 +638,7 @@ void Instance::poll() {
                 char host_tz[PROP_VALUE_MAX] = {};
                 if (__system_property_get("persist.sys.timezone", host_tz) > 0 && host_tz[0]) {
                     exec_detached({"setprop", "persist.sys.timezone", host_tz});
+                    exec_detached({"am", "broadcast", "-a", "android.intent.action.TIMEZONE_CHANGED", "--es", "time-zone", host_tz});
                     exec_detached({"settings", "put", "global", "auto_time_zone", "0"});
                     exec_detached({"service", "call", "alarm", "3", "s16", host_tz});
                 }

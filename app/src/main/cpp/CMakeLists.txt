@@ -58,6 +58,7 @@ add_library(vine_core STATIC
     helper/line_server.cpp
     helper/rootless_server.cpp
     qemu_bridge/qemu_launcher.cpp
+    rootless/erofs_extract.c
     rootless/ext4_extract.c
     rootless/apex_flatten.cpp
     rootless/rootless_instance.cpp

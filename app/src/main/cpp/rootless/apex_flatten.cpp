@@ -1,4 +1,5 @@
 #include "apex_flatten.h"
+#include "erofs_extract.h"
 #include "ext4_extract.h"
 
 #include <zlib.h>
@@ -265,7 +266,12 @@ bool flatten_one(const std::string& rootfs, const std::string& owners,
         return false;
     }
     char err[512] = {0};
-    int rc = vine_ext4_extract(tmp.c_str(), dest.c_str(), owners.c_str(), err, sizeof err);
+    int rc = vine_erofs_extract(tmp.c_str(), dest.c_str(), owners.c_str(), err, sizeof err);
+    if (rc == 0) {
+        rc = vine_ext4_extract(tmp.c_str(), dest.c_str(), owners.c_str(), err, sizeof err);
+    } else if (rc == 1) {
+        rc = 0;
+    }
     unlink(tmp.c_str());
     if (rc != 0) {
         if (error) *error = std::string("extract payload ") + base + ": " + err;
