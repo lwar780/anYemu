@@ -627,6 +627,8 @@ void Instance::poll() {
                 // Qualcomm's com.qti.phone throws "telephony service is null"
                 // and gets respawned ~10x/s, flooding logcat and the CPU.
                 exec_detached({"pm", "disable-user", "com.qti.phone"});
+                exec_detached({"pm", "disable-user", "com.qualcomm.qti.telephonyservice"});
+                exec_detached({"pm", "disable-user", "com.android.phone"});
             }
         }
     }
