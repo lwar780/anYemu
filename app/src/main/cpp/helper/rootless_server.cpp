@@ -275,11 +275,13 @@ void RootlessServer::cmd_agent(const std::string& id, const std::vector<std::str
                 ts.last_y = y;
             } else if (action == 1 && ts.down) { // ACTION_UP
                 ts.down = false;
-                const int x0 = (int)std::lround(ts.down_x);
-                const int y0 = (int)std::lround(ts.down_y);
-                const int x1 = (int)std::lround(x);
-                const int y1 = (int)std::lround(y);
-                const double dist = std::hypot(x - ts.down_x, y - ts.down_y);
+                const double w = std::max(1, in->config().width);
+                const double h = std::max(1, in->config().height);
+                const int x0 = (int)std::lround(ts.down_x * w);
+                const int y0 = (int)std::lround(ts.down_y * h);
+                const int x1 = (int)std::lround(x * w);
+                const int y1 = (int)std::lround(y * h);
+                const double dist = std::hypot((x - ts.down_x) * w, (y - ts.down_y) * h);
                 const long long dur = std::clamp(now - ts.down_ms, 50LL, 2000LL);
                 if (dist < 20.0 && dur < 400) {
                     in->exec_detached({"input", "tap", std::to_string(x1), std::to_string(y1)});
