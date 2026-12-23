@@ -425,6 +425,8 @@ bool Instance::start(std::string* error) {
     state_ = State::Booting;
     phase_ = Phase::Preparing;
     phase_since_ms_ = monotonic_ms();
+    last_keyguard_ms_ = 0;
+    keyguard_dismiss_attempts_ = 0;
     return true;
 }
 
@@ -609,16 +611,17 @@ void Instance::poll() {
             fail("Android did not finish booting in " + std::to_string(cfg_.boot_timeout_s) + " s");
         }
     }
-    // Keep the guest awake without host touch input: SystemUI's keyguard
-    // window sets WindowManager.LayoutParams.userActivityTimeout=10 s
-    // (user_activity_timeout_override), so PowerManagerService sleeps the
-    // display ~10 s after boot animation. A KEYCODE_WAKEUP injection is user
-    // activity and resets that timer.
-    if (phase_ == Phase::Up) {
+    // The guest shows SystemUI's keyguard after boot ("Unlock for all
+    // features and data"). prep sets lockscreen.disabled=1, which keeps the
+    // keyguard off once it has been dismissed; dismiss it shortly after boot
+    // (a few attempts cover SystemUI still coming up at boot_completed).
+    // Staying awake is handled by stay_on_while_plugged_in (prep), not input.
+    if (phase_ == Phase::Up && keyguard_dismiss_attempts_ < 6) {
         const int64_t now = monotonic_ms();
-        if (now - last_wake_ms_ >= 4000) {
-            last_wake_ms_ = now;
-            exec_detached({"input", "keyevent", "224"});
+        if (now - last_keyguard_ms_ >= 3000) {
+            last_keyguard_ms_ = now;
+            ++keyguard_dismiss_attempts_;
+            exec_detached({"wm", "dismiss-keyguard"});
         }
     }
 }

@@ -693,6 +693,12 @@ static void keep_guest_awake(const Layout& l) {
     // done so the keyguard stays off and no override sleeps the display.
     set_settings_xml_value(user0 + "settings_secure.xml", "user_setup_complete", "1");
     set_settings_xml_value(user0 + "settings_global.xml", "device_provisioned", "1");
+    // Rootless healthd reports AC power, so PowerManagerService's mStayOn is
+    // true with the stay-awake-while-plugged-in setting (7 = AC|USB|WIRELESS).
+    // isBeingKeptAwakeLocked() then blocks both the 10 s keyguard
+    // userActivityTimeout override and screen_off_timeout from sleeping the
+    // display.
+    set_settings_xml_value(user0 + "settings_global.xml", "stay_on_while_plugged_in", "7");
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
