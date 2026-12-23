@@ -203,6 +203,7 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/proc_shadow.c"
     "$TAWCROOT_DIR/src/identity.c"
     "$TAWCROOT_DIR/src/syscalls_fs.c"
+    "$TAWCROOT_DIR/src/selinux_ctx.c"
     "$TAWCROOT_DIR/src/syscalls_fd.c"
     "$TAWCROOT_DIR/src/gamepad.c"
     "$TAWCROOT_DIR/src/binder.c"

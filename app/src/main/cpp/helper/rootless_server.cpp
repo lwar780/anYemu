@@ -181,6 +181,11 @@ void RootlessServer::cmd_start(const std::string& id, const std::vector<std::str
     cfg.id = name;
     cfg.path = path;
     cfg.lib_dir = options_.lib_dir;
+    {
+        const size_t slash = options_.base_dir.find_last_of('/');
+        if (slash != std::string::npos)
+            cfg.rom_profiles_path = options_.base_dir.substr(0, slash) + "/rom-profiles.json";
+    }
     cfg.host_has_32bit = host_supports_aarch32();
     for (size_t i = 2; i < args.size(); ++i) {
         const size_t eq = args[i].find('=');

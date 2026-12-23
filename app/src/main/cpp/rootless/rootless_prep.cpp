@@ -1,6 +1,7 @@
 #include "rootless_prep.h"
 #include "ext4_extract.h"
 #include "apex_flatten.h"
+#include "rootless_profile.h"
 #include "../utils/vine_utils.h"
 
 #include <cerrno>
@@ -89,6 +90,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // by system_server's priorities, within the instance's RAM
         "service lmkd /system/bin/vine_lmkd" + (ram_mb > 0 ? " --budget-mb " + std::to_string(ram_mb) : std::string()) + "\n"
         "    class core\n"
+        "    seclabel u:r:lmkd:s0\n"
         "    user lmkd\n"
         "    group lmkd system readproc\n"
         "    capabilities DAC_OVERRIDE KILL IPC_LOCK SYS_NICE SYS_RESOURCE\n"
@@ -99,6 +101,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // No keychords: init would open the input FIFOs and block until
         // the hwcomposer writes one
         "service bugreport /system/bin/dumpstate -d -p -z\n"
+        "    seclabel u:r:dumpstate:s0\n"
         "    oneshot\n"
         "    disabled\n"
         "    override\n"
@@ -108,6 +111,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // starts it by name, so `disabled` alone is not enough)
         "service statsd /apex/com.android.os.statsd/bin/statsd\n"
         "    class main\n"
+        "    seclabel u:r:statsd:s0\n"
         "    disabled\n"
         "    oneshot\n"
         "    override\n"
@@ -116,6 +120,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // vine_apex_service serves android.apex.IApexService for /apex/*.
         "service apexd /system/bin/vine_apex_service\n"
         "    interface aidl apexservice\n"
+        "    seclabel u:r:apexd:s0\n"
         "    class core\n"
         "    user root\n"
         "    group system\n"
@@ -125,12 +130,14 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // 32-bit zygote_secondary exits on 64-bit-only setups and has
         // "onrestart restart zygote", spawning duplicate system_servers.
         "service zygote_secondary /system/bin/sleep 864000\n"
+        "    seclabel u:r:zygote:s0\n"
         "    disabled\n"
         "    override\n"
         "\n"
         // Stock Android 16 audioserver SIGSEGVs when vendor only exposes
         // audio@4.0; vine_apex_service registers instant-return audio stubs.
         "service audioserver /system/bin/sleep 864000\n"
+        "    seclabel u:r:audioserver:s0\n"
         "    disabled\n"
         "    override\n"
         "\n"
@@ -842,7 +849,20 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             ? R + "/product/etc/init"
             : R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
-    const std::string wprop = waydroid_prop(o.dpi, o.gpu);
+    std::string wprop = waydroid_prop(o.dpi, o.gpu);
+    {
+        std::string build_prop;
+        for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
+            if (auto t = read_file(R + f)) build_prop += *t;
+        }
+        const RomProfile profile = load_rom_profile(o.rom_profiles_path, build_prop,
+                                                    l.instance + "/debug/rom-profile.json");
+        for (const auto& prop : profile.init_props) {
+            if (!prop.empty()) wprop += prop + "\n";
+        }
+        if (!apply_init_wait_strips(R + "/system/etc/init/hw/init.rc", profile, error))
+            return false;
+    }
     if (!write_mode(R + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
     // OEM GSIs ship an init without Waydroid's system/core patch "Import
     // waydroid.prop last", so /vendor/waydroid.prop is never loaded: zygote

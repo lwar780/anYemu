@@ -165,6 +165,7 @@ PROD_C := \
     $(SRC_T)/src/proc_shadow.c \
     $(SRC_T)/src/identity.c \
     $(SRC_T)/src/syscalls_fs.c \
+    $(SRC_T)/src/selinux_ctx.c \
     $(SRC_T)/src/syscalls_fd.c \
     $(SRC_T)/src/gamepad.c \
     $(SRC_T)/src/binder.c \

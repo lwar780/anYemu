@@ -1,4 +1,5 @@
 #include "rootless_instance.h"
+#include "rootless_profile.h"
 #include "../utils/vine_utils.h"
 #include "../display/vinefb.h"
 
@@ -410,6 +411,7 @@ bool Instance::start(std::string* error) {
         close_other_fds();
         PrepOptions o;
         o.lib_dir = cfg_.lib_dir;
+        o.rom_profiles_path = cfg_.rom_profiles_path;
         o.dpi = cfg_.dpi;
         o.host_has_32bit = cfg_.host_has_32bit;
         o.gpu = cfg_.gpu;
@@ -626,29 +628,29 @@ void Instance::poll() {
             exec_detached({"wm", "dismiss-keyguard"});
             if (!post_boot_done_) {
                 post_boot_done_ = true;
-                // Qualcomm's com.qti.phone throws "telephony service is null"
-                // and gets respawned ~10x/s, flooding logcat and the CPU.
-                exec_detached({"pm", "disable-user", "com.qti.phone"});
-                exec_detached({"pm", "disable-user", "com.qualcomm.qti.telephonyservice"});
-                exec_detached({"pm", "disable-user", "com.android.phone"});
-                // Nothing SmartCenter & LogKit crash-loop without vendor BT/SettingsProvider.
-                exec_detached({"pm", "disable-user", "com.nothing.smartcenter"});
-                exec_detached({"pm", "disable-user", "com.nothing.logkit"});
+                const RomProfile profile = load_rom_profile(
+                    cfg_.rom_profiles_path,
+                    read_file(layout_.rootfs + "/system/build.prop").value_or(""),
+                    cfg_.path + "/debug/rom-profile.json");
+                for (const auto& pkg : profile.disable_packages)
+                    exec_detached({"pm", "disable-user", pkg});
+                if (profile.sync_timezone) {
 #ifdef __ANDROID__
-                char host_tz[PROP_VALUE_MAX] = {};
-                if (__system_property_get("persist.sys.timezone", host_tz) > 0 && host_tz[0]) {
-                    exec_detached({"setprop", "persist.sys.timezone", host_tz});
-                    exec_detached({"am", "broadcast", "-a", "android.intent.action.TIMEZONE_CHANGED", "--es", "time-zone", host_tz});
-                    exec_detached({"settings", "put", "global", "auto_time_zone", "0"});
-                    exec_detached({"service", "call", "alarm", "3", "s16", host_tz});
-                }
+                    char host_tz[PROP_VALUE_MAX] = {};
+                    if (__system_property_get("persist.sys.timezone", host_tz) > 0 && host_tz[0]) {
+                        exec_detached({"setprop", "persist.sys.timezone", host_tz});
+                        exec_detached({"am", "broadcast", "-a", "android.intent.action.TIMEZONE_CHANGED", "--es", "time-zone", host_tz});
+                        exec_detached({"settings", "put", "global", "auto_time_zone", "0"});
+                        exec_detached({"service", "call", "alarm", "3", "s16", host_tz});
+                    }
 #endif
-                // Stock OEM QS panels (Nothing OS 16, etc.) clip tiles on
-                // narrow logical widths like 568x1280 @ 231dpi. Give WindowManager
-                // a standard phone logical size while keeping the backing buffer fast.
-                if (cfg_.width < 720) {
-                    exec_detached({"wm", "size", "1080x2400"});
-                    exec_detached({"wm", "density", "440"});
+                }
+                // Stock OEM QS panels clip tiles on narrow logical widths;
+                // use the selected ROM profile's logical size and density.
+                if (cfg_.width < profile.logical_override_below_width) {
+                    exec_detached({"wm", "size", std::to_string(profile.logical_width) + "x" +
+                                               std::to_string(profile.logical_height)});
+                    exec_detached({"wm", "density", std::to_string(profile.logical_density)});
                 }
             }
         }

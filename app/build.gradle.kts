@@ -19,6 +19,12 @@ plugins {
 
 android {
     namespace = "com.hexadecinull.vineos"
+
+    sourceSets {
+        getByName("main") {
+            assets.srcDir(rootProject.file("strategies"))
+        }
+    }
     compileSdk = 37
 
     defaultConfig {

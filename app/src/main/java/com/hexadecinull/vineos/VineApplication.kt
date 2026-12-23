@@ -5,12 +5,24 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
 import dagger.hilt.android.HiltAndroidApp
+import java.io.File
 
 @HiltAndroidApp
 class VineApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
+        syncProfilesAsset()
+    }
+
+    // Keep strategies/rom-profiles.json available to the native rootless
+    // runtime without rebuilding it whenever a ROM profile changes.
+    private fun syncProfilesAsset() {
+        runCatching {
+            val bytes = assets.open("rom-profiles.json").use { it.readBytes() }
+            val out = File(filesDir, "rom-profiles.json")
+            if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
+        }
     }
 
     private fun createNotificationChannels() {

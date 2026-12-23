@@ -54,6 +54,7 @@
 #include "proc_shadow.h"
 #include "raw_sys.h"
 #include "rescue.h"
+#include "selinux_ctx.h"
 #include "shm.h"
 #include "syscalls_fs.h"
 #include "stats.h"
@@ -3126,6 +3127,28 @@ static long capability_metadata(long result, const tawcroot_syscall_args *args)
  * (exit 255) on EOPNOTSUPP/ENODATA, which leaves User #0 stuck in
  * RUNNING_LOCKED and triggers a FallbackHome crash loop. Report a benign
  * default SELinux label when the host filesystem cannot supply one. */
+/* Resolve security.selinux from the guest's own file_contexts so services
+ * and system files see guest labels instead of the Android app-data label
+ * of the host directory holding the rootfs. Returns 0 when this xattr is
+ * not security.selinux or the path cannot be resolved guest-absolutely. */
+static long selinux_guest_getxattr(const tawcroot_syscall_args *args, const char *gpath)
+{
+    char name[32];
+    if (tawc_copy_string_from_guest(name, sizeof name, (void *)args->b) < 0)
+        return 0;
+    if (!tawc_streq(name, "security.selinux")) return 0;
+    char label[192];
+    int len = tawcroot_selinux_lookup(gpath, label, sizeof label);
+    if (len <= 0) return 0;
+    const size_t need = (size_t)len;
+    const size_t cap = (size_t)args->d;
+    if (cap == 0) return (long)need;
+    if (cap < need) return TAWC_ERANGE;
+    if (tawc_copy_to_guest((void *)args->c, label, need) < 0)
+        return TAWC_EFAULT;
+    return (long)need;
+}
+
 static long selinux_getxattr_fallback(long result, const tawcroot_syscall_args *args)
 {
 	if (result >= 0) return result;
@@ -3175,6 +3198,10 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 	struct fs_path t;                                                      \
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath, pmode, pintent, &t); \
 	if (e) return e;                                                   \
+	if ((sysnr) == TAWC_SYS_getxattr || (sysnr) == TAWC_SYS_lgetxattr) {   \
+		long sel = selinux_guest_getxattr(args, gpath);                 \
+		if (sel != 0) return sel;                                        \
+	}                                                                  \
 	if (t.is_root && (pmode) == TAWCROOT_PATH_NOFOLLOW) {                  \
 		return (sysnr) == TAWC_SYS_lgetxattr                               \
 			? selinux_getxattr_fallback(TAWC_EOPNOTSUPP, args)             \

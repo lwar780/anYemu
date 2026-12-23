@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Declarative per-ROM quirk profiles. Loaded by rootless runtime when present (or overridden via ADB at files/instances/<id>/debug/rom-profile.json) so adding/tweaking OEM ROM quirks needs no APK rebuild.",
+  "description": "Declarative per-ROM quirk profiles. Loaded by rootless runtime when present (or overridden via ADB at files/instances/<id>/debug/rom-profile.json) so adding/tweaking OEM ROM quirks needs no APK rebuild. Fields: init_strip_waits neutralizes unsatisfiable init wait_for_prop lines; init_props appends vendor props.",
   "profiles": {
     "default": {
       "match": [],
@@ -13,10 +13,16 @@
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "Base profile for stock Android 15/16 GSIs running over Waydroid vendor."
+      "notes": "Base profile for stock Android 15/16 GSIs running over Waydroid vendor.",
+      "init_strip_waits": [],
+      "init_props": []
     },
     "nothing": {
-      "match": ["com.nothing.launcher", "NothingOS", "Pong"],
+      "match": [
+        "com.nothing.launcher",
+        "NothingOS",
+        "Pong"
+      ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
       "logical_density": 440,
@@ -28,10 +34,17 @@
         "com.nothing.smartcenter",
         "com.nothing.logkit"
       ],
-      "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter and LogKit crash-loop without vendor BT/SettingsProvider."
+      "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter and LogKit crash-loop without vendor BT/SettingsProvider.",
+      "init_strip_waits": [],
+      "init_props": []
     },
     "coloros": {
-      "match": ["com.oplus.", "ColorOS", "PLG110"],
+      "match": [
+        "com.oplus.",
+        "ColorOS",
+        "PLG110",
+        "oplus"
+      ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
       "logical_density": 440,
@@ -41,10 +54,23 @@
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "ColorOS 17 (PLG110 GSI): ready for OEM-specific disables/props via debug override."
+      "notes": "ColorOS 17 (PLG110 GSI): ready for OEM-specific disables/props via debug override.",
+      "init_strip_waits": [
+        "ro.casefolding.adjusted",
+        "apexd.status",
+        "keystore.module_hash.sent",
+        "odsign.key.done",
+        "odsign.verification.done"
+      ],
+      "init_props": [
+        "ro.casefolding.adjusted=1"
+      ]
     },
     "oneui": {
-      "match": ["com.samsung.", "OneUI"],
+      "match": [
+        "com.samsung.",
+        "OneUI"
+      ],
       "sync_timezone": true,
       "logical_size": "1080x2340",
       "logical_density": 420,
@@ -54,10 +80,15 @@
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "Samsung OneUI GSI profile."
+      "notes": "Samsung OneUI GSI profile.",
+      "init_strip_waits": [],
+      "init_props": []
     },
     "originos": {
-      "match": ["com.vivo.", "OriginOS"],
+      "match": [
+        "com.vivo.",
+        "OriginOS"
+      ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
       "logical_density": 440,
@@ -67,7 +98,9 @@
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "vivo OriginOS GSI profile."
+      "notes": "vivo OriginOS GSI profile.",
+      "init_strip_waits": [],
+      "init_props": []
     }
   }
 }
