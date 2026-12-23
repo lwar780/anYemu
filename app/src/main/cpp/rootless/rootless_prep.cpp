@@ -457,7 +457,7 @@ bool restore_modern_gralloc_mappers(const std::string& R, std::string* error) {
         closedir(d);
         for (const auto& n : to_restore) {
             const std::string src = dir + "/" + n;
-            const std::string dst = src.substr(0, src.size() - 12);
+            const std::string dst = src.substr(0, src.size() - 9);
             if (rename(src.c_str(), dst.c_str()) != 0) {
                 return fail_errno(error, "restore " + src);
             }
@@ -932,6 +932,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                                 is_elf32(R + "/vendor/bin/hw/android.hardware.audio.service")));
     if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error))
         return false;
+    if (modern_vendor) {
+        const std::string audio_rc = R + "/vendor/etc/init/android.hardware.audio.service.rc";
+        if (is_regular_file(audio_rc)) {
+            const std::string disabled = audio_rc + ".disabled";
+            if (rename(audio_rc.c_str(), disabled.c_str()) != 0 && errno != ENOENT)
+                return fail_errno(error, "disable " + audio_rc);
+        }
+    }
     if (!o.host_has_32bit) {
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
             const auto text = read_file(R + f);
