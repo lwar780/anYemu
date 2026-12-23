@@ -752,7 +752,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // and keystore2 together so Android regenerates a matching unsecured key set.
     const std::string lockdb = l.data + "/system/locksettings.db";
     const std::string spblob = l.data + "/system_de/0/spblob";
-    if (is_regular_file(lockdb) && !is_dir(spblob)) {
+    if (is_regular_file(lockdb) && !is_directory(spblob)) {
         for (const char* f : {"/system/locksettings.db",
                               "/system/locksettings.db-journal",
                               "/system/locksettings.db-wal",
