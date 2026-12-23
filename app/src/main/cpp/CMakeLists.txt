@@ -41,6 +41,7 @@ find_library(z-lib z)
 # Engine, helper protocol and display reader, the host tests build the same sources (tests/native/run_tests.sh)
 add_library(vine_core STATIC
     utils/vine_utils.cpp
+    bridge/vine_bridge.cpp
     container/boot_props.cpp
     container/guest_exec.cpp
     container/loop_mount.cpp

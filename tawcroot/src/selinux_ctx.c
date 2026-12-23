@@ -20,9 +20,10 @@
 #include "tawc_string.h"
 #include "tawc_uapi.h"
 
-#define SELINUX_CONTEXT_MAX 160
-#define SELINUX_PATTERN_MAX 512
-#define SELINUX_LINE_MAX    1024
+#define SELINUX_CONTEXT_MAX 128
+#define SELINUX_PATTERN_MAX 256
+#define SELINUX_LINE_MAX    256
+#define SELINUX_NOINLINE __attribute__((noinline))
 
 static const char *const k_context_files[] = {
     "system/etc/selinux/plat_file_contexts",
@@ -94,7 +95,7 @@ static int has_star_meta(const char *p)
 /* Conservative file_contexts matcher.
  * Returns: 0 no match, 1 wildcard/regex match, 2 exact literal match,
  *         -1 pattern contains unsupported regex syntax. */
-static int match_pattern(const char *pat, const char *path)
+SELINUX_NOINLINE static int match_pattern(const char *pat, const char *path)
 {
     if (pat[0] == '^') pat++;
 
@@ -155,7 +156,7 @@ static int match_pattern(const char *pat, const char *path)
 }
 
 /* Parse one file_contexts line. Returns 0 none, 1 wildcard, 2 exact. */
-static int parse_line(const char *line, const char *path,
+SELINUX_NOINLINE static int parse_line(const char *line, const char *path,
                       char *label, size_t label_cap)
 {
     const char *p = line;
@@ -192,15 +193,16 @@ static int parse_line(const char *line, const char *path,
     return m;
 }
 
-static int scan_context_file(const char *rel, const char *path,
+SELINUX_NOINLINE static int scan_context_file(const char *rel, const char *path,
                              char *label, size_t label_cap, int *exact)
 {
     long fd = tawc_openat(tawcroot_rootfs_fd, rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return 0;
 
-    char buf[4096];
+    char buf[512];
     char line[SELINUX_LINE_MAX];
     size_t ll = 0;
+    int overflow = 0;
     int found = 0;
 
     for (;;) {
@@ -209,21 +211,26 @@ static int scan_context_file(const char *rel, const char *path,
         for (long i = 0; i < n; ++i) {
             char c = buf[i];
             if (c == '\n') {
-                line[ll] = 0;
-                int m = parse_line(line, path, label, label_cap);
-                ll = 0;
-                if (m == 2) {
-                    *exact = 1;
-                    tawc_close((int)fd);
-                    return 1;
+                if (!overflow) {
+                    line[ll] = 0;
+                    int m = parse_line(line, path, label, label_cap);
+                    if (m == 2) {
+                        *exact = 1;
+                        tawc_close((int)fd);
+                        return 1;
+                    }
+                    if (m == 1 && !found) found = 1;
                 }
-                if (m == 1 && !found) found = 1;
+                ll = 0;
+                overflow = 0;
             } else if (ll + 1 < sizeof line) {
                 line[ll++] = (char)c;
+            } else {
+                overflow = 1;
             }
         }
     }
-    if (ll) {
+    if (ll && !overflow) {
         line[ll] = 0;
         int m = parse_line(line, path, label, label_cap);
         if (m == 2) {
@@ -237,7 +244,7 @@ static int scan_context_file(const char *rel, const char *path,
     return found;
 }
 
-static const char *fallback_context(const char *path)
+SELINUX_NOINLINE static const char *fallback_context(const char *path)
 {
     if (path[0] == '/' && path[1] == 'd' && path[2] == 'a' && path[3] == 't' &&
         path[4] == 'a' && (path[5] == 0 || path[5] == '/'))

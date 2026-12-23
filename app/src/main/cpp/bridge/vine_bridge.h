@@ -62,6 +62,18 @@ enum {
     VINE_CAM_CLOSE     = 5,
 };
 
+/* Socket helpers for the framed transport. All return 0 on success or -1. */
+int vine_bridge_listen(const char *path, unsigned mode);
+int vine_bridge_accept(int listen_fd);
+int vine_bridge_connect(const char *path);
+int vine_bridge_send(int fd, unsigned short subsys, unsigned short opcode,
+                     unsigned short flags, unsigned int seq,
+                     const void *payload, unsigned int payload_len,
+                     const int *fds, unsigned short nfds);
+int vine_bridge_recv(int fd, vine_bridge_hdr_t *hdr, void *payload,
+                     unsigned int payload_cap, int *fds, unsigned short fd_cap);
+void vine_bridge_close_fds(int *fds, unsigned short nfds);
+
 #ifdef __cplusplus
 }
 #endif
