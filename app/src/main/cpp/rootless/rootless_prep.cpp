@@ -745,6 +745,25 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!remove_if_exists(l.store + "/" + n, error)) return false;
     }
     unlink((l.run + "/boot_completed").c_str());
+    // Coherent User #0 credential invariant: if locksettings.db exists from an
+    // earlier boot without matching /data/system_de/0/spblob/, LockSettingsService
+    // fails to unwrap the synthetic password and leaves User #0 RUNNING_LOCKED
+    // (hiding the launcher and crash-looping FallbackHome). Reset locksettings
+    // and keystore2 together so Android regenerates a matching unsecured key set.
+    const std::string lockdb = l.data + "/system/locksettings.db";
+    const std::string spblob = l.data + "/system_de/0/spblob";
+    if (is_regular_file(lockdb) && !is_dir(spblob)) {
+        for (const char* f : {"/system/locksettings.db",
+                              "/system/locksettings.db-journal",
+                              "/system/locksettings.db-wal",
+                              "/system/locksettings.db-shm",
+                              "/misc/keystore/persistent.sqlite",
+                              "/misc/keystore/persistent.sqlite-wal",
+                              "/misc/keystore/persistent.sqlite-shm",
+                              "/misc/keystore/persistent.sqlite-journal"}) {
+            unlink((l.data + f).c_str());
+        }
+    }
     if (const auto prev = read_file(R + "/dev/kmsg"); prev && !prev->empty())
         (void)write_file(l.logs + "/last_kmsg.log", *prev);
     if (!write_file(R + "/dev/kmsg", "")) return fail(error, "could not create /dev/kmsg");

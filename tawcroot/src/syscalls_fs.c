@@ -3121,6 +3121,30 @@ static long capability_metadata(long result, const tawcroot_syscall_args *args)
 	return 0;
 }
 
+/* vold_prepare_subdirs calls lgetfilecon() on /data/user/0 and aborts
+ * (exit 255) on EOPNOTSUPP/ENODATA, which leaves User #0 stuck in
+ * RUNNING_LOCKED and triggers a FallbackHome crash loop. Report a benign
+ * default SELinux label when the host filesystem cannot supply one. */
+static long selinux_getxattr_fallback(long result, const tawcroot_syscall_args *args)
+{
+	if (result >= 0) return result;
+	if (result != TAWC_EOPNOTSUPP && result != TAWC_ENODATA &&
+	    result != TAWC_EACCES && result != TAWC_EPERM)
+		return result;
+	char name[32];
+	if (tawc_copy_string_from_guest(name, sizeof name, (void *)args->b) < 0)
+		return result;
+	if (!tawc_streq(name, "security.selinux")) return result;
+	static const char label[] = "u:object_r:system_data_file:s0";
+	const size_t need = sizeof label; /* includes NUL terminator */
+	const size_t cap = (size_t)args->d;
+	if (cap == 0) return (long)need;
+	if (cap < need) return TAWC_ERANGE;
+	if (tawc_copy_to_guest((void *)args->c, label, need) < 0)
+		return TAWC_EFAULT;
+	return (long)need;
+}
+
 /* Host path for a translated xattr target. Under the root view, the
  * root's own host path reaches it with ordinary dcache lookups; the
  * /proc/self/fd/<n>/ form costs a procfs walk and a magic-link jump on
@@ -3151,7 +3175,9 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath, pmode, pintent, &t); \
 	if (e) return e;                                                   \
 	if (t.is_root && (pmode) == TAWCROOT_PATH_NOFOLLOW) {                  \
-		return TAWC_EOPNOTSUPP; /* see big comment above */            \
+		return (sysnr) == TAWC_SYS_lgetxattr                               \
+			? selinux_getxattr_fallback(TAWC_EOPNOTSUPP, args)             \
+			: TAWC_EOPNOTSUPP; /* see big comment above */                 \
 	}                                                                      \
 	char *host_path = scratch->buf[2];                                      \
 	long bp = xattr_host_path(host_path, TAWCROOT_PATH_SCRATCH_SIZE,         \
@@ -3162,7 +3188,9 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 			(narg) > 4 ? args->e : 0,                          \
 			(narg) > 5 ? args->f : 0);                         \
 	return ((sysnr) == TAWC_SYS_setxattr || (sysnr) == TAWC_SYS_lsetxattr) \
-		? capability_metadata(result, args) : result;                       \
+		? capability_metadata(result, args)                             \
+		: ((sysnr) == TAWC_SYS_getxattr || (sysnr) == TAWC_SYS_lgetxattr) \
+		? selinux_getxattr_fallback(result, args) : result;
 }
 
 DECLARE_PATH_XATTR(setxattr,     TAWC_SYS_setxattr,     5, TAWCROOT_PATH_FOLLOW,
