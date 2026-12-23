@@ -3102,7 +3102,8 @@ static long handle_statfs(const tawcroot_syscall_args *args, ucontext_t *uc)
  * succeeds without effect; getxattr keeps reporting the host label. */
 static long capability_metadata(long result, const tawcroot_syscall_args *args)
 {
-	if (result != TAWC_EPERM && result != TAWC_EACCES) return result;
+	if (result != TAWC_EPERM && result != TAWC_EACCES &&
+	    result != TAWC_EOPNOTSUPP) return result;
 	char name[32];
 	if (tawc_copy_string_from_guest(name, sizeof name, (void *)args->b) < 0)
 		return result;
@@ -3177,6 +3178,8 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 	if (t.is_root && (pmode) == TAWCROOT_PATH_NOFOLLOW) {                  \
 		return (sysnr) == TAWC_SYS_lgetxattr                               \
 			? selinux_getxattr_fallback(TAWC_EOPNOTSUPP, args)             \
+			: (sysnr) == TAWC_SYS_lsetxattr                                \
+			? capability_metadata(TAWC_EOPNOTSUPP, args)                   \
 			: TAWC_EOPNOTSUPP; /* see big comment above */                 \
 	}                                                                      \
 	char *host_path = scratch->buf[2];                                      \
