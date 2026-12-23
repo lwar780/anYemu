@@ -41,7 +41,15 @@ private:
 
     RootlessOptions options_;
     std::unordered_map<std::string, std::unique_ptr<rootless::Instance>> instances_;
+    struct TouchState {
+        bool down = false;
+        double down_x = 0, down_y = 0, last_x = 0, last_y = 0;
+        long long down_ms = 0;
+        bool has_fifo_reader = false;
+        long long probe_ms = 0;
+    };
     std::unordered_map<std::string, std::string> last_state_;
+    std::unordered_map<std::string, TouchState> touch_;
 };
 
 } // namespace vine

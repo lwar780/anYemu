@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <ctime>
+#include <fcntl.h>
 #include <cstdio>
 #include <cstdlib>
 #include <set>
@@ -229,11 +232,70 @@ void RootlessServer::cmd_agent(const std::string& id, const std::vector<std::str
         if (line == "ping") return reply(id, true, "ok");
         return reply(id, false, "rootless guests have no agent");
     }
-    // Keys the hwcomposer can't carry (APP_SWITCH, ...) go through `input`
+    auto now_ms = []() -> long long {
+        struct timespec ts {};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+    };
+    const std::string& inst_id = args[0];
+    TouchState& ts = touch_[inst_id];
+    const long long now = now_ms();
+    if (now - ts.probe_ms > 2000 || ts.probe_ms == 0) {
+        ts.probe_ms = now;
+        const std::string fifo = in->layout().rootfs + "/dev/input/wl_touch_events";
+        const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            ::close(fd);
+            ts.has_fifo_reader = true;
+        } else {
+            ts.has_fifo_reader = false;
+        }
+    }
+    // Keys the hwcomposer can't carry (or any key on stock GSIs without EventHub FIFO reader)
     int keycode = 0, down = 0;
-    if (sscanf(line.c_str(), "key %d %d", &keycode, &down) == 2 && vine::wl::evdev_for_keycode(keycode) == 0) {
-        if (down) in->exec_detached({"input", "keyevent", std::to_string(keycode)});
+    if (sscanf(line.c_str(), "key %d %d", &keycode, &down) == 2) {
+        if (!ts.has_fifo_reader || vine::wl::evdev_for_keycode(keycode) == 0) {
+            if (down) in->exec_detached({"input", "keyevent", std::to_string(keycode)});
+            return;
+        }
+        in->send_input(line);
         return;
+    }
+    if (!ts.has_fifo_reader) {
+        int action = -1, index = 0, count = 0, pid = 0;
+        double x = 0, y = 0;
+        if (sscanf(line.c_str(), "touch %d %d %d %d %lf %lf", &action, &index, &count, &pid, &x, &y) >= 6) {
+            if (action == 0) { // ACTION_DOWN
+                ts.down = true;
+                ts.down_x = ts.last_x = x;
+                ts.down_y = ts.last_y = y;
+                ts.down_ms = now;
+            } else if (action == 2 && ts.down) { // ACTION_MOVE
+                ts.last_x = x;
+                ts.last_y = y;
+            } else if (action == 1 && ts.down) { // ACTION_UP
+                ts.down = false;
+                const int x0 = (int)std::lround(ts.down_x);
+                const int y0 = (int)std::lround(ts.down_y);
+                const int x1 = (int)std::lround(x);
+                const int y1 = (int)std::lround(y);
+                const double dist = std::hypot(x - ts.down_x, y - ts.down_y);
+                const long long dur = std::clamp(now - ts.down_ms, 50LL, 2000LL);
+                if (dist < 20.0 && dur < 400) {
+                    in->exec_detached({"input", "tap", std::to_string(x1), std::to_string(y1)});
+                } else {
+                    in->exec_detached({"input", "swipe", std::to_string(x0), std::to_string(y0),
+                                       std::to_string(x1), std::to_string(y1), std::to_string(dur)});
+                }
+            } else if (action == 3) { // ACTION_CANCEL
+                ts.down = false;
+            }
+            return;
+        }
+        if (line.rfind("text ", 0) == 0 && line.size() > 5) {
+            in->exec_detached({"input", "text", line.substr(5)});
+            return;
+        }
     }
     in->send_input(line);
 }
