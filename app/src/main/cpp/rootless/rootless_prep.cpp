@@ -115,6 +115,15 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    disabled\n"
         "    oneshot\n"
         "    override\n"
+        // Perfetto's traced tries to bind vsock://-1:2010 and exits 1 with
+        // EACCES in the app sandbox (perfetto.rc starts it by name on
+        // persist.traced.enable=1, so `disabled` alone is not enough).
+        "service traced /system/bin/traced\n"
+        "    class late_start\n"
+        "    seclabel u:r:traced:s0\n"
+        "    disabled\n"
+        "    oneshot\n"
+        "    override\n"
         // Flattened APEXes cannot be loop-mounted by stock apexd, so apexd
         // reports no active APEXes and PackageManager skips /apex/*/priv-app.
         // vine_apex_service serves android.apex.IApexService for /apex/*.
@@ -1221,6 +1230,20 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char ud_to[8] = {0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0xb5a4,
                        ud_from, ud_to, sizeof ud_to);
+        // ColorOS 17 / Android 17 libnetd_updatable_init (PAC/BTI build at 0x135c0):
+        // return 0 instead of calling BpfHandler::init() and aborting when BPF is unavailable.
+        static const unsigned char ud17_from[12] = {
+            0x3f, 0x23, 0x03, 0xd5, // paciasp
+            0xff, 0xc3, 0x02, 0xd1, // sub sp, sp, #0xb0
+            0xfd, 0x7b, 0x08, 0xa9, // stp x29, x30, [sp, #0x80]
+        };
+        static const unsigned char ud17_to[12] = {
+            0x5f, 0x24, 0x03, 0xd5, // bti c
+            0x00, 0x00, 0x80, 0x52, // mov w0, #0
+            0xc0, 0x03, 0x5f, 0xd6, // ret
+        };
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0x135c0,
+                       ud17_from, ud17_to, sizeof ud17_to);
         // netd Controllers::init(): skip the exit(1)/(2)/(3) branches when
         // BandwidthController / RouteController / XfrmController init fails.
         const std::string netd = R + "/system/bin/netd";

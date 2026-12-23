@@ -35,8 +35,9 @@ static __attribute__((noinline)) size_t selinux_compute_create_stub(char *out, s
 {
     static const char fallback[] = "u:r:shell:s0";
     size_t pos = 0;
-    const char *last = tawcroot_selinux_last_context();
-    if (last && tawc_starts_with(last, "u:object_r:")) {
+    char last[128];
+    if (tawcroot_selinux_copy_last_context(last, sizeof last) > 0 &&
+        tawc_starts_with(last, "u:object_r:")) {
         const char *type = last + 11;
         const char *colon = type;
         while (*colon && *colon != ':') ++colon;

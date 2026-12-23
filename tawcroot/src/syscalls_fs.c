@@ -3131,14 +3131,15 @@ static long capability_metadata(long result, const tawcroot_syscall_args *args)
  * and system files see guest labels instead of the Android app-data label
  * of the host directory holding the rootfs. Returns 0 when this xattr is
  * not security.selinux or the path cannot be resolved guest-absolutely. */
-static long selinux_guest_getxattr(const tawcroot_syscall_args *args, const char *gpath)
+static long selinux_guest_getxattr(const tawcroot_syscall_args *args,
+                                   const char *gpath, int follow)
 {
     char name[32];
     if (tawc_copy_string_from_guest(name, sizeof name, (void *)args->b) < 0)
         return 0;
     if (!tawc_streq(name, "security.selinux")) return 0;
     char label[192];
-    int len = tawcroot_selinux_lookup(gpath, label, sizeof label);
+    int len = tawcroot_selinux_lookup(gpath, label, sizeof label, follow);
     if (len <= 0) return 0;
     const size_t need = (size_t)len;
     const size_t cap = (size_t)args->d;
@@ -3199,7 +3200,8 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath, pmode, pintent, &t); \
 	if (e) return e;                                                   \
 	if ((sysnr) == TAWC_SYS_getxattr || (sysnr) == TAWC_SYS_lgetxattr) {   \
-		long sel = selinux_guest_getxattr(args, gpath);                 \
+		long sel = selinux_guest_getxattr(args, gpath,                  \
+						  (pmode) == TAWCROOT_PATH_FOLLOW); \
 		if (sel != 0) return sel;                                        \
 	}                                                                  \
 	if (t.is_root && (pmode) == TAWCROOT_PATH_NOFOLLOW) {                  \
