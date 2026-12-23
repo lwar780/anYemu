@@ -243,6 +243,28 @@ static void populate(int dirfd, int root)
     }
 }
 
+/* Pre-create top-level Android cgroup hierarchy directories so init's
+ * createProcessGroup() (e.g. /sys/fs/cgroup/system/uid_1000) does not
+ * fail with ENOENT before anything mkdirs the parent group. */
+static void populate_android_dirs(int rootfd)
+{
+    static const char *const dirs[] = {
+        "system",
+        "apps",
+        "cpu",
+        "memory",
+        "io",
+    };
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; ++i) {
+        long e = TAWC_RAW(TAWC_SYS_mkdirat, rootfd, (long)dirs[i], 0755, 0, 0, 0);
+        if (e < 0 && e != TAWC_EEXIST) continue;
+        long sub = tawc_openat(rootfd, dirs[i], O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, 0);
+        if (sub < 0) continue;
+        populate((int)sub, 0);
+        tawc_close((int)sub);
+    }
+}
+
 /* Rewrite <rel>/cgroup.events and its ancestors' when "populated"
  * changed, so inotify watchers (systemd) notice. */
 static void refresh_events(struct registry *r, const char *rel)
@@ -318,6 +340,7 @@ long tawcroot_cgroup_setup(void)
     if (dir < 0) return dir;
     wipe((int)dir, 0);
     populate((int)dir, 1);
+    populate_android_dirs((int)dir);
     tawc_close((int)dir);
     e = tawcroot_path_add_bind(path, "sys/fs/cgroup", 0);
     if (e < 0) return e;

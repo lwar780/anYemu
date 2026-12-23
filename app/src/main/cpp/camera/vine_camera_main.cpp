@@ -1,0 +1,1065 @@
+/*
+ * vine_camera_main.cpp — Host-side dynamic Camera2 bridge executable for anYemu.
+ *
+ * Exposes host Android cameras over the unified vine_bridge framed Unix-domain
+ * transport (app/src/main/cpp/bridge/vine_bridge.h) using Android NDK Camera2
+ * (ACameraManager / ACameraDevice / AImageReader). Camera IDs, stream formats,
+ * resolutions, and frame rates are queried dynamically from the host — zero
+ * hardcoded device specs.
+ *
+ * Usage:
+ *   vine_camera --socket <path>
+ *   (or libvine_camera.so --socket /data/user/0/<pkg>/files/vine_camera.sock)
+ *
+ * Wire protocol (VINE_SUBSYS_CAMERA over VBRG v1):
+ *   CTRL:
+ *     VINE_CTRL_HELLO -> resp uint32_t subsys_bitmask (CTRL | CAMERA)
+ *     VINE_CTRL_PING  -> resp empty
+ *   CAMERA:
+ *     VINE_CAM_LIST      req:  (empty)
+ *                        resp: JSON array of host CameraCharacteristics[]
+ *     VINE_CAM_OPEN      req:  utf8 camera_id (from VINE_CAM_LIST)
+ *                        resp: empty (or VINE_FLAG_ERROR)
+ *     VINE_CAM_CONFIGURE req:  JSON {"width":W,"height":H,"format":"RAW_SENSOR|YUV_420_888|JPEG","fps":F}
+ *                        resp: JSON {"width":W,"height":H,"format":"...","fps":F}
+ *     VINE_CAM_CAPTURE   req:  optional JSON {"template":"preview|still",
+ *                                             "exposure_time_ns":N,"sensitivity":ISO,"jpeg_quality":Q}
+ *                        resp: JSON metadata (format, width, height, timestamp_ns, planes[])
+ *                              + 1 SCM_RIGHTS memfd containing packed plane bytes
+ *     VINE_CAM_CLOSE     req:  (empty)
+ *                        resp: empty
+ *
+ * CMake snippet (lead integration in app/src/main/cpp/CMakeLists.txt):
+ *   find_library(camera2ndk-lib camera2ndk)
+ *   find_library(mediandk-lib mediandk)
+ *   if(camera2ndk-lib AND mediandk-lib)
+ *       add_executable(vine_camera camera/vine_camera_main.cpp)
+ *       target_link_libraries(vine_camera PRIVATE vine_core ${camera2ndk-lib} ${mediandk-lib} ${android-lib} ${log-lib})
+ *       set_target_properties(vine_camera PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "vine_camera")
+ *       target_link_options(vine_camera PRIVATE -Wl,-z,max-page-size=16384)
+ *   endif()
+ */
+
+#include "bridge/vine_bridge.h"
+
+#include <android/log.h>
+#include <camera/NdkCameraCaptureSession.h>
+#include <camera/NdkCameraDevice.h>
+#include <camera/NdkCameraError.h>
+#include <camera/NdkCameraManager.h>
+#include <camera/NdkCameraMetadata.h>
+#include <camera/NdkCameraMetadataTags.h>
+#include <camera/NdkCaptureRequest.h>
+#include <media/NdkImage.h>
+#include <media/NdkImageReader.h>
+
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <condition_variable>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#ifndef __NR_memfd_create
+#  if defined(__aarch64__)
+#    define __NR_memfd_create 279
+#  elif defined(__arm__)
+#    define __NR_memfd_create 385
+#  elif defined(__x86_64__)
+#    define __NR_memfd_create 319
+#  elif defined(__i386__)
+#    define __NR_memfd_create 356
+#  endif
+#endif
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vine_camera", __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "vine_camera", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "vine_camera", __VA_ARGS__)
+
+namespace {
+
+volatile sig_atomic_t g_stop = 0;
+
+void on_signal(int) {
+    g_stop = 1;
+}
+
+int create_memfd(const char* name, size_t size) {
+#ifdef __NR_memfd_create
+    const int fd = static_cast<int>(::syscall(__NR_memfd_create, name, MFD_CLOEXEC));
+    if (fd < 0) return -1;
+    if (size > 0 && ::ftruncate(fd, static_cast<off_t>(size)) != 0) {
+        const int saved = errno;
+        ::close(fd);
+        errno = saved;
+        return -1;
+    }
+    return fd;
+#else
+    (void)name;
+    (void)size;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+std::string json_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 4);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+// Minimal JSON field extractors (avoids adding a JSON library dependency).
+bool json_find_value(const std::string& json, const char* key, size_t& out_pos) {
+    const std::string needle = std::string("\"") + key + "\"";
+    size_t pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size() || json[pos] != ':') return false;
+    ++pos;
+    while (pos < json.size() && std::isspace(static_cast<unsigned char>(json[pos]))) ++pos;
+    if (pos >= json.size()) return false;
+    out_pos = pos;
+    return true;
+}
+
+bool json_get_int64(const std::string& json, const char* key, int64_t& out) {
+    size_t pos = 0;
+    if (!json_find_value(json, key, pos)) return false;
+    char* end = nullptr;
+    const long long val = std::strtoll(json.c_str() + pos, &end, 10);
+    if (end == json.c_str() + pos) return false;
+    out = static_cast<int64_t>(val);
+    return true;
+}
+
+bool json_get_string(const std::string& json, const char* key, std::string& out) {
+    size_t pos = 0;
+    if (!json_find_value(json, key, pos)) return false;
+    if (json[pos] != '"') return false;
+    ++pos;
+    std::string res;
+    while (pos < json.size() && json[pos] != '"') {
+        if (json[pos] == '\\' && pos + 1 < json.size()) ++pos;
+        res.push_back(json[pos++]);
+    }
+    if (pos >= json.size() || json[pos] != '"') return false;
+    out = std::move(res);
+    return true;
+}
+
+const char* format_to_name(int32_t fmt) {
+    switch (fmt) {
+        case AIMAGE_FORMAT_RAW16:  return "RAW_SENSOR";
+        case AIMAGE_FORMAT_YUV_420_888: return "YUV_420_888";
+        case AIMAGE_FORMAT_JPEG:        return "JPEG";
+        default:                        return "UNKNOWN";
+    }
+}
+
+bool parse_format_name(const std::string& name, int32_t& out_fmt) {
+    if (name == "RAW_SENSOR" || name == "RAW") {
+        out_fmt = AIMAGE_FORMAT_RAW16;
+        return true;
+    }
+    if (name == "YUV_420_888" || name == "YUV") {
+        out_fmt = AIMAGE_FORMAT_YUV_420_888;
+        return true;
+    }
+    if (name == "JPEG") {
+        out_fmt = AIMAGE_FORMAT_JPEG;
+        return true;
+    }
+    return false;
+}
+
+const char* facing_to_name(uint8_t facing) {
+    switch (facing) {
+        case ACAMERA_LENS_FACING_FRONT:    return "front";
+        case ACAMERA_LENS_FACING_BACK:     return "back";
+        case ACAMERA_LENS_FACING_EXTERNAL: return "external";
+        default:                           return "unknown";
+    }
+}
+
+const char* hw_level_to_name(uint8_t level) {
+    switch (level) {
+        case ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED:  return "limited";
+        case ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL_FULL:     return "full";
+        case ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY:   return "legacy";
+        case ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL_3:        return "level_3";
+        case ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL: return "external";
+        default:                                             return "unknown";
+    }
+}
+
+int send_error(int fd, uint16_t subsys, uint16_t opcode, uint32_t seq,
+               int32_t neg_errno, const std::string& msg) {
+    std::vector<uint8_t> buf(sizeof(int32_t) + msg.size());
+    std::memcpy(buf.data(), &neg_errno, sizeof(int32_t));
+    if (!msg.empty()) std::memcpy(buf.data() + sizeof(int32_t), msg.data(), msg.size());
+    return vine_bridge_send(fd, subsys, opcode, VINE_FLAG_RESPONSE | VINE_FLAG_ERROR, seq,
+                            buf.data(), static_cast<uint32_t>(buf.size()), nullptr, 0);
+}
+
+int send_ok(int fd, uint16_t subsys, uint16_t opcode, uint32_t seq,
+            const void* payload = nullptr, uint32_t len = 0,
+            const int* fds = nullptr, uint16_t nfds = 0) {
+    return vine_bridge_send(fd, subsys, opcode, VINE_FLAG_RESPONSE, seq,
+                            payload, len, fds, nfds);
+}
+
+struct CapturedPlane {
+    int32_t row_stride = 0;
+    int32_t pixel_stride = 0;
+    uint32_t offset = 0;
+    uint32_t length = 0;
+};
+
+struct CapturedFrame {
+    bool ready = false;
+    bool failed = false;
+    int memfd = -1;
+    uint32_t total_bytes = 0;
+    int32_t width = 0;
+    int32_t height = 0;
+    int32_t format = 0;
+    int64_t timestamp_ns = 0;
+    int64_t exposure_time_ns = 0;
+    int32_t sensitivity = 0;
+    std::vector<CapturedPlane> planes;
+    std::string error;
+
+    void reset() {
+        ready = false;
+        failed = false;
+        if (memfd >= 0) {
+            ::close(memfd);
+            memfd = -1;
+        }
+        total_bytes = 0;
+        width = 0;
+        height = 0;
+        format = 0;
+        timestamp_ns = 0;
+        exposure_time_ns = 0;
+        sensitivity = 0;
+        planes.clear();
+        error.clear();
+    }
+};
+
+struct CameraBridge {
+    ACameraManager* manager = nullptr;
+    ACameraDevice* device = nullptr;
+    AImageReader* reader = nullptr;
+    ACaptureSessionOutputContainer* output_container = nullptr;
+    ACaptureSessionOutput* session_output = nullptr;
+    ACameraCaptureSession* session = nullptr;
+
+    std::string open_camera_id;
+    int32_t cfg_width = 0;
+    int32_t cfg_height = 0;
+    int32_t cfg_format = 0;
+    int32_t cfg_fps = 0;
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool device_disconnected = false;
+    int device_error = 0;
+    bool session_ready = false;
+    bool capture_waiting = false;
+    bool metadata_ready = false;
+    CapturedFrame pending_frame;
+
+    ~CameraBridge() {
+        close_device();
+        if (manager) {
+            ACameraManager_delete(manager);
+            manager = nullptr;
+        }
+    }
+
+    bool init() {
+        manager = ACameraManager_create();
+        if (!manager) {
+            LOGE("ACameraManager_create failed");
+            return false;
+        }
+        return true;
+    }
+
+    void close_stream() {
+        if (session) {
+            ACameraCaptureSession_close(session);
+            session = nullptr;
+        }
+        if (output_container) {
+            if (session_output) {
+                ACaptureSessionOutputContainer_remove(output_container, session_output);
+            }
+            ACaptureSessionOutputContainer_free(output_container);
+            output_container = nullptr;
+        }
+        if (session_output) {
+            ACaptureSessionOutput_free(session_output);
+            session_output = nullptr;
+        }
+        if (reader) {
+            AImageReader_delete(reader);
+            reader = nullptr;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        session_ready = false;
+        capture_waiting = false;
+        metadata_ready = false;
+        pending_frame.reset();
+        cfg_width = 0;
+        cfg_height = 0;
+        cfg_format = 0;
+        cfg_fps = 0;
+    }
+
+    void close_device() {
+        close_stream();
+        if (device) {
+            ACameraDevice_close(device);
+            device = nullptr;
+        }
+        open_camera_id.clear();
+        std::lock_guard<std::mutex> lk(mu);
+        device_disconnected = false;
+        device_error = 0;
+    }
+
+    std::string list_cameras_json(int32_t& out_err) {
+        out_err = 0;
+        ACameraIdList* list = nullptr;
+        const camera_status_t st = ACameraManager_getCameraIdList(manager, &list);
+        if (st != ACAMERA_OK || !list) {
+            LOGE("ACameraManager_getCameraIdList failed: %d", static_cast<int>(st));
+            out_err = -EIO;
+            return {};
+        }
+
+        std::ostringstream oss;
+        oss << '[';
+        for (int i = 0; i < list->numCameras; ++i) {
+            if (i > 0) oss << ',';
+            const char* id = list->cameraIds[i];
+            oss << "{\"camera_id\":\"" << json_escape(id ? id : "") << "\"";
+
+            ACameraMetadata* meta = nullptr;
+            if (id && ACameraManager_getCameraCharacteristics(manager, id, &meta) == ACAMERA_OK && meta) {
+                ACameraMetadata_const_entry e{};
+
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_FACING, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"facing\":\"" << facing_to_name(e.data.u8[0]) << "\"";
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_ORIENTATION, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"sensor_orientation\":" << e.data.i32[0];
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_INFO_SUPPORTED_HARDWARE_LEVEL, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"hardware_level\":\"" << hw_level_to_name(e.data.u8[0]) << "\"";
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_FLASH_INFO_AVAILABLE, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"flash_available\":" << (e.data.u8[0] ? "true" : "false");
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_ACTIVE_ARRAY_SIZE, &e) == ACAMERA_OK && e.count >= 4) {
+                    oss << ",\"active_array\":["
+                        << e.data.i32[0] << ',' << e.data.i32[1] << ','
+                        << e.data.i32[2] << ',' << e.data.i32[3] << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_PIXEL_ARRAY_SIZE, &e) == ACAMERA_OK && e.count >= 2) {
+                    oss << ",\"pixel_array\":[" << e.data.i32[0] << ',' << e.data.i32[1] << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_PHYSICAL_SIZE, &e) == ACAMERA_OK && e.count >= 2) {
+                    oss << ",\"physical_size_mm\":[" << e.data.f[0] << ',' << e.data.f[1] << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_INFO_AVAILABLE_FOCAL_LENGTHS, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"focal_lengths\":[";
+                    for (uint32_t j = 0; j < e.count; ++j) {
+                        if (j > 0) oss << ',';
+                        oss << e.data.f[j];
+                    }
+                    oss << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_INFO_AVAILABLE_APERTURES, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"apertures\":[";
+                    for (uint32_t j = 0; j < e.count; ++j) {
+                        if (j > 0) oss << ',';
+                        oss << e.data.f[j];
+                    }
+                    oss << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES, &e) == ACAMERA_OK && e.count >= 2) {
+                    oss << ",\"fps_ranges\":[";
+                    bool first = true;
+                    for (uint32_t j = 0; j + 1 < e.count; j += 2) {
+                        if (!first) oss << ',';
+                        first = false;
+                        oss << '[' << e.data.i32[j] << ',' << e.data.i32[j + 1] << ']';
+                    }
+                    oss << ']';
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &e) == ACAMERA_OK && e.count >= 4) {
+                    oss << ",\"streams\":[";
+                    bool first = true;
+                    for (uint32_t j = 0; j + 3 < e.count; j += 4) {
+                        const int32_t fmt = e.data.i32[j];
+                        const int32_t w = e.data.i32[j + 1];
+                        const int32_t h = e.data.i32[j + 2];
+                        const int32_t is_input = e.data.i32[j + 3];
+                        if (is_input != ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT) continue;
+                        if (fmt != AIMAGE_FORMAT_RAW16 &&
+                            fmt != AIMAGE_FORMAT_YUV_420_888 &&
+                            fmt != AIMAGE_FORMAT_JPEG) {
+                            continue;
+                        }
+                        if (!first) oss << ',';
+                        first = false;
+                        oss << "{\"format\":\"" << format_to_name(fmt)
+                            << "\",\"width\":" << w
+                            << ",\"height\":" << h << '}';
+                    }
+                    oss << ']';
+                }
+                ACameraMetadata_free(meta);
+            }
+            oss << '}';
+        }
+        oss << ']';
+        ACameraManager_deleteCameraIdList(list);
+        return oss.str();
+    }
+
+    static void on_device_disconnected(void* ctx, ACameraDevice*) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        LOGW("camera device disconnected");
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->device_disconnected = true;
+        self->cv.notify_all();
+    }
+
+    static void on_device_error(void* ctx, ACameraDevice*, int error) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        LOGE("camera device error: %d", error);
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->device_error = error;
+        self->cv.notify_all();
+    }
+
+    static void on_session_closed(void* ctx, ACameraCaptureSession*) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->session_ready = false;
+        self->cv.notify_all();
+    }
+
+    static void on_session_ready(void* ctx, ACameraCaptureSession*) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->session_ready = true;
+        self->cv.notify_all();
+    }
+
+    static void on_session_active(void*, ACameraCaptureSession*) {}
+
+    static void on_image_available(void* ctx, AImageReader* rdr) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        AImage* img = nullptr;
+        const media_status_t st = AImageReader_acquireNextImage(rdr, &img);
+        if (st != AMEDIA_OK || !img) {
+            LOGW("AImageReader_acquireNextImage failed: %d", static_cast<int>(st));
+            return;
+        }
+
+        int32_t w = 0, h = 0, fmt = 0, nplanes = 0;
+        int64_t ts = 0;
+        AImage_getWidth(img, &w);
+        AImage_getHeight(img, &h);
+        AImage_getFormat(img, &fmt);
+        AImage_getTimestamp(img, &ts);
+        AImage_getNumberOfPlanes(img, &nplanes);
+
+        std::vector<CapturedPlane> planes;
+        uint32_t total = 0;
+        for (int32_t p = 0; p < nplanes; ++p) {
+            uint8_t* data = nullptr;
+            int len = 0;
+            int32_t row_stride = 0, pixel_stride = 0;
+            if (AImage_getPlaneData(img, p, &data, &len) != AMEDIA_OK || !data || len < 0) {
+                continue;
+            }
+            AImage_getPlaneRowStride(img, p, &row_stride);
+            AImage_getPlanePixelStride(img, p, &pixel_stride);
+            CapturedPlane cp;
+            cp.row_stride = row_stride;
+            cp.pixel_stride = pixel_stride;
+            cp.offset = total;
+            cp.length = static_cast<uint32_t>(len);
+            planes.push_back(cp);
+            total += cp.length;
+        }
+
+        int mfd = -1;
+        std::string copy_err;
+        if (total > 0) {
+            mfd = create_memfd("vine_cam_frame", total);
+            if (mfd < 0) {
+                copy_err = std::string("memfd_create failed: ") + std::strerror(errno);
+            } else {
+                void* map = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+                if (map == MAP_FAILED) {
+                    copy_err = std::string("mmap failed: ") + std::strerror(errno);
+                    ::close(mfd);
+                    mfd = -1;
+                } else {
+                    auto* dst = static_cast<uint8_t*>(map);
+                    size_t plane_idx = 0;
+                    for (int32_t p = 0; p < nplanes && plane_idx < planes.size(); ++p) {
+                        uint8_t* data = nullptr;
+                        int len = 0;
+                        if (AImage_getPlaneData(img, p, &data, &len) != AMEDIA_OK || !data || len < 0) {
+                            continue;
+                        }
+                        std::memcpy(dst + planes[plane_idx].offset, data, static_cast<size_t>(len));
+                        ++plane_idx;
+                    }
+                    ::munmap(map, total);
+                }
+            }
+        }
+
+        AImage_delete(img);
+
+        std::lock_guard<std::mutex> lk(self->mu);
+        if (!self->capture_waiting) {
+            if (mfd >= 0) ::close(mfd);
+            return;
+        }
+        if (self->pending_frame.memfd >= 0) {
+            ::close(self->pending_frame.memfd);
+            self->pending_frame.memfd = -1;
+        }
+        if (!copy_err.empty()) {
+            self->pending_frame.failed = true;
+            self->pending_frame.error = copy_err;
+        } else {
+            self->pending_frame.ready = true;
+            self->pending_frame.memfd = mfd;
+            self->pending_frame.total_bytes = total;
+            self->pending_frame.width = w;
+            self->pending_frame.height = h;
+            self->pending_frame.format = fmt;
+            self->pending_frame.timestamp_ns = ts;
+            self->pending_frame.planes = std::move(planes);
+        }
+        self->cv.notify_all();
+    }
+
+    static void on_capture_completed(void* ctx, ACameraCaptureSession*,
+                                     ACaptureRequest*, const ACameraMetadata* result) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        int64_t exposure_ns = 0;
+        int32_t iso = 0;
+        if (result) {
+            ACameraMetadata_const_entry e{};
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_EXPOSURE_TIME, &e) == ACAMERA_OK && e.count > 0) {
+                exposure_ns = e.data.i64[0];
+            }
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_SENSITIVITY, &e) == ACAMERA_OK && e.count > 0) {
+                iso = e.data.i32[0];
+            }
+        }
+        std::lock_guard<std::mutex> lk(self->mu);
+        self->pending_frame.exposure_time_ns = exposure_ns;
+        self->pending_frame.sensitivity = iso;
+        self->metadata_ready = true;
+        self->cv.notify_all();
+    }
+
+    static void on_capture_failed(void* ctx, ACameraCaptureSession*,
+                                  ACaptureRequest*, ACameraCaptureFailure* failure) {
+        auto* self = static_cast<CameraBridge*>(ctx);
+        std::lock_guard<std::mutex> lk(self->mu);
+        if (self->capture_waiting) {
+            self->pending_frame.failed = true;
+            self->pending_frame.error = failure
+                ? ("capture failed, reason=" + std::to_string(failure->reason))
+                : "capture failed";
+            self->cv.notify_all();
+        }
+    }
+
+    int open_camera(const std::string& cam_id, std::string& out_err) {
+        if (cam_id.empty()) {
+            out_err = "empty camera_id";
+            return -EINVAL;
+        }
+        close_device();
+
+        ACameraDevice_StateCallbacks cbs{};
+        cbs.context = this;
+        cbs.onDisconnected = on_device_disconnected;
+        cbs.onError = on_device_error;
+
+        const camera_status_t st = ACameraManager_openCamera(manager, cam_id.c_str(), &cbs, &device);
+        if (st != ACAMERA_OK || !device) {
+            out_err = "ACameraManager_openCamera failed: " + std::to_string(static_cast<int>(st));
+            device = nullptr;
+            return -EIO;
+        }
+        open_camera_id = cam_id;
+        LOGI("opened camera %s", cam_id.c_str());
+        return 0;
+    }
+
+    int configure_stream(int32_t width, int32_t height, int32_t format, int32_t fps, std::string& out_err) {
+        if (!device) {
+            out_err = "no camera device open";
+            return -ENODEV;
+        }
+        if (width <= 0 || height <= 0) {
+            out_err = "invalid dimensions";
+            return -EINVAL;
+        }
+        if (format != AIMAGE_FORMAT_RAW16 &&
+            format != AIMAGE_FORMAT_YUV_420_888 &&
+            format != AIMAGE_FORMAT_JPEG) {
+            out_err = "unsupported format";
+            return -EINVAL;
+        }
+
+        close_stream();
+
+        const media_status_t rst = AImageReader_new(width, height, format, /*maxImages=*/4, &reader);
+        if (rst != AMEDIA_OK || !reader) {
+            out_err = "AImageReader_new failed: " + std::to_string(static_cast<int>(rst));
+            return -EIO;
+        }
+
+        AImageReader_ImageListener listener{};
+        listener.context = this;
+        listener.onImageAvailable = on_image_available;
+        AImageReader_setImageListener(reader, &listener);
+
+        ANativeWindow* window = nullptr;
+        const media_status_t wst = AImageReader_getWindow(reader, &window);
+        if (wst != AMEDIA_OK || !window) {
+            out_err = "AImageReader_getWindow failed: " + std::to_string(static_cast<int>(wst));
+            close_stream();
+            return -EIO;
+        }
+
+        if (ACaptureSessionOutputContainer_create(&output_container) != ACAMERA_OK ||
+            ACaptureSessionOutput_create(window, &session_output) != ACAMERA_OK ||
+            ACaptureSessionOutputContainer_add(output_container, session_output) != ACAMERA_OK) {
+            out_err = "failed to build capture session output container";
+            close_stream();
+            return -EIO;
+        }
+
+        ACameraCaptureSession_stateCallbacks session_cbs{};
+        session_cbs.context = this;
+        session_cbs.onClosed = on_session_closed;
+        session_cbs.onReady = on_session_ready;
+        session_cbs.onActive = on_session_active;
+
+        const camera_status_t sst = ACameraDevice_createCaptureSession(
+            device, output_container, &session_cbs, &session);
+        if (sst != ACAMERA_OK || !session) {
+            out_err = "ACameraDevice_createCaptureSession failed: " + std::to_string(static_cast<int>(sst));
+            close_stream();
+            return -EIO;
+        }
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait_for(lk, std::chrono::seconds(3), [this] {
+                return session_ready || device_disconnected || device_error != 0;
+            });
+            if (device_disconnected || device_error != 0) {
+                out_err = "camera device disconnected or errored during configure";
+                lk.unlock();
+                close_stream();
+                return -ENODEV;
+            }
+        }
+
+        cfg_width = width;
+        cfg_height = height;
+        cfg_format = format;
+        cfg_fps = fps;
+        LOGI("configured stream %dx%d %s @%dfps", width, height, format_to_name(format), fps);
+        return 0;
+    }
+
+    int capture_one(const std::string& req_json, CapturedFrame& out_frame, std::string& out_err) {
+        if (!device || !session || !reader) {
+            out_err = "camera stream not configured";
+            return -EINVAL;
+        }
+
+        ACameraDevice_request_template tmpl =
+            (cfg_format == AIMAGE_FORMAT_JPEG || cfg_format == AIMAGE_FORMAT_RAW16)
+                ? TEMPLATE_STILL_CAPTURE
+                : TEMPLATE_PREVIEW;
+        std::string tmpl_name;
+        if (json_get_string(req_json, "template", tmpl_name)) {
+            if (tmpl_name == "preview") tmpl = TEMPLATE_PREVIEW;
+            else if (tmpl_name == "still") tmpl = TEMPLATE_STILL_CAPTURE;
+        }
+
+        ANativeWindow* window = nullptr;
+        if (AImageReader_getWindow(reader, &window) != AMEDIA_OK || !window) {
+            out_err = "AImageReader_getWindow failed";
+            return -EIO;
+        }
+
+        ACaptureRequest* req = nullptr;
+        if (ACameraDevice_createCaptureRequest(device, tmpl, &req) != ACAMERA_OK || !req) {
+            out_err = "ACameraDevice_createCaptureRequest failed";
+            return -EIO;
+        }
+
+        ACameraOutputTarget* target = nullptr;
+        if (ACameraOutputTarget_create(window, &target) != ACAMERA_OK || !target) {
+            ACaptureRequest_free(req);
+            out_err = "ACameraOutputTarget_create failed";
+            return -EIO;
+        }
+        ACaptureRequest_addTarget(req, target);
+
+        if (cfg_fps > 0) {
+            const int32_t fps_range[2] = {cfg_fps, cfg_fps};
+            ACaptureRequest_setEntry_i32(req, ACAMERA_CONTROL_AE_TARGET_FPS_RANGE, 2, fps_range);
+        }
+
+        int64_t exposure_ns = 0;
+        if (json_get_int64(req_json, "exposure_time_ns", exposure_ns) && exposure_ns > 0) {
+            const uint8_t ae_off = ACAMERA_CONTROL_AE_MODE_OFF;
+            ACaptureRequest_setEntry_u8(req, ACAMERA_CONTROL_AE_MODE, 1, &ae_off);
+            ACaptureRequest_setEntry_i64(req, ACAMERA_SENSOR_EXPOSURE_TIME, 1, &exposure_ns);
+        }
+
+        int64_t sensitivity = 0;
+        if (json_get_int64(req_json, "sensitivity", sensitivity) && sensitivity > 0) {
+            const int32_t iso = static_cast<int32_t>(sensitivity);
+            const uint8_t ae_off = ACAMERA_CONTROL_AE_MODE_OFF;
+            ACaptureRequest_setEntry_u8(req, ACAMERA_CONTROL_AE_MODE, 1, &ae_off);
+            ACaptureRequest_setEntry_i32(req, ACAMERA_SENSOR_SENSITIVITY, 1, &iso);
+        }
+
+        int64_t jpeg_quality = 0;
+        if (cfg_format == AIMAGE_FORMAT_JPEG &&
+            json_get_int64(req_json, "jpeg_quality", jpeg_quality) &&
+            jpeg_quality >= 1 && jpeg_quality <= 100) {
+            const uint8_t q = static_cast<uint8_t>(jpeg_quality);
+            ACaptureRequest_setEntry_u8(req, ACAMERA_JPEG_QUALITY, 1, &q);
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pending_frame.reset();
+            metadata_ready = false;
+            capture_waiting = true;
+        }
+
+        ACameraCaptureSession_captureCallbacks cap_cbs{};
+        cap_cbs.context = this;
+        cap_cbs.onCaptureCompleted = on_capture_completed;
+        cap_cbs.onCaptureFailed = on_capture_failed;
+
+        int seq_id = 0;
+        const camera_status_t cst = ACameraCaptureSession_capture(session, &cap_cbs, 1, &req, &seq_id);
+        ACaptureRequest_removeTarget(req, target);
+        ACameraOutputTarget_free(target);
+        ACaptureRequest_free(req);
+
+        if (cst != ACAMERA_OK) {
+            std::lock_guard<std::mutex> lk(mu);
+            capture_waiting = false;
+            out_err = "ACameraCaptureSession_capture failed: " + std::to_string(static_cast<int>(cst));
+            return -EIO;
+        }
+
+        std::unique_lock<std::mutex> lk(mu);
+        const bool ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
+            return (pending_frame.ready && metadata_ready) ||
+                   pending_frame.failed ||
+                   device_disconnected ||
+                   device_error != 0;
+        });
+        capture_waiting = false;
+
+        if (!ok && !pending_frame.ready) {
+            out_err = "capture timed out";
+            pending_frame.reset();
+            return -ETIMEDOUT;
+        }
+        if (device_disconnected || device_error != 0) {
+            out_err = "camera device disconnected or errored during capture";
+            pending_frame.reset();
+            return -ENODEV;
+        }
+        if (pending_frame.failed) {
+            out_err = pending_frame.error;
+            pending_frame.reset();
+            return -EIO;
+        }
+
+        out_frame = std::move(pending_frame);
+        pending_frame.memfd = -1;
+        pending_frame.reset();
+        return 0;
+    }
+};
+
+std::string frame_metadata_json(const CapturedFrame& f) {
+    std::ostringstream oss;
+    oss << "{\"format\":\"" << format_to_name(f.format)
+        << "\",\"width\":" << f.width
+        << ",\"height\":" << f.height
+        << ",\"timestamp_ns\":" << f.timestamp_ns
+        << ",\"exposure_time_ns\":" << f.exposure_time_ns
+        << ",\"sensitivity\":" << f.sensitivity
+        << ",\"total_bytes\":" << f.total_bytes
+        << ",\"planes\":[";
+    for (size_t i = 0; i < f.planes.size(); ++i) {
+        if (i > 0) oss << ',';
+        const auto& p = f.planes[i];
+        oss << "{\"offset\":" << p.offset
+            << ",\"length\":" << p.length
+            << ",\"row_stride\":" << p.row_stride
+            << ",\"pixel_stride\":" << p.pixel_stride << '}';
+    }
+    oss << "]}";
+    return oss.str();
+}
+
+void handle_client(int client_fd, CameraBridge& bridge) {
+    std::vector<char> payload(VINE_BRIDGE_MAX_PAYLOAD);
+
+    while (!g_stop) {
+        vine_bridge_hdr_t hdr{};
+        int fds[VINE_BRIDGE_MAX_FDS]{};
+        for (int& fd : fds) fd = -1;
+
+        const int rc = vine_bridge_recv(client_fd, &hdr, payload.data(),
+                                        static_cast<unsigned int>(payload.size()),
+                                        fds, VINE_BRIDGE_MAX_FDS);
+        if (rc == 0) {
+            LOGI("client disconnected");
+            break;
+        }
+        if (rc < 0) {
+            LOGW("vine_bridge_recv failed: %s", std::strerror(errno));
+            vine_bridge_close_fds(fds, VINE_BRIDGE_MAX_FDS);
+            break;
+        }
+        vine_bridge_close_fds(fds, VINE_BRIDGE_MAX_FDS);
+
+        const std::string body(payload.data(), hdr.payload_len);
+
+        if (hdr.subsys == VINE_SUBSYS_CTRL) {
+            switch (hdr.opcode) {
+                case VINE_CTRL_HELLO: {
+                    const uint32_t mask = (1u << VINE_SUBSYS_CTRL) | (1u << VINE_SUBSYS_CAMERA);
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq, &mask, sizeof(mask));
+                    break;
+                }
+                case VINE_CTRL_PING:
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq);
+                    break;
+                default:
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, -ENOSYS, "unsupported ctrl opcode");
+                    break;
+            }
+            continue;
+        }
+
+        if (hdr.subsys != VINE_SUBSYS_CAMERA) {
+            send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, -ENOSYS, "unsupported subsystem");
+            continue;
+        }
+
+        switch (hdr.opcode) {
+            case VINE_CAM_LIST: {
+                int32_t err = 0;
+                const std::string json = bridge.list_cameras_json(err);
+                if (err != 0) {
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, err, "failed to enumerate cameras");
+                } else {
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq,
+                            json.data(), static_cast<uint32_t>(json.size()));
+                }
+                break;
+            }
+            case VINE_CAM_OPEN: {
+                std::string cam_id = body;
+                while (!cam_id.empty() && cam_id.back() == '\0') cam_id.pop_back();
+                std::string err_msg;
+                const int err = bridge.open_camera(cam_id, err_msg);
+                if (err != 0) {
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, err, err_msg);
+                } else {
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq);
+                }
+                break;
+            }
+            case VINE_CAM_CONFIGURE: {
+                int64_t width = 0, height = 0, fps = 0;
+                std::string fmt_name;
+                int32_t fmt = 0;
+                if (!json_get_int64(body, "width", width) ||
+                    !json_get_int64(body, "height", height) ||
+                    !json_get_string(body, "format", fmt_name) ||
+                    !parse_format_name(fmt_name, fmt)) {
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, -EINVAL,
+                               "expected JSON {width,height,format,fps}");
+                    break;
+                }
+                json_get_int64(body, "fps", fps);
+                std::string err_msg;
+                const int err = bridge.configure_stream(
+                    static_cast<int32_t>(width), static_cast<int32_t>(height),
+                    fmt, static_cast<int32_t>(fps), err_msg);
+                if (err != 0) {
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, err, err_msg);
+                } else {
+                    std::ostringstream resp;
+                    resp << "{\"width\":" << width
+                         << ",\"height\":" << height
+                         << ",\"format\":\"" << format_to_name(fmt)
+                         << "\",\"fps\":" << fps << '}';
+                    const std::string s = resp.str();
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq,
+                            s.data(), static_cast<uint32_t>(s.size()));
+                }
+                break;
+            }
+            case VINE_CAM_CAPTURE: {
+                CapturedFrame frame;
+                std::string err_msg;
+                const int err = bridge.capture_one(body, frame, err_msg);
+                if (err != 0) {
+                    send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, err, err_msg);
+                } else {
+                    const std::string meta = frame_metadata_json(frame);
+                    const int pass_fds[1] = {frame.memfd};
+                    const uint16_t nfds = (frame.memfd >= 0) ? 1 : 0;
+                    send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq,
+                            meta.data(), static_cast<uint32_t>(meta.size()),
+                            nfds ? pass_fds : nullptr, nfds);
+                    frame.reset();
+                }
+                break;
+            }
+            case VINE_CAM_CLOSE: {
+                bridge.close_device();
+                send_ok(client_fd, hdr.subsys, hdr.opcode, hdr.seq);
+                break;
+            }
+            default:
+                send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, -ENOSYS, "unsupported camera opcode");
+                break;
+        }
+    }
+
+    bridge.close_device();
+}
+
+void print_usage(const char* prog) {
+    std::fprintf(stderr, "Usage: %s --socket <path>\n", prog ? prog : "vine_camera");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* sock_path = nullptr;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {
+            sock_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            std::fprintf(stderr, "Unknown argument: %s\n", argv[i]);
+            print_usage(argv[0]);
+            return 2;
+        }
+    }
+    if (!sock_path || !*sock_path) {
+        print_usage(argv[0]);
+        return 2;
+    }
+
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    CameraBridge bridge;
+    if (!bridge.init()) {
+        return 1;
+    }
+
+    const int listen_fd = vine_bridge_listen(sock_path, 0600);
+    if (listen_fd < 0) {
+        LOGE("vine_bridge_listen(%s) failed: %s", sock_path, std::strerror(errno));
+        return 1;
+    }
+    LOGI("vine_camera listening on %s", sock_path);
+
+    while (!g_stop) {
+        const int client_fd = vine_bridge_accept(listen_fd);
+        if (client_fd < 0) {
+            if (errno == EINTR) continue;
+            LOGE("vine_bridge_accept failed: %s", std::strerror(errno));
+            break;
+        }
+        handle_client(client_fd, bridge);
+        ::close(client_fd);
+    }
+
+    ::close(listen_fd);
+    ::unlink(sock_path);
+    LOGI("vine_camera exiting");
+    return 0;
+}

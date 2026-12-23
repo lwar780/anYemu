@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Declarative per-ROM quirk profiles. Loaded by rootless runtime when present (or overridden via ADB at files/instances/<id>/debug/rom-profile.json) so adding/tweaking OEM ROM quirks needs no APK rebuild. Fields: init_strip_waits neutralizes unsatisfiable init wait_for_prop lines; init_props appends vendor props.",
+  "description": "Declarative per-ROM quirk profiles. Loaded by rootless runtime when present (or overridden via ADB at files/instances/<id>/debug/rom-profile.json) so adding/tweaking OEM ROM quirks needs no APK rebuild. Fields: vendor_profile/target_sdk/hal_adapters carry vendor/HAL selection metadata; init_strip_waits neutralizes unsatisfiable init wait_for_prop lines; init_props appends vendor props.",
   "profiles": {
     "default": {
       "match": [],
@@ -8,6 +8,14 @@
       "logical_size": "1080x2400",
       "logical_density": 440,
       "logical_override_below_width": 720,
+      "vendor_profile": "waydroid-default",
+      "target_sdk": 35,
+      "hal_adapters": [
+        "graphics.allocator",
+        "graphics.composer",
+        "audio",
+        "keymint"
+      ],
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
@@ -20,13 +28,23 @@
     "nothing": {
       "match": [
         "com.nothing.launcher",
+        "com.nothing.",
         "NothingOS",
+        "Nothing OS",
         "Pong"
       ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
       "logical_density": 440,
       "logical_override_below_width": 720,
+      "vendor_profile": "waydroid-a16",
+      "target_sdk": 36,
+      "hal_adapters": [
+        "graphics.allocator",
+        "graphics.composer",
+        "audio",
+        "keymint"
+      ],
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
@@ -35,8 +53,14 @@
         "com.nothing.logkit"
       ],
       "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter and LogKit crash-loop without vendor BT/SettingsProvider.",
-      "init_strip_waits": [],
-      "init_props": []
+      "init_strip_waits": [
+        "apexd.status",
+        "bpf.progs_loaded",
+        "odsign.verification.done"
+      ],
+      "init_props": [
+        "ro.apex.updatable=false"
+      ]
     },
     "coloros": {
       "match": [
@@ -49,12 +73,20 @@
       "logical_size": "1080x2400",
       "logical_density": 440,
       "logical_override_below_width": 720,
+      "vendor_profile": "waydroid-a17-oplus",
+      "target_sdk": 37,
+      "hal_adapters": [
+        "graphics.allocator",
+        "graphics.composer",
+        "audio",
+        "keymint"
+      ],
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "ColorOS 17 (PLG110 GSI): ready for OEM-specific disables/props via debug override.",
+      "notes": "ColorOS 17 (PLG110 GSI): strip unsatisfiable casefolding/apexd/keystore/odsign/bpf/kcmdline/memtag init waits and set casefolding/apex props.",
       "init_strip_waits": [
         "ro.casefolding.adjusted",
         "apexd.status",
@@ -66,44 +98,79 @@
         "arm64.memtag.bootctl_loaded"
       ],
       "init_props": [
-        "ro.casefolding.adjusted=1"
+        "ro.casefolding.adjusted=1",
+        "ro.apex.updatable=false"
       ]
     },
     "oneui": {
       "match": [
         "com.samsung.",
-        "OneUI"
+        "OneUI",
+        "One UI",
+        "m3q",
+        "samsung"
       ],
       "sync_timezone": true,
       "logical_size": "1080x2340",
       "logical_density": 480,
       "logical_override_below_width": 720,
+      "vendor_profile": "waydroid-a17-samsung",
+      "target_sdk": 37,
+      "hal_adapters": [
+        "graphics.allocator",
+        "graphics.composer",
+        "audio",
+        "keymint"
+      ],
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "Samsung One UI 9.5 (m3q Android 17) wants wm density 480.",
-      "init_strip_waits": [],
-      "init_props": []
+      "notes": "Samsung One UI 9.5 (m3q Android 17): wants wm density 480 and 1080x2340 logical size.",
+      "init_strip_waits": [
+        "apexd.status",
+        "bpf.progs_loaded",
+        "odsign.key.done",
+        "odsign.verification.done",
+        "keystore.module_hash.sent"
+      ],
+      "init_props": [
+        "ro.apex.updatable=false"
+      ]
     },
     "originos": {
       "match": [
         "com.vivo.",
-        "OriginOS"
+        "OriginOS",
+        "vivo"
       ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
       "logical_density": 440,
       "logical_override_below_width": 720,
+      "vendor_profile": "waydroid-a16-vivo",
+      "target_sdk": 36,
+      "hal_adapters": [
+        "graphics.allocator",
+        "graphics.composer",
+        "audio",
+        "keymint"
+      ],
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "vivo OriginOS GSI profile.",
-      "init_strip_waits": [],
-      "init_props": []
+      "notes": "vivo OriginOS 16 GSI profile.",
+      "init_strip_waits": [
+        "apexd.status",
+        "bpf.progs_loaded",
+        "odsign.verification.done"
+      ],
+      "init_props": [
+        "ro.apex.updatable=false"
+      ]
     }
   }
 }

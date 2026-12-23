@@ -89,6 +89,15 @@ if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
     set_target_properties(vine_helper PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
 endif()
 
+# Host-side Camera2 bridge executable: guest camera HAL connects over vine_bridge
+add_executable(vine_camera camera/vine_camera_main.cpp)
+target_link_libraries(vine_camera PRIVATE vine_core camera2ndk mediandk ${android-lib} ${log-lib})
+target_link_options(vine_camera PRIVATE -pie -Wl,-z,max-page-size=16384)
+set_target_properties(vine_camera PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "vine_camera")
+if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+    set_target_properties(vine_camera PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+endif()
+
 # Rootless guest display: Waydroid's hwcomposer connects to it, frames go to vinefb
 add_executable(vine_wl
     display/wayland/vine_wl_main.cpp

@@ -15,6 +15,11 @@ struct RomProfile {
     int logical_height = 2400;
     int logical_density = 440;
     int logical_override_below_width = 720;
+    // Per-ROM vendor / HAL selection metadata.
+    std::string vendor_profile;
+    int target_sdk = 0; // 0 = unspecified/auto
+    std::vector<std::string> hal_adapters;
+    std::string notes;
     std::vector<std::string> disable_packages;
     std::vector<std::string> init_strip_waits;
     std::vector<std::string> init_props;

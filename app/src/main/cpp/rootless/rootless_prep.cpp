@@ -169,6 +169,11 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         // is its own and 0700, or it never connects to vine_pulse
         "    chown audioserver audio /run/user/1000/pulse\n"
         "    chmod 0700 /run/user/1000/pulse\n";
+    if (gpu) {
+        // gfxstream-vk talks to vine_kumquat over kumquat's socket
+        rc += "    export VIRTGPU_KUMQUAT 1\n"
+              "    export VIRTGPU_KUMQUAT_GPU_SOCKET /run/user/1000/kumquat-gpu-0\n";
+    }
     if (!modern_vendor) {
         // Old Waydroid vendor exposes only audio@4.0: stock Android 16
         // audioserver SIGSEGVs, so vine_apex_service registers instant-return
@@ -178,11 +183,6 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
               "    seclabel u:r:audioserver:s0\n"
               "    disabled\n"
               "    override\n";
-    }
-    if (gpu) {
-        // gfxstream-vk talks to vine_kumquat over kumquat's socket
-        rc += "    export VIRTGPU_KUMQUAT 1\n"
-              "    export VIRTGPU_KUMQUAT_GPU_SOCKET /run/user/1000/kumquat-gpu-0\n";
     }
     rc += "\n"
         // Emulated storage without FUSE (libvine_vold_shim fakes vold's
@@ -1059,20 +1059,26 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                        R + "/system/bin/vine_apex_service", 0755, error))
             return false;
         const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
-        if (!mkdirs_or_fail(vintf_dir, error) ||
-            !write_mode(vintf_dir + "/anymeu_power.xml",
-                        "<manifest version=\"1.0\" type=\"device\">\n"
-                        "    <hal format=\"aidl\">\n"
-                        "        <name>android.hardware.power</name>\n"
-                        "        <version>6</version>\n"
-                        "        <interface>\n"
-                        "            <name>IPower</name>\n"
-                        "            <instance>default</instance>\n"
-                        "        </interface>\n"
-                        "    </hal>\n"
-                        "</manifest>\n",
-                        0644, error))
-            return false;
+        if (!modern_vendor) {
+            if (!mkdirs_or_fail(vintf_dir, error) ||
+                !write_mode(vintf_dir + "/anymeu_power.xml",
+                            "<manifest version=\"1.0\" type=\"device\">\n"
+                            "    <hal format=\"aidl\">\n"
+                            "        <name>android.hardware.power</name>\n"
+                            "        <version>6</version>\n"
+                            "        <interface>\n"
+                            "            <name>IPower</name>\n"
+                            "            <instance>default</instance>\n"
+                            "        </interface>\n"
+                            "    </hal>\n"
+                            "</manifest>\n",
+                            0644, error))
+                return false;
+        } else {
+            // Modern Waydroid vendors already ship manifest/power-default.xml
+            // declaring android.hardware.power v6 IPower/default.
+            unlink((vintf_dir + "/anymeu_power.xml").c_str());
+        }
 
         // Stock-GSI VNDK interface libs (android.hardware.*@x.y.so in the
         // VNDK APEX) are compiled against the stock libhwbinder ABI: their
@@ -1087,7 +1093,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         // DT_NEEDED string in place. Services whose interface libs all
         // live in /vendor/lib64 (Waydroid-built, patched ABI) keep the
         // Waydroid libhidlbase.
-        std::string stock;
+        if (!modern_vendor) {
+            std::string stock;
         for (const char* p : {"/apex/com.android.vndk.v33/lib64/libhidlbase.so",
                               "/apex/com.android.vndk.v34/lib64/libhidlbase.so",
                               "/system/lib64/libhidlbase.so"}) {
@@ -1139,6 +1146,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                 }
                 closedir(d);
             }
+        }
         }
     }
     // NothingOS' libntf.so declares the AArch64 BTI property but its

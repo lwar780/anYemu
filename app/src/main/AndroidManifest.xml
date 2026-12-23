@@ -26,6 +26,11 @@
     <!-- Required for vibration feedback in the UI -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Host hardware passthrough adapters (camera, microphone) -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
     <application
         android:name=".VineApplication"
         android:allowBackup="false"

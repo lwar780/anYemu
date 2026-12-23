@@ -27,12 +27,22 @@ struct Json {
 
 class Parser {
 public:
-    explicit Parser(const std::string& s) : s_(s) {}
+    explicit Parser(const std::string& s) : s_(s) {
+        // Skip optional UTF-8 BOM.
+        if (s_.size() >= 3 &&
+            static_cast<unsigned char>(s_[0]) == 0xEF &&
+            static_cast<unsigned char>(s_[1]) == 0xBB &&
+            static_cast<unsigned char>(s_[2]) == 0xBF) {
+            i_ = 3;
+        }
+    }
 
     std::optional<Json> parse() {
         skip_ws();
-        auto v = value();
+        auto v = value(0);
         if (!v) return std::nullopt;
+        skip_ws();
+        if (i_ != s_.size()) return std::nullopt;
         return v;
     }
 
@@ -99,7 +109,8 @@ private:
         return std::nullopt;
     }
 
-    std::optional<Json> value() {
+    std::optional<Json> value(int depth) {
+        if (depth > 64) return std::nullopt;
         skip_ws();
         if (i_ >= s_.size()) return std::nullopt;
         char c = s_[i_];
@@ -111,7 +122,7 @@ private:
             while (true) {
                 auto key = string();
                 if (!key || !eat(':')) return std::nullopt;
-                auto val = value();
+                auto val = value(depth + 1);
                 if (!val) return std::nullopt;
                 v.object.emplace_back(*key, std::move(*val));
                 if (eat('}')) return v;
@@ -124,7 +135,7 @@ private:
             skip_ws();
             if (eat(']')) return v;
             while (true) {
-                auto val = value();
+                auto val = value(depth + 1);
                 if (!val) return std::nullopt;
                 v.array.push_back(std::move(*val));
                 if (eat(']')) return v;
@@ -150,11 +161,20 @@ private:
         if (s_[i_] == '-') ++i_;
         bool digits = false;
         while (i_ < s_.size() && std::isdigit((unsigned char)s_[i_])) { ++i_; digits = true; }
+        if (!digits) return std::nullopt;
         if (i_ < s_.size() && s_[i_] == '.') {
             ++i_;
-            while (i_ < s_.size() && std::isdigit((unsigned char)s_[i_])) { ++i_; digits = true; }
+            bool frac = false;
+            while (i_ < s_.size() && std::isdigit((unsigned char)s_[i_])) { ++i_; frac = true; }
+            if (!frac) return std::nullopt;
         }
-        if (!digits) return std::nullopt;
+        if (i_ < s_.size() && (s_[i_] == 'e' || s_[i_] == 'E')) {
+            ++i_;
+            if (i_ < s_.size() && (s_[i_] == '+' || s_[i_] == '-')) ++i_;
+            bool exp = false;
+            while (i_ < s_.size() && std::isdigit((unsigned char)s_[i_])) { ++i_; exp = true; }
+            if (!exp) return std::nullopt;
+        }
         Json v; v.kind = Json::Kind::Number;
         v.number = std::strtod(s_.substr(start, i_ - start).c_str(), nullptr);
         return v;
@@ -200,6 +220,34 @@ void apply_object(const Json& obj, RomProfile* p, bool allow_name) {
         int w = (int)v->number;
         if (w >= 0 && w <= 4096) p->logical_override_below_width = w;
     }
+    if (const Json* v = member(obj, "vendor_profile"); v && v->kind == Json::Kind::String)
+        p->vendor_profile = v->str;
+    if (const Json* v = member(obj, "target_sdk"); v && v->kind == Json::Kind::Number) {
+        int sdk = (int)v->number;
+        if (sdk >= 0 && sdk <= 99) p->target_sdk = sdk;
+    }
+    read_strings(obj, "hal_adapters", &p->hal_adapters);
+    if (const Json* v = member(obj, "notes"); v && v->kind == Json::Kind::String)
+        p->notes = v->str;
+    // Also accept nested "vendor" / "hal" metadata objects.
+    if (const Json* vendor = member(obj, "vendor"); vendor && vendor->kind == Json::Kind::Object) {
+        if (const Json* vp = member(*vendor, "profile"); vp && vp->kind == Json::Kind::String)
+            p->vendor_profile = vp->str;
+        if (const Json* sdk_v = member(*vendor, "target_sdk"); sdk_v && sdk_v->kind == Json::Kind::Number) {
+            int sdk = (int)sdk_v->number;
+            if (sdk >= 0 && sdk <= 99) p->target_sdk = sdk;
+        }
+        read_strings(*vendor, "hal_adapters", &p->hal_adapters);
+    }
+    if (const Json* hal = member(obj, "hal"); hal) {
+        if (hal->kind == Json::Kind::Array) {
+            p->hal_adapters.clear();
+            for (const auto& item : hal->array)
+                if (item.kind == Json::Kind::String) p->hal_adapters.push_back(item.str);
+        } else if (hal->kind == Json::Kind::Object) {
+            read_strings(*hal, "adapters", &p->hal_adapters);
+        }
+    }
     read_strings(obj, "disable_packages", &p->disable_packages);
     read_strings(obj, "init_strip_waits", &p->init_strip_waits);
     read_strings(obj, "init_props", &p->init_props);
@@ -242,10 +290,14 @@ RomProfile load_rom_profile(const std::string& profiles_path,
                     profile.name = kv.first;
                 }
             }
-            if (!selected) selected = fallback;
-            if (!selected) selected = profiles; // single-profile debug override fallback
-            if (selected) apply_object(*selected, &profile, false);
-            if (selected == fallback) profile.name = "default";
+            if (fallback) apply_object(*fallback, &profile, false);
+            if (selected && selected != fallback) {
+                apply_object(*selected, &profile, false);
+            } else if (fallback) {
+                profile.name = "default";
+            } else {
+                apply_object(*profiles, &profile, false); // single-profile debug override fallback
+            }
         }
     }
     if (!debug_override_path.empty()) {
@@ -275,7 +327,8 @@ bool apply_init_wait_strips(const std::string& init_rc_path,
         std::string line = text->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
         const size_t first = line.find_first_not_of(" \t");
         if (first != std::string::npos && line[first] == 'w' &&
-            line.compare(first, 13, "wait_for_prop") == 0) {
+            line.compare(first, 13, "wait_for_prop") == 0 &&
+            first + 13 < line.size() && (line[first + 13] == ' ' || line[first + 13] == '\t')) {
             size_t p = first + 13;
             while (p < line.size() && (line[p] == ' ' || line[p] == '\t')) ++p;
             size_t e = p;
