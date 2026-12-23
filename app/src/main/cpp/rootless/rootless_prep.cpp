@@ -176,6 +176,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    export LP_NUM_THREADS 0\n"
         // The audio HAL's libpulse takes PULSE_RUNTIME_PATH only when it
         // is its own and 0700, or it never connects to vine_pulse
+        "    export PULSE_RUNTIME_PATH /run/user/1000/pulse\n"
         "    chown audioserver audio /run/user/1000/pulse\n"
         "    chmod 0700 /run/user/1000/pulse\n";
     if (gpu) {
@@ -217,15 +218,21 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
               "service vendor.audio-hal /vendor/bin/hw/vine_hal_service ";
         if (modern_vendor) {
             rc += "android.hardware.audio@7.1::IDevicesFactory "
-                  "android.hardware.audio.effect@7.0::IEffectsFactory";
+                  "android.hardware.audio.effect@7.0::IEffectsFactory\n"
+                  "    interface android.hardware.audio@7.1::IDevicesFactory default\n"
+                  "    interface android.hardware.audio.effect@7.0::IEffectsFactory default";
         } else {
             rc += "android.hardware.audio@4.0::IDevicesFactory "
-                  "android.hardware.audio.effect@4.0::IEffectsFactory";
+                  "android.hardware.audio.effect@4.0::IEffectsFactory\n"
+                  "    interface android.hardware.audio@4.0::IDevicesFactory default\n"
+                  "    interface android.hardware.audio.effect@4.0::IEffectsFactory default";
         }
         rc += "\n"
+              "    seclabel u:r:hal_audio_default:s0\n"
+              "    setenv PULSE_RUNTIME_PATH /run/user/1000/pulse\n"
               "    class hal\n"
               "    user audioserver\n"
-              "    group audio camera drmrpc inet media mediadrm net_bt net_bt_admin net_bw_acct wakelock context_hub\n"
+              "    group audio camera drmrpc inet media mediadrm net_bt net_bt_admin net_bw_acct wakelock context_hub system\n"
               "    capabilities BLOCK_SUSPEND SYS_NICE\n"
               "    onrestart restart audioserver\n"
               "    override\n";
