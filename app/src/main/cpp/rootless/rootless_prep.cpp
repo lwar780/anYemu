@@ -370,6 +370,122 @@ std::string drop_manifest_hal(const std::string& xml, const std::string& hal) {
     return out + xml.substr(pos);
 }
 
+// Removes matching <fqname> lines from the <hal> entries named `hal`,
+// leaving the rest of the <hal> block (transport, name, other fqnames) intact.
+std::string drop_manifest_hal_fqnames(const std::string& xml,
+                                      const std::string& hal,
+                                      const std::vector<std::string>& fqname_prefixes) {
+    std::string out;
+    size_t pos = 0;
+    const std::string hal_tag = "<name>" + hal + "</name>";
+    for (;;) {
+        const size_t start = xml.find("<hal", pos);
+        if (start == std::string::npos) break;
+        const size_t end = xml.find("</hal>", start);
+        if (end == std::string::npos) break;
+        const size_t stop = end + 6;
+        const std::string block = xml.substr(start, stop - start);
+        if (block.find(hal_tag) == std::string::npos) {
+            out += xml.substr(pos, stop - pos);
+            pos = stop;
+            continue;
+        }
+        out += xml.substr(pos, start - pos);
+        size_t bpos = 0;
+        while (bpos < block.size()) {
+            const size_t nl = block.find('\n', bpos);
+            const size_t line_end = (nl == std::string::npos) ? block.size() : nl + 1;
+            const std::string line = block.substr(bpos, line_end - bpos);
+            bool drop = false;
+            if (line.find("<fqname>") != std::string::npos) {
+                for (const auto& prefix : fqname_prefixes) {
+                    if (line.find(prefix) != std::string::npos) {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if (!drop) out += line;
+            bpos = line_end;
+        }
+        pos = stop;
+    }
+    return out + xml.substr(pos);
+}
+
+// Forces modern (API >= 36 / ColorOS 17) vendors to fall back from
+// Gralloc4/3 mapper passthrough libs to the generic mapper@2.0-impl-2.1
+// wrapper (which calls hw_get_module("gralloc") -> gralloc.default/vine).
+// Idempotent: already-renamed *.so.disabled files are skipped.
+bool disable_modern_gralloc_mappers(const std::string& R, std::string* error) {
+    static const char* const kHwDirs[] = {
+        "/vendor/lib64/hw",
+        "/vendor/lib/hw",
+        "/vendor/odm/lib64/hw",
+        "/vendor/odm/lib/hw",
+        "/odm/lib64/hw",
+        "/odm/lib/hw",
+    };
+    static const char* const kMapperPrefixes[] = {
+        "android.hardware.graphics.mapper@4.0-impl",
+        "android.hardware.graphics.mapper@3.0-impl",
+    };
+    for (const char* rel : kHwDirs) {
+        const std::string dir = R + rel;
+        DIR* d = opendir(dir.c_str());
+        if (!d) continue;
+        std::vector<std::string> to_disable;
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() <= 3 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
+            bool match = false;
+            for (const char* prefix : kMapperPrefixes) {
+                const size_t plen = strlen(prefix);
+                if (n.size() > plen && n.compare(0, plen, prefix) == 0) {
+                    match = true;
+                    break;
+                }
+            }
+            if (!match) continue;
+            struct stat st{};
+            const std::string src = dir + "/" + n;
+            if (lstat(src.c_str(), &st) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
+                to_disable.push_back(n);
+            }
+        }
+        closedir(d);
+        for (const auto& n : to_disable) {
+            const std::string src = dir + "/" + n;
+            const std::string dst = src + ".disabled";
+            if (rename(src.c_str(), dst.c_str()) != 0) {
+                return fail_errno(error, "disable " + src);
+            }
+        }
+    }
+
+    const std::string vintf = R + "/vendor/etc/vintf";
+    std::vector<std::string> manifests = {vintf + "/manifest.xml"};
+    if (DIR* d = opendir((vintf + "/manifest").c_str())) {
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] != '.') manifests.push_back(vintf + "/manifest/" + e->d_name);
+        }
+        closedir(d);
+    }
+    for (const auto& m : manifests) {
+        const auto xml = read_file(m);
+        if (!xml) continue;
+        std::string edited = *xml;
+        edited = drop_manifest_hal_fqnames(
+            edited, "android.hardware.graphics.mapper",
+            {"@4.0::IMapper/", "@3.0::IMapper/"});
+        edited = drop_manifest_hal_fqnames(
+            edited, "android.hardware.graphics.allocator",
+            {"@4.0::IAllocator/", "@3.0::IAllocator/"});
+        if (edited != *xml && !write_mode(m, edited, 0644, error)) return false;
+    }
+    return true;
+}
+
 bool drop_vendor_hals(const std::string& R, const std::vector<std::string>& hals, std::string* error);
 
 // Services the host can't run (32-bit only binaries, e.g. mediaserver and
@@ -866,6 +982,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         return fail_errno(error, "rename gralloc.default.so");
     if (is_regular_file(hw + "/gralloc.default_real.so") &&
         !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
+        return false;
+    if (modern_vendor && !disable_modern_gralloc_mappers(R, error))
         return false;
     // Android <=15 images keep product content under system/product; Android
     // 16 GSIs (NothingOS 16) have a real /product directory and a
