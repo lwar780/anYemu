@@ -19,7 +19,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 extern char** environ;
 
 namespace vine::rootless {
@@ -629,6 +631,24 @@ void Instance::poll() {
                 exec_detached({"pm", "disable-user", "com.qti.phone"});
                 exec_detached({"pm", "disable-user", "com.qualcomm.qti.telephonyservice"});
                 exec_detached({"pm", "disable-user", "com.android.phone"});
+                // Nothing SmartCenter throws NPE without vendor BT/earbuds HAL.
+                exec_detached({"pm", "disable-user", "com.nothing.smartcenter"});
+                // Sync guest timezone to host so status bar clock matches.
+#ifdef __ANDROID__
+                char host_tz[PROP_VALUE_MAX] = {};
+                if (__system_property_get("persist.sys.timezone", host_tz) > 0 && host_tz[0]) {
+                    exec_detached({"setprop", "persist.sys.timezone", host_tz});
+                    exec_detached({"settings", "put", "global", "auto_time_zone", "0"});
+                    exec_detached({"service", "call", "alarm", "3", "s16", host_tz});
+                }
+#endif
+                // Stock OEM QS panels (Nothing OS 16, etc.) clip tiles on
+                // narrow logical widths like 568x1280 @ 231dpi. Give WindowManager
+                // a standard phone logical size while keeping the backing buffer fast.
+                if (cfg_.width < 720) {
+                    exec_detached({"wm", "size", "1080x2400"});
+                    exec_detached({"wm", "density", "440"});
+                }
             }
         }
     }

@@ -275,8 +275,9 @@ void RootlessServer::cmd_agent(const std::string& id, const std::vector<std::str
                 ts.last_y = y;
             } else if (action == 1 && ts.down) { // ACTION_UP
                 ts.down = false;
-                const double w = std::max(1, in->config().width);
-                const double h = std::max(1, in->config().height);
+                const bool logical_1080 = in->config().width < 720;
+                const double w = logical_1080 ? 1080.0 : std::max(1, in->config().width);
+                const double h = logical_1080 ? 2400.0 : std::max(1, in->config().height);
                 const int x0 = (int)std::lround(ts.down_x * w);
                 const int y0 = (int)std::lround(ts.down_y * h);
                 const int x1 = (int)std::lround(x * w);

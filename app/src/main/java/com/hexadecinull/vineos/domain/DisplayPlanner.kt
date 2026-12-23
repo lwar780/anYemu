@@ -7,7 +7,7 @@ data class DisplayPlan(val width: Int, val height: Int, val dpi: Int)
 
 // Picks the size and density of the guest's screen from the phone's real screen
 object DisplayPlanner {
-    private const val TARGET_DP_WIDTH = 392
+    private const val TARGET_DP_WIDTH = 412
     private const val ALIGN = 8
     private const val MIN_SIDE = 240
 

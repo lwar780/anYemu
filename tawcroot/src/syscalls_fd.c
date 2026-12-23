@@ -742,6 +742,37 @@ static long handle_ioctl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (gamepad != TAWC_ENOSYS) return gamepad;
 	long binder = tawcroot_binder_ioctl((int)fd, cmd, arg, uc);
 	if (binder != TAWC_ENOSYS) return binder;
+	/* Android Fence::merge() calls SYNC_IOC_MERGE (_IOWR('>', 3, 48B))
+	 * on release/acquire fds that may not be real kernel sync_files
+	 * under rootless tawcroot. On ENOTTY, duplicate the source fd so
+	 * SurfaceFlinger stops logging tens of thousands of errors/boot. */
+	if (cmd == 0xC0303E03u && arg) {
+		long rv = TAWC_RAW(TAWC_SYS_ioctl, fd, (long)cmd, arg,
+		                   args->d, args->e, args->f);
+		if (rv != TAWC_ENOTTY) return rv;
+		struct {
+			char name[32];
+			int32_t fd2;
+			int32_t fence;
+			uint32_t flags;
+			uint32_t pad;
+		} md;
+		if (tawc_copy_from_guest(&md, sizeof md,
+		                         (const void *)(uintptr_t)arg) < 0)
+			return TAWC_EFAULT;
+		long dup_src = (fd >= 0) ? fd : (long)md.fd2;
+		long dup_fd = (dup_src >= 0)
+			? TAWC_RAW(TAWC_SYS_dup, dup_src, 0, 0, 0, 0, 0)
+			: TAWC_EINVAL;
+		if (dup_fd < 0) return dup_fd;
+		md.fence = (int32_t)dup_fd;
+		if (tawc_copy_to_guest((void *)(uintptr_t)arg, &md,
+		                       sizeof md) < 0) {
+			TAWC_RAW(TAWC_SYS_close, dup_fd, 0, 0, 0, 0, 0);
+			return TAWC_EFAULT;
+		}
+		return 0;
+	}
 
 	if (cmd == TAWC_TCGETS2 || cmd == TAWC_TCSETS2 ||
 	    cmd == TAWC_TCSETSW2 || cmd == TAWC_TCSETSF2) {
