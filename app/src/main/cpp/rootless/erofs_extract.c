@@ -259,8 +259,7 @@ static int z_erofs_compact_read(erofs_ctx *c, uint64_t base, uint64_t lcn, uint6
                                 int lclusterbits, uint32_t *type_out, uint32_t *d0_out,
                                 uint32_t *blkaddr_out, uint32_t *clusterofs_out,
                                 int big_pcluster) {
-    (void)big_pcluster;
-    uint32_t lobits = (uint32_t)lclusterbits;
+        uint32_t lobits = (uint32_t)lclusterbits;
     uint32_t lomask = (1U << lobits) - 1U;
     uint32_t compacted_4b_initial = (32U - (uint32_t)(base & 31ULL)) / 4U;
     if (compacted_4b_initial == 8U) compacted_4b_initial = 0U;
@@ -276,11 +275,20 @@ static int z_erofs_compact_read(erofs_ctx *c, uint64_t base, uint64_t lcn, uint6
         if (read_at(c, base + (uint64_t)pair * 8ULL, pbuf, 8) != 0) return -1;
         uint32_t startblk = rd32(pbuf + 4);
         uint32_t head_count = 0, t = 0, v = 0;
+        uint32_t cur_blk = startblk;
+        uint32_t cblk_flag = 1U << (lobits - 1U);
         for (uint32_t i = 0; i <= lo_idx; i++) {
             uint32_t lo = rd16(pbuf + i * 2U);
             v = lo & lomask;
             t = (lo >> lobits) & 3U;
-            if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+            if (big_pcluster) {
+                if (i == lo_idx) { head_count = cur_blk - startblk; break; }
+                if (t == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (v & cblk_flag)) {
+                    cur_blk += (v & (cblk_flag - 1U));
+                }
+            } else {
+                if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+            }
         }
         *type_out = t;
         *d0_out = v;
@@ -303,11 +311,20 @@ static int z_erofs_compact_read(erofs_ctx *c, uint64_t base, uint64_t lcn, uint6
         if (read_at(c, p2 + (uint64_t)p2_idx * 32ULL, pbuf, 32) != 0) return -1;
         uint32_t startblk = rd32(pbuf + 28);
         uint32_t head_count = 0, t = 0, v = 0;
+        uint32_t cur_blk = startblk;
+        uint32_t cblk_flag = 1U << (lobits - 1U);
         for (uint32_t i = 0; i <= lo_idx; i++) {
             uint32_t entry = decode_compacted_entry(pbuf, i, encodebits);
             v = entry & lomask;
             t = (entry >> lobits) & 3U;
-            if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+            if (big_pcluster) {
+                if (i == lo_idx) { head_count = cur_blk - startblk; break; }
+                if (t == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (v & cblk_flag)) {
+                    cur_blk += (v & (cblk_flag - 1U));
+                }
+            } else {
+                if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+            }
         }
         *type_out = t;
         *d0_out = v;
@@ -324,11 +341,20 @@ static int z_erofs_compact_read(erofs_ctx *c, uint64_t base, uint64_t lcn, uint6
     if (read_at(c, toff, pbuf, 8) != 0) return -1;
     uint32_t startblk = rd32(pbuf + 4);
     uint32_t head_count = 0, t = 0, v = 0;
+    uint32_t cur_blk = startblk;
+    uint32_t cblk_flag = 1U << (lobits - 1U);
     for (uint32_t i = 0; i <= lo_idx; i++) {
         uint32_t lo = rd16(pbuf + i * 2U);
         v = lo & lomask;
         t = (lo >> lobits) & 3U;
-        if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+        if (big_pcluster) {
+            if (i == lo_idx) { head_count = cur_blk - startblk; break; }
+            if (t == Z_EROFS_LCLUSTER_TYPE_NONHEAD && (v & cblk_flag)) {
+                cur_blk += (v & (cblk_flag - 1U));
+            }
+        } else {
+            if (t != Z_EROFS_LCLUSTER_TYPE_NONHEAD) head_count++;
+        }
     }
     *type_out = t;
     *d0_out = v;
@@ -396,8 +422,23 @@ static int read_z_file(erofs_ctx *c, const erofs_inode *ino, uint8_t *out) {
         uint32_t h_type = type, h_d0 = d0, h_blk = blkaddr, h_ofs = clusterofs;
         int steps = 0;
         while (h_type == Z_EROFS_LCLUSTER_TYPE_NONHEAD && steps < 1024) {
-            uint32_t back = (h_d0 & 0x7FFFU);
+            uint32_t cblk_flag_bw = 1U << (lclusterbits - 1U);
+            uint32_t back = (big_pcluster && (h_d0 & cblk_flag_bw)) ? 1U : (h_d0 & 0x7FFFU);
+            // In big_pcluster, the NONHEAD at (HEAD + 1) stores cblkcnt, not delta0.
+            // If stepping back by `back` lands on another NONHEAD or step==0 with big_pcluster,
+            // fall back cleanly to stepping back by 1.
             if (back == 0) back = 1;
+            if (big_pcluster && steps == 0 && head_lcn > 0) {
+                uint64_t prev = head_lcn - 1ULL;
+                uint32_t pt = 0, pd = 0, pb = 0, po = 0;
+                int prc = (ino->layout == EROFS_INODE_FLAT_COMPRESSION_L || !compacted_2b)
+                    ? 0
+                    : z_erofs_compact_read(c, idx_base, prev, total_lcn, lclusterbits,
+                                           &pt, &pd, &pb, &po, big_pcluster);
+                if (prc == 0 && pt != Z_EROFS_LCLUSTER_TYPE_NONHEAD) {
+                    back = 1;
+                }
+            }
             if (back > head_lcn) break;
             head_lcn -= back;
             if (ino->layout == EROFS_INODE_FLAT_COMPRESSION_L || !compacted_2b) {
@@ -422,7 +463,7 @@ static int read_z_file(erofs_ctx *c, const erofs_inode *ino, uint8_t *out) {
         uint64_t rel = (pos >= ext_la) ? (pos - ext_la) : 0;
         if (h_type == Z_EROFS_LCLUSTER_TYPE_PLAIN) {
             size_t chunk = (size_t)((pos + c->blksz <= ino->size) ? c->blksz : (ino->size - pos));
-            uint64_t poff = (uint64_t)h_blk * c->blksz + (pos & (c->blksz - 1U));
+            uint64_t poff = (uint64_t)(h_blk + (rel / c->blksz)) * c->blksz + (rel & (c->blksz - 1U));
             if (read_at(c, poff, out + pos, chunk) != 0) {
                 free(comp_buf);
                 free(decomp_buf);
@@ -433,19 +474,57 @@ static int read_z_file(erofs_ctx *c, const erofs_inode *ino, uint8_t *out) {
         }
 
         if (h_blk != cached_blk) {
-            if (read_at(c, (uint64_t)h_blk * c->blksz, comp_buf, c->blksz) != 0) {
-                free(comp_buf);
-                free(decomp_buf);
-                return -1;
+            uint32_t max_pblk = big_pcluster ? 64U : 1U;
+            // Read cblkcnt from next NONHEAD cluster when big_pcluster is set.
+            uint32_t pblk_cnt = 1U;
+            if (big_pcluster && (head_lcn + 1ULL) < total_lcn) {
+                uint32_t nt = 0, nd0 = 0, nblk = 0, nofs = 0;
+                int nrc = (ino->layout == EROFS_INODE_FLAT_COMPRESSION_L || !compacted_2b)
+                    ? 0
+                    : z_erofs_compact_read(c, idx_base, head_lcn + 1ULL, total_lcn, lclusterbits,
+                                           &nt, &nd0, &nblk, &nofs, big_pcluster);
+                uint32_t cblk_flag = 1U << (lclusterbits - 1U);
+                uint32_t cnt_val = (nd0 & cblk_flag) ? (nd0 & (cblk_flag - 1U)) : 0U;
+                if (nrc == 0 && nt == Z_EROFS_LCLUSTER_TYPE_NONHEAD && cnt_val >= 1U && cnt_val <= max_pblk) {
+                    pblk_cnt = cnt_val;
+                }
             }
-            const uint8_t *src = comp_buf;
-            size_t slen = c->blksz;
-            if (c->f_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING) {
-                while (slen > 0 && *src == 0) { src++; slen--; }
+            size_t avail_blks = (size_t)((c->img_size / c->blksz) - h_blk);
+            if (pblk_cnt > avail_blks) pblk_cnt = (uint32_t)avail_blks;
+            if (pblk_cnt == 0) pblk_cnt = 1U;
+
+            // Ensure comp_buf fits pblk_cnt blocks.
+            int dlen = -1;
+            uint32_t try_cnt = pblk_cnt;
+            for (int attempt = 0; attempt < 2; attempt++) {
+                uint32_t read_blks = (attempt == 0) ? try_cnt : 1U;
+                size_t raw_len = (size_t)read_blks * c->blksz;
+                uint8_t *cb = (read_blks <= 2U) ? comp_buf : (uint8_t *)malloc(raw_len);
+                if (!cb) break;
+                if (read_at(c, (uint64_t)h_blk * c->blksz, cb, raw_len) != 0) {
+                    if (cb != comp_buf) free(cb);
+                    free(comp_buf);
+                    free(decomp_buf);
+                    return -1;
+                }
+                const uint8_t *src = cb;
+                size_t slen = raw_len;
+                if (c->f_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING) {
+                    while (slen > 0 && *src == 0) { src++; slen--; }
+                }
+                dlen = lz4_decompress_safe(src, slen, decomp_buf, lclustersize * 1024U);
+                if (cb != comp_buf) free(cb);
+                if (dlen > 0 || !big_pcluster || read_blks == 1U) break;
             }
-            int dlen = lz4_decompress_safe(src, slen, decomp_buf, lclustersize * 1024U);
+            if (dlen <= 0 && big_pcluster && pblk_cnt >= 1U) {
+                // In z_erofs BIG_PCLUSTER, extents that didn't compress are stored raw (uncompressed).
+                size_t raw_len = (size_t)pblk_cnt * c->blksz;
+                if (raw_len <= lclustersize * 1024U && read_at(c, (uint64_t)h_blk * c->blksz, decomp_buf, raw_len) == 0) {
+                    dlen = (int)raw_len;
+                }
+            }
             if (dlen <= 0) {
-                fail(c, "lz4 decompress failed at blk %u (slen=%zu)", h_blk, slen);
+                fail(c, "lz4 decompress failed at blk %u (pblk_cnt=%u type=%u lcn=%llu h_lcn=%llu)", h_blk, pblk_cnt, h_type, (unsigned long long)lcn, (unsigned long long)head_lcn);
                 free(comp_buf);
                 free(decomp_buf);
                 return -1;
