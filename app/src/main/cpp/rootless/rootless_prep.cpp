@@ -413,11 +413,11 @@ std::string drop_manifest_hal_fqnames(const std::string& xml,
     return out + xml.substr(pos);
 }
 
-// Forces modern (API >= 36 / ColorOS 17) vendors to fall back from
-// Gralloc4/3 mapper passthrough libs to the generic mapper@2.0-impl-2.1
-// wrapper (which calls hw_get_module("gralloc") -> gralloc.default/vine).
-// Idempotent: already-renamed *.so.disabled files are skipped.
-bool disable_modern_gralloc_mappers(const std::string& R, std::string* error) {
+// Android 16/17 libui (ColorOS 17) requires Gralloc4 mapper@4.x. Earlier
+// prep disabled the vendor mapper4 impls and stripped their VINTF entries,
+// which made SurfaceFlinger abort with "gralloc-mapper is missing".
+// Re-enable them idempotently (including already .disabled files).
+bool restore_modern_gralloc_mappers(const std::string& R, std::string* error) {
     static const char* const kHwDirs[] = {
         "/vendor/lib64/hw",
         "/vendor/lib/hw",
@@ -434,10 +434,11 @@ bool disable_modern_gralloc_mappers(const std::string& R, std::string* error) {
         const std::string dir = R + rel;
         DIR* d = opendir(dir.c_str());
         if (!d) continue;
-        std::vector<std::string> to_disable;
+        std::vector<std::string> to_restore;
         while (dirent* e = readdir(d)) {
             const std::string n = e->d_name;
-            if (n.size() <= 3 || n.compare(n.size() - 3, 3, ".so") != 0) continue;
+            const std::string suffix = ".so.disabled";
+            if (n.size() <= suffix.size() || n.compare(n.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
             bool match = false;
             for (const char* prefix : kMapperPrefixes) {
                 const size_t plen = strlen(prefix);
@@ -450,15 +451,15 @@ bool disable_modern_gralloc_mappers(const std::string& R, std::string* error) {
             struct stat st{};
             const std::string src = dir + "/" + n;
             if (lstat(src.c_str(), &st) == 0 && (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode))) {
-                to_disable.push_back(n);
+                to_restore.push_back(n);
             }
         }
         closedir(d);
-        for (const auto& n : to_disable) {
+        for (const auto& n : to_restore) {
             const std::string src = dir + "/" + n;
-            const std::string dst = src + ".disabled";
+            const std::string dst = src.substr(0, src.size() - 12);
             if (rename(src.c_str(), dst.c_str()) != 0) {
-                return fail_errno(error, "disable " + src);
+                return fail_errno(error, "restore " + src);
             }
         }
     }
@@ -475,12 +476,14 @@ bool disable_modern_gralloc_mappers(const std::string& R, std::string* error) {
         const auto xml = read_file(m);
         if (!xml) continue;
         std::string edited = *xml;
-        edited = drop_manifest_hal_fqnames(
-            edited, "android.hardware.graphics.mapper",
-            {"@4.0::IMapper/", "@3.0::IMapper/"});
-        edited = drop_manifest_hal_fqnames(
-            edited, "android.hardware.graphics.allocator",
-            {"@4.0::IAllocator/", "@3.0::IAllocator/"});
+        if (edited.find("android.hardware.graphics.mapper") != std::string::npos &&
+            edited.find("@4.0::IMapper/default") == std::string::npos) {
+            const std::string fq = "<fqname>@2.0::IMapper/default</fqname>";
+            const size_t p = edited.find(fq);
+            if (p != std::string::npos) {
+                edited.insert(p, "<fqname>@4.0::IMapper/default</fqname>\n        ");
+            }
+        }
         if (edited != *xml && !write_mode(m, edited, 0644, error)) return false;
     }
     return true;
@@ -923,9 +926,12 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string hal_service = o.lib_dir + "/libvine_hal_service.so";
     // Only for images whose audio HAL service is 32-bit (64_32 builds;
     // waydroid_arm64_only ships a 64-bit one)
-    const bool own_audio_hal = !o.host_has_32bit && is_regular_file(hal_service) &&
-                               is_elf32(R + "/vendor/bin/hw/android.hardware.audio.service");
     const bool modern_vendor = is_regular_file(R + "/vendor/lib64/hw/android.hardware.audio@7.1-impl.so");
+    const bool own_audio_hal = is_regular_file(hal_service) &&
+                               (modern_vendor || (!o.host_has_32bit &&
+                                is_elf32(R + "/vendor/bin/hw/android.hardware.audio.service")));
+    if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error))
+        return false;
     if (!o.host_has_32bit) {
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
             const auto text = read_file(R + f);
@@ -939,7 +945,6 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             if (!z6432) return fail(error, "the image has neither init.zygote64.rc nor init.zygote64_32.rc");
             if (!write_mode(z + "/init.zygote64.rc", zygote64_rc(*z6432), 0644, error)) return false;
         }
-        if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error)) return false;
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
     // waydroid_arm64_only declares the omx HAL but has no service for it:
@@ -983,7 +988,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (is_regular_file(hw + "/gralloc.default_real.so") &&
         !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
         return false;
-    if (modern_vendor && !disable_modern_gralloc_mappers(R, error))
+    if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
     // Android <=15 images keep product content under system/product; Android
     // 16 GSIs (NothingOS 16) have a real /product directory and a
