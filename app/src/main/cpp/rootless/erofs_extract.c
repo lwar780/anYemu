@@ -359,7 +359,7 @@ static int read_z_file(erofs_ctx *c, const erofs_inode *ino, uint8_t *out) {
     // Cache pcluster decompression so consecutive lclusters reuse the buffer.
     uint32_t cached_blk = UINT32_MAX;
     uint8_t *comp_buf = (uint8_t *)malloc(c->blksz * 2U);
-    uint8_t *decomp_buf = (uint8_t *)malloc(lclustersize * 64U);
+    uint8_t *decomp_buf = (uint8_t *)malloc(lclustersize * 1024U);
     if (!comp_buf || !decomp_buf) {
         free(comp_buf);
         free(decomp_buf);
@@ -443,7 +443,7 @@ static int read_z_file(erofs_ctx *c, const erofs_inode *ino, uint8_t *out) {
             if (c->f_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING) {
                 while (slen > 0 && *src == 0) { src++; slen--; }
             }
-            int dlen = lz4_decompress_safe(src, slen, decomp_buf, lclustersize * 64U);
+            int dlen = lz4_decompress_safe(src, slen, decomp_buf, lclustersize * 1024U);
             if (dlen <= 0) {
                 fail(c, "lz4 decompress failed at blk %u (slen=%zu)", h_blk, slen);
                 free(comp_buf);
