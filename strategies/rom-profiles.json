@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "description": "Declarative per-ROM quirk profiles. Loaded by rootless runtime when present (or overridden via ADB at files/instances/<id>/debug/rom-profile.json) so adding/tweaking OEM ROM quirks needs no APK rebuild.",
+  "profiles": {
+    "default": {
+      "match": [],
+      "sync_timezone": true,
+      "logical_size": "1080x2400",
+      "logical_density": 440,
+      "logical_override_below_width": 720,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone"
+      ],
+      "notes": "Base profile for stock Android 15/16 GSIs running over Waydroid vendor."
+    },
+    "nothing": {
+      "match": ["com.nothing.launcher", "NothingOS", "Pong"],
+      "sync_timezone": true,
+      "logical_size": "1080x2400",
+      "logical_density": 440,
+      "logical_override_below_width": 720,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone",
+        "com.nothing.smartcenter"
+      ],
+      "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter NPEs without vendor BT/earbuds HAL."
+    },
+    "coloros": {
+      "match": ["com.oplus.", "ColorOS", "PLG110"],
+      "sync_timezone": true,
+      "logical_size": "1080x2400",
+      "logical_density": 440,
+      "logical_override_below_width": 720,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone"
+      ],
+      "notes": "ColorOS 17 (PLG110 GSI): ready for OEM-specific disables/props via debug override."
+    },
+    "oneui": {
+      "match": ["com.samsung.", "OneUI"],
+      "sync_timezone": true,
+      "logical_size": "1080x2340",
+      "logical_density": 420,
+      "logical_override_below_width": 720,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone"
+      ],
+      "notes": "Samsung OneUI GSI profile."
+    },
+    "originos": {
+      "match": ["com.vivo.", "OriginOS"],
+      "sync_timezone": true,
+      "logical_size": "1080x2400",
+      "logical_density": 440,
+      "logical_override_below_width": 720,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone"
+      ],
+      "notes": "vivo OriginOS GSI profile."
+    }
+  }
+}

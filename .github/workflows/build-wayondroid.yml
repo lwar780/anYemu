@@ -62,7 +62,36 @@ jobs:
           echo "ANDROID_NDK_HOME=$SDK/ndk/28.2.13676358" >> "$GITHUB_ENV"
           ls "$SDK/platforms"
 
+      - name: Compute GPU libs cache key
+        id: gpu_key
+        run: |
+          GPU_HASH=$(find scripts/gpu -type f | sort | xargs sha256sum | sha256sum | cut -c1-12)
+          TAG="gpu-libs-${GPU_HASH}-ndk28.2"
+          echo "hash=${GPU_HASH}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "GPU_LIBS_TAG=${TAG}"
+
+      - name: Restore cached GPU acceleration libs
+        id: gpu_restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          if gh release download "${{ steps.gpu_key.outputs.tag }}" \
+              --repo "${{ github.repository }}" \
+              --pattern "gpu-libs-arm64-v8a.tar.gz" \
+              --dir /tmp/gpu-cache \
+              --clobber 2>/dev/null; then
+            tar -xzf /tmp/gpu-cache/gpu-libs-arm64-v8a.tar.gz -C app/src/main/jniLibs/arm64-v8a/
+            ls -la app/src/main/jniLibs/arm64-v8a/
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install GPU build tools
+        if: steps.gpu_restore.outputs.hit != 'true'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq meson ninja-build pkg-config flex bison libexpat1-dev
@@ -73,20 +102,36 @@ jobs:
           rustup target add aarch64-linux-android
 
       - name: Build GPU acceleration libs (graphics=gfxstream)
+        if: steps.gpu_restore.outputs.hit != 'true'
         continue-on-error: true
         run: |
           set -o pipefail
           ./scripts/gpu/build-gpu.sh 2>&1 | tee gpu-build.log
           ls -la app/src/main/jniLibs/arm64-v8a/
 
+      - name: Publish versioned GPU libs release
+        if: steps.gpu_restore.outputs.hit != 'true' && success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          SO_FILES=$(find app/src/main/jniLibs/arm64-v8a -maxdepth 1 -name '*.so' -printf '%f ')
+          if [ -n "$SO_FILES" ]; then
+            tar -czf /tmp/gpu-libs-arm64-v8a.tar.gz -C app/src/main/jniLibs/arm64-v8a/ $SO_FILES
+            gh release create "${{ steps.gpu_key.outputs.tag }}" /tmp/gpu-libs-arm64-v8a.tar.gz \
+              --repo "${{ github.repository }}" \
+              --prerelease \
+              --title "Cached GPU libs (${{ steps.gpu_key.outputs.tag }})" \
+              --notes "Prebuilt gfxstream/kumquat/vk_gfxstream libs for scripts/gpu hash ${{ steps.gpu_key.outputs.hash }} (NDK 28.2)." || true
+          fi
+
       - name: Upload GPU build log
-        if: always()
+        if: always() && steps.gpu_restore.outputs.hit != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: gpu-build-log
           path: gpu-build.log
           if-no-files-found: ignore
-
       - name: Build debug APK
         run: |
           set -o pipefail
