@@ -33,6 +33,8 @@ static const char *const k_context_files[] = {
     "odm/etc/selinux/odm_file_contexts",
 };
 
+static char g_last_label[SELINUX_CONTEXT_MAX];
+
 static int is_space(char c)
 {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -287,6 +289,29 @@ int tawcroot_selinux_lookup(const char *guest_path, char *out, size_t out_cap)
     path[n] = 0;
     while (n > 1 && path[n - 1] == '/') path[--n] = 0;
 
+    /* Resolve a leaf symlink inside the guest rootfs (e.g. app_process ->
+     * app_process64) so file_contexts rules keyed on the real name match. */
+    char target[128];
+    for (int depth = 0; depth < 6; ++depth) {
+        long rl = tawc_readlinkat(tawcroot_rootfs_fd, path + 1, target, sizeof target - 1);
+        if (rl <= 0 || (size_t)rl >= sizeof target - 1) break;
+        target[rl] = 0;
+        if (target[0] == '/') {
+            n = 0;
+            while (target[n] && n + 1 < sizeof path) { path[n] = target[n]; ++n; }
+            path[n] = 0;
+        } else {
+            size_t slash = 0;
+            for (size_t i = 0; i < n; ++i) if (path[i] == '/') slash = i;
+            size_t base = slash ? slash + 1 : 1;
+            size_t tn = 0;
+            while (target[tn] && base + tn + 1 < sizeof path) { path[base + tn] = target[tn]; ++tn; }
+            path[base + tn] = 0;
+            n = base + tn;
+        }
+        while (n > 1 && path[n - 1] == '/') path[--n] = 0;
+    }
+
     char label[SELINUX_CONTEXT_MAX];
     label[0] = 0;
     int exact = 0;
@@ -298,8 +323,14 @@ int tawcroot_selinux_lookup(const char *guest_path, char *out, size_t out_cap)
         const char *fb = fallback_context(path);
         if (!copy_cstr(label, sizeof label, fb) && !fb[0]) return 0;
     }
+    copy_cstr(g_last_label, sizeof g_last_label, label);
     /* For labels of the form ...:s0, match libselinux's NUL-inclusive size. */
     size_t len = copy_cstr(out, out_cap, label);
     if (len == 0) return 0;
     return (int)(len + 1);
+}
+
+const char *tawcroot_selinux_last_context(void)
+{
+    return g_last_label[0] ? g_last_label : NULL;
 }

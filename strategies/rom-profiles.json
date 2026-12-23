@@ -60,7 +60,10 @@
         "apexd.status",
         "keystore.module_hash.sent",
         "odsign.key.done",
-        "odsign.verification.done"
+        "odsign.verification.done",
+        "bpf.progs_loaded",
+        "kcmdline.loaded",
+        "arm64.memtag.bootctl_loaded"
       ],
       "init_props": [
         "ro.casefolding.adjusted=1"
@@ -73,14 +76,14 @@
       ],
       "sync_timezone": true,
       "logical_size": "1080x2340",
-      "logical_density": 420,
+      "logical_density": 480,
       "logical_override_below_width": 720,
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "Samsung OneUI GSI profile.",
+      "notes": "Samsung One UI 9.5 (m3q Android 17) wants wm density 480.",
       "init_strip_waits": [],
       "init_props": []
     },

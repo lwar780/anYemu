@@ -14,8 +14,8 @@
   ],
   "status": "device-testing",
   "systemSource": "https://sourceforge.net/projects/axisgsiupdates/files/coloros/ColorOS-17-PLG110-1789230151842-18092026-AxisGSI.zip",
-  "vendorSource": "https://ota.waydro.id/vendor/waydroid_arm64_only/MAINLINE.json",
-  "notes": "ColorOS 17 PLG110 GSI port (unofficial AxisGSI) paired with the official Waydroid arm64 vendor for runtime testing. Not a stock OPPO image; Android 16 system against an Android 13 vendor is experimental.",
+  "vendorSource": "https://sourceforge.net/projects/waydroid-atv/files/images/vendor/waydroid_arm64/lineage-23.2-20260313-MAINLINE-waydroid_arm64-vendor.zip",
+  "notes": "ColorOS 17 PLG110 GSI port (unofficial AxisGSI) paired with the LineageOS 23.2 arm64 Waydroid vendor (Android 16 SDK 36) for runtime testing. Not a stock OPPO image; Android 16 system against an Android 13 vendor is experimental.",
   "build": "python3 rom/build_box.py boxes/coloros17.box.json <images-dir> <out.vrom>",
   "research": {
     "rss": "https://sourceforge.net/projects/axisgsiupdates/rss?path=/coloros",

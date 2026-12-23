@@ -3,6 +3,8 @@
 #include "../utils/vine_utils.h"
 
 #include <cctype>
+#include <cstring>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <cstdlib>
 #include <optional>
@@ -298,6 +300,47 @@ bool apply_init_wait_strips(const std::string& init_rc_path,
         return false;
     }
     chmod(init_rc_path.c_str(), 0644);
+    return true;
+}
+
+namespace {
+
+bool ends_with(const std::string& s, const char* suffix) {
+    const size_t n = std::strlen(suffix);
+    return s.size() >= n && s.compare(s.size() - n, n, suffix) == 0;
+}
+
+bool walk_rc_dir(const std::string& dir, const RomProfile& profile, int depth, std::string* error) {
+    if (depth > 8) return true;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return true;
+    bool ok = true;
+    while (struct dirent* e = readdir(d)) {
+        if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+        const std::string path = dir + "/" + e->d_name;
+        struct stat st{};
+        if (lstat(path.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (!walk_rc_dir(path, profile, depth + 1, error)) { ok = false; break; }
+        } else if (S_ISREG(st.st_mode) && ends_with(path, ".rc")) {
+            if (!apply_init_wait_strips(path, profile, error)) { ok = false; break; }
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
+} // namespace
+
+bool apply_init_wait_strips_rootfs(const std::string& rootfs,
+                                   const RomProfile& profile,
+                                   std::string* error) {
+    if (profile.init_strip_waits.empty()) return true;
+    for (const char* rel : {"/system/etc/init", "/system_ext/etc/init",
+                            "/product/etc/init", "/vendor/etc/init",
+                            "/odm/etc/init", "/vendor/etc/init/hw"}) {
+        if (!walk_rc_dir(rootfs + rel, profile, 0, error)) return false;
+    }
     return true;
 }
 

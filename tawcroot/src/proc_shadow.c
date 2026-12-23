@@ -14,6 +14,7 @@
 #include "proc_rewrite.h"
 #include "namespace.h"
 #include "proc_shadow.h"
+#include "selinux_ctx.h"
 #include "proc_tcp.h"
 #include "raw_sys.h"
 #include "syscalls_fs.h"
@@ -26,6 +27,36 @@
  * leaf names (or a numeric fd for /proc/<pid>/fd/<n>) whatever the
  * dirfd, so test the last component. Library names, dotfiles and the
  * rest of ordinary fd-relative traffic skip the readlinkat. */
+/* security_compute_create() stub for Android 17 init: derive a distinct
+ * process domain from the last file label resolved for the service
+ * executable (e.g. u:object_r:zygote_exec:s0 -> u:r:zygote:s0). Init
+ * rejects a service whose computed context equals u:r:init:s0. */
+static __attribute__((noinline)) size_t selinux_compute_create_stub(char *out, size_t cap)
+{
+    static const char fallback[] = "u:r:shell:s0";
+    size_t pos = 0;
+    const char *last = tawcroot_selinux_last_context();
+    if (last && tawc_starts_with(last, "u:object_r:")) {
+        const char *type = last + 11;
+        const char *colon = type;
+        while (*colon && *colon != ':') ++colon;
+        size_t tlen = (size_t)(colon - type);
+        if (tlen > 5 && memcmp(type + tlen - 5, "_exec", 5) == 0) tlen -= 5;
+        if (tlen > 0 && 8 + tlen + 4 <= cap) {
+            memcpy(out + pos, "u:r:", 4); pos += 4;
+            memcpy(out + pos, type, tlen); pos += tlen;
+            memcpy(out + pos, ":s0", 3); pos += 3;
+            out[pos] = 0;
+        }
+    }
+    if (pos == 0 || tawc_streq(out, "u:r:init:s0")) {
+        pos = 0;
+        while (fallback[pos] && pos + 1 < cap) { out[pos] = fallback[pos]; ++pos; }
+        out[pos] = 0;
+    }
+    return pos;
+}
+
 int tawcroot_could_be_proc_relative(const char *p)
 {
 	static const char *const leaves[] = {
@@ -906,8 +937,9 @@ long tawcroot_proc_shadow_open(int kind)
 				0x40 /*MSG_DONTWAIT*/, 0, 0) > 0) {}
 		while (TAWC_RAW(TAWC_SYS_recvfrom, sv_w, (long)junk, sizeof junk,
 				0x40 /*MSG_DONTWAIT*/, 0, 0) > 0) {}
-		static const char ctx[] = "u:r:init:s0";
-		(void)TAWC_RAW(TAWC_SYS_sendto, sv_w, (long)ctx, (long)(sizeof ctx - 1),
+		char ctxbuf[128];
+		const size_t ctxlen = selinux_compute_create_stub(ctxbuf, sizeof ctxbuf);
+		(void)TAWC_RAW(TAWC_SYS_sendto, sv_w, (long)ctxbuf, (long)ctxlen,
 			       0, 0, 0);
 		return TAWC_RAW(TAWC_SYS_fcntl, sv_r, 1030 /*F_DUPFD_CLOEXEC*/, 0,
 				0, 0, 0);

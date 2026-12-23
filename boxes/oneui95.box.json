@@ -1,0 +1,20 @@
+{
+  "boxVersion": 1,
+  "id": "oneui95-a17",
+  "name": "One UI 9.5 box (Android 17, m3q)",
+  "uiName": "One UI 9.5 (Android 17 GSI)",
+  "androidVersion": "17",
+  "apiLevel": 37,
+  "requiredAbis": [
+    "arm64-v8a"
+  ],
+  "payload": [
+    "system.img",
+    "vendor.img"
+  ],
+  "status": "device-testing",
+  "systemSource": "https://huggingface.co/datasets/ItsErstic/ShortGSI/resolve/main/One%20UI%209.5/m3q_oneui9.5_17.img",
+  "vendorSource": "https://sourceforge.net/projects/waydroid-atv/files/images/vendor/waydroid_arm64/lineage-23.2-20260313-MAINLINE-waydroid_arm64-vendor.zip",
+  "notes": "Samsung One UI 9.5 (m3q, Android 17) GSI image paired with LineageOS 23.2 arm64 Waydroid vendor (Android 16 SDK 36). Latest release note asks for wm density 480 after boot.",
+  "build": "python3 rom/build_box.py boxes/oneui95.box.json <images-dir> <out.vrom>"
+}

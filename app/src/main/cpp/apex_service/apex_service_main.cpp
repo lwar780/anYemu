@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <unistd.h>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -128,12 +129,18 @@ int main() {
     AIBinder* binder = AIBinder_new(cls, nullptr);
     binder_status_t st = AServiceManager_addService(binder, "apexservice");
     LOGI("AServiceManager_addService(apexservice) = %d", (int)st);
-    AIBinder_Class* af_cls = AIBinder_Class_define(
-        "android.media.IAudioFlingerService", on_create, on_destroy, on_audio_stub_transact);
-    AIBinder_Class* ap_cls = AIBinder_Class_define(
-        "android.media.IAudioPolicyService", on_create, on_destroy, on_audio_stub_transact);
-    AServiceManager_addService(AIBinder_new(af_cls, nullptr), "media.audio_flinger");
-    AServiceManager_addService(AIBinder_new(ap_cls, nullptr), "media.audio_policy");
+    // Only fake audio when the vendor cannot run a modern HAL (the original
+    // Waydroid audio@4.0 vendor on Android 16+ GSIs). With a matched-SDK
+    // vendor that ships audio@7.1/AIDL, let the real audioserver serve.
+    const bool modern_audio = access("/vendor/lib64/hw/android.hardware.audio@7.1-impl.so", R_OK) == 0;
+    if (!modern_audio) {
+        AIBinder_Class* af_cls = AIBinder_Class_define(
+            "android.media.IAudioFlingerService", on_create, on_destroy, on_audio_stub_transact);
+        AIBinder_Class* ap_cls = AIBinder_Class_define(
+            "android.media.IAudioPolicyService", on_create, on_destroy, on_audio_stub_transact);
+        AServiceManager_addService(AIBinder_new(af_cls, nullptr), "media.audio_flinger");
+        AServiceManager_addService(AIBinder_new(ap_cls, nullptr), "media.audio_policy");
+    }
     ABinderProcess_joinThreadPool();
     return 0;
 }

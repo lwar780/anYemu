@@ -84,7 +84,7 @@ std::string with_service_option(const std::string& rc, const std::string& servic
 }
 
 // The rc that adapts init's services to an app sandbox
-std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
+std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_vendor) {
     std::string rc =
         // lmkd needs PSI or memcg, both closed to apps: vine_lmkd kills
         // by system_server's priorities, within the instance's RAM
@@ -134,15 +134,6 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "    disabled\n"
         "    override\n"
         "\n"
-        // Stock Android 16 audioserver SIGSEGVs when vendor only exposes
-        // audio@4.0; vine_apex_service registers instant-return audio stubs.
-        "service audioserver /system/bin/sleep 864000\n"
-        "    seclabel u:r:audioserver:s0\n"
-        "    disabled\n"
-        "    override\n"
-        "\n"
-        "\n"
-        "\n"
         // One-boot diagnostics: capture the logcat ring even when a boot
         // hangs or crashes; on shutdown capture again before exit.
         "service vine_logcat /system/bin/sh -c \"sleep 12; /system/bin/logcat -d -b all > /data/boot_logcat.log 2>&1; /system/bin/getprop > /data/boot_props.txt 2>&1; /system/bin/ps -A > /data/boot_ps.txt 2>&1\"\n"
@@ -178,6 +169,16 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         // is its own and 0700, or it never connects to vine_pulse
         "    chown audioserver audio /run/user/1000/pulse\n"
         "    chmod 0700 /run/user/1000/pulse\n";
+    if (!modern_vendor) {
+        // Old Waydroid vendor exposes only audio@4.0: stock Android 16
+        // audioserver SIGSEGVs, so vine_apex_service registers instant-return
+        // audio stubs and this placeholder keeps the service slot quiet.
+        rc += "\n"
+              "service audioserver /system/bin/sleep 864000\n"
+              "    seclabel u:r:audioserver:s0\n"
+              "    disabled\n"
+              "    override\n";
+    }
     if (gpu) {
         // gfxstream-vk talks to vine_kumquat over kumquat's socket
         rc += "    export VIRTGPU_KUMQUAT 1\n"
@@ -201,10 +202,18 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "    write /run/user/1000/boot_completed 1\n";
     if (own_audio_hal) {
         // The image's audio HAL service is 32-bit only; its 64-bit
-        // implementations are served by our passthrough service
+        // implementations are served by our passthrough service. Newer
+        // LineageOS 23.x vendors ship HIDL audio@7.1 + effect@7.0.
         rc += "\n"
-              "service vendor.audio-hal /vendor/bin/hw/vine_hal_service "
-              "android.hardware.audio@4.0::IDevicesFactory android.hardware.audio.effect@4.0::IEffectsFactory\n"
+              "service vendor.audio-hal /vendor/bin/hw/vine_hal_service ";
+        if (modern_vendor) {
+            rc += "android.hardware.audio@7.1::IDevicesFactory "
+                  "android.hardware.audio.effect@7.0::IEffectsFactory";
+        } else {
+            rc += "android.hardware.audio@4.0::IDevicesFactory "
+                  "android.hardware.audio.effect@4.0::IEffectsFactory";
+        }
+        rc += "\n"
               "    class hal\n"
               "    user audioserver\n"
               "    group audio camera drmrpc inet media mediadrm net_bt net_bt_admin net_bw_acct wakelock context_hub\n"
@@ -212,25 +221,27 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
               "    onrestart restart audioserver\n"
               "    override\n";
     }
-    // Waydroid's graphics.composer@2.1-service waits forever for
-    // vendor.waydroid.task@1.0::IWaydroidTask/default (its implementation,
-    // vendor.waydroid.task@1.0-service, ships in the Waydroid *system* image,
-    // not its vendor). Without it SurfaceFlinger never gets IComposer.
-    rc += "\n"
-          "service task-hal-1-0 /vendor/bin/hw/vendor.waydroid.task@1.0-service\n"
-          "    interface vendor.waydroid.task@1.0::IWaydroidTask default\n"
-          "    class hal\n"
-          "    user system\n"
-          "    group system\n";
-    // Android 16 GSIs' HintManagerService requires the AIDL power HAL
-    // (android.hardware.power.IPower/default). The Waydroid arm64 vendor only
-    // ships the HIDL power@1.0 service, so system_server's
-    // IPower.Stub.asInterface() is null and HintManagerService.<init> NPEs.
-    rc += "\n"
-          "service vendor.power-hal-aidl /vendor/bin/hw/vendor.waydroid.power-service\n"
-          "    class hal\n"
-          "    user system\n"
-          "    group system\n";
+    if (!modern_vendor) {
+        // Waydroid's graphics.composer@2.1-service waits forever for
+        // vendor.waydroid.task@1.0::IWaydroidTask/default (its implementation,
+        // vendor.waydroid.task@1.0-service, ships in the Waydroid *system* image,
+        // not its vendor). Without it SurfaceFlinger never gets IComposer.
+        rc += "\n"
+              "service task-hal-1-0 /vendor/bin/hw/vendor.waydroid.task@1.0-service\n"
+              "    interface vendor.waydroid.task@1.0::IWaydroidTask default\n"
+              "    class hal\n"
+              "    user system\n"
+              "    group system\n";
+        // Android 16 GSIs' HintManagerService requires the AIDL power HAL
+        // (android.hardware.power.IPower/default). The Waydroid arm64 vendor only
+        // ships the HIDL power@1.0 service, so system_server's
+        // IPower.Stub.asInterface() is null and HintManagerService.<init> NPEs.
+        rc += "\n"
+              "service vendor.power-hal-aidl /vendor/bin/hw/vendor.waydroid.power-service\n"
+              "    class hal\n"
+              "    user system\n"
+              "    group system\n";
+    }
     // NothingOS init.rc only starts class main/late_start in `on nonencrypted`,
     // which init queues from fs_mgr_mount_all's result; without a device fstab
     // mount_all fails and installd never starts. Start the classes at boot.
@@ -782,6 +793,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // waydroid_arm64_only ships a 64-bit one)
     const bool own_audio_hal = !o.host_has_32bit && is_regular_file(hal_service) &&
                                is_elf32(R + "/vendor/bin/hw/android.hardware.audio.service");
+    const bool modern_vendor = is_regular_file(R + "/vendor/lib64/hw/android.hardware.audio@7.1-impl.so");
     if (!o.host_has_32bit) {
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
             const auto text = read_file(R + f);
@@ -848,7 +860,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode))
             ? R + "/product/etc/init"
             : R + "/system/product/etc/init";
-    if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
+    if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb, modern_vendor), 0644, error)) return false;
     std::string wprop = waydroid_prop(o.dpi, o.gpu);
     {
         std::string build_prop;
@@ -860,7 +872,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         for (const auto& prop : profile.init_props) {
             if (!prop.empty()) wprop += prop + "\n";
         }
-        if (!apply_init_wait_strips(R + "/system/etc/init/hw/init.rc", profile, error))
+        if (!apply_init_wait_strips_rootfs(R, profile, error))
             return false;
     }
     if (!write_mode(R + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
@@ -1004,7 +1016,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // libhidlbase.so, the same VNDK major as this vendor's ro.vndk.version=33).
     {
         const std::string vlib = R + "/vendor/lib64";
-        if (!mkdirs_or_fail(vlib, error) ||
+        if (!mkdirs_or_fail(vlib, error))
+            return false;
+        if (!modern_vendor &&
             !copy_mode(o.lib_dir + "/libwaydroid_libhidlbase.so", vlib + "/libhidlbase.so", 0644, error))
             return false;
 
@@ -1026,7 +1040,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                     "</permissions>\n", 0644, error);
             }
         }
-        if (!mkdirs_or_fail(R + "/vendor/bin/hw", error) ||
+        if (!mkdirs_or_fail(R + "/vendor/bin/hw", error))
+            return false;
+        if (!modern_vendor &&
             !copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
                        R + "/vendor/bin/hw/vendor.waydroid.task@1.0-service", 0755, error))
             return false;
@@ -1035,7 +1051,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         // HintManagerService requires it; Waydroid vendor is HIDL power@1.0
         // only). servicemanager's waitForDeclaredService also requires the
         // instance to be declared in a VINTF manifest fragment.
-        if (!copy_mode(o.lib_dir + "/libvine_power_hal.so",
+        if (!modern_vendor &&
+            !copy_mode(o.lib_dir + "/libvine_power_hal.so",
                        R + "/vendor/bin/hw/vendor.waydroid.power-service", 0755, error))
             return false;
         if (!copy_mode(o.lib_dir + "/libvine_apex_service.so",

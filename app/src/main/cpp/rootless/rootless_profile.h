@@ -34,4 +34,11 @@ bool apply_init_wait_strips(const std::string& init_rc_path,
                             const RomProfile& profile,
                             std::string* error);
 
+// Recursively applies the wait strips to every .rc under the guest's init
+// directories so OEM/APEX rc waits (netbpfload, vendor_init_as_system, ...)
+// are neutralized too, not just /system/etc/init/hw/init.rc.
+bool apply_init_wait_strips_rootfs(const std::string& rootfs,
+                                   const RomProfile& profile,
+                                   std::string* error);
+
 } // namespace vine::rootless
