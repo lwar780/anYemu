@@ -153,7 +153,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
         "\n"
         // Continuous logcat: the one-shot capture above runs too late for
         // boots that die within the first few seconds.
-        "service vine_live_logcat /system/bin/sh -c \"/system/bin/logcat -b all -v time -f /data/vine_live_logcat.log\"\n"
+        "service vine_live_logcat /system/bin/sh -c \"/system/bin/logcat -b all -v time -r 8192 -n 1 -f /data/vine_live_logcat.log\"\n"
         "    class core\n"
         "    user root\n"
         "    group root\n"

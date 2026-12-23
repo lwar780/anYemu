@@ -622,6 +622,12 @@ void Instance::poll() {
             last_keyguard_ms_ = now;
             ++keyguard_dismiss_attempts_;
             exec_detached({"wm", "dismiss-keyguard"});
+            if (!post_boot_done_) {
+                post_boot_done_ = true;
+                // Qualcomm's com.qti.phone throws "telephony service is null"
+                // and gets respawned ~10x/s, flooding logcat and the CPU.
+                exec_detached({"pm", "disable-user", "com.qti.phone"});
+            }
         }
     }
 }
