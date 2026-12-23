@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <deque>
@@ -569,6 +570,23 @@ void Surface::commit() {
                 seq = sink->gpu_seq();
                 client->count_frame();
             } else if (const uint8_t* px = b->pixels()) {
+                static unsigned diag_frames = 0;
+                if (diag_frames < 3 || diag_frames % 120 == 0) {
+                    const uint32_t* w32 = reinterpret_cast<const uint32_t*>(px);
+                    const size_t n = (size_t)b->stride * (size_t)b->height / 4;
+                    uint32_t nz = 0, alpha0 = 0, a255 = 0;
+                    for (size_t i = 0; i < n; i += 97) {
+                        const uint32_t v = w32[i];
+                        if (v) ++nz;
+                        if ((v >> 24) == 0) ++alpha0;
+                        else if ((v >> 24) == 0xff) ++a255;
+                    }
+                    const uint32_t mid = n / 2;
+                    fprintf(stderr, "frame %u shm %dx%d stride=%d fmt=0x%x p0=%08x mid=%08x nz=%u a0=%u aff=%u\n",
+                            diag_frames, (int)b->width, (int)b->height, (int)b->stride, b->format,
+                            n ? w32[0] : 0, n ? w32[mid] : 0, nz, alpha0, a255);
+                }
+                ++diag_frames;
                 client->server()->sink()->frame(px, (uint32_t)b->width, (uint32_t)b->height, (uint32_t)b->stride, b->format);
                 client->count_frame();
             }
