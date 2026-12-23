@@ -32,8 +32,7 @@
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "usercopy.h"
-
-#define MAX_MOUNTS 64
+#define MAX_MOUNTS 256
 #define MAGIC 0x4d4e5431
 #define TMPFS_MAGIC 0x01021994
 #define RAMFS_MAGIC 0x858458f6

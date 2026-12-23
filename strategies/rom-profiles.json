@@ -25,9 +25,10 @@
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone",
-        "com.nothing.smartcenter"
+        "com.nothing.smartcenter",
+        "com.nothing.logkit"
       ],
-      "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter NPEs without vendor BT/earbuds HAL."
+      "notes": "Nothing OS 16 (Pong GSI): QS tiles clip below 1080px logical width; SmartCenter and LogKit crash-loop without vendor BT/SettingsProvider."
     },
     "coloros": {
       "match": ["com.oplus.", "ColorOS", "PLG110"],

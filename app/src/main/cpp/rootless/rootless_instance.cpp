@@ -631,9 +631,9 @@ void Instance::poll() {
                 exec_detached({"pm", "disable-user", "com.qti.phone"});
                 exec_detached({"pm", "disable-user", "com.qualcomm.qti.telephonyservice"});
                 exec_detached({"pm", "disable-user", "com.android.phone"});
-                // Nothing SmartCenter throws NPE without vendor BT/earbuds HAL.
+                // Nothing SmartCenter & LogKit crash-loop without vendor BT/SettingsProvider.
                 exec_detached({"pm", "disable-user", "com.nothing.smartcenter"});
-                // Sync guest timezone to host so status bar clock matches.
+                exec_detached({"pm", "disable-user", "com.nothing.logkit"});
 #ifdef __ANDROID__
                 char host_tz[PROP_VALUE_MAX] = {};
                 if (__system_property_get("persist.sys.timezone", host_tz) > 0 && host_tz[0]) {

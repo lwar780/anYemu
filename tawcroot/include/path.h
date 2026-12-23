@@ -132,7 +132,7 @@ extern size_t tawcroot_rootfs_host_path_len;
  *
  * Fixed size — no malloc reachable from the handler. The exec-state
  * transport uses this same limit, including nested runtime views. */
-#define TAWCROOT_MAX_BINDS 128
+#define TAWCROOT_MAX_BINDS 256
 
 struct tawcroot_bind {
 	int    src_fd;               /* O_PATH directory anchor */
