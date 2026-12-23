@@ -3190,7 +3190,7 @@ static long handle_##name(const tawcroot_syscall_args *args, ucontext_t *uc) \
 	return ((sysnr) == TAWC_SYS_setxattr || (sysnr) == TAWC_SYS_lsetxattr) \
 		? capability_metadata(result, args)                             \
 		: ((sysnr) == TAWC_SYS_getxattr || (sysnr) == TAWC_SYS_lgetxattr) \
-		? selinux_getxattr_fallback(result, args) : result;
+		? selinux_getxattr_fallback(result, args) : result;                \
 }
 
 DECLARE_PATH_XATTR(setxattr,     TAWC_SYS_setxattr,     5, TAWCROOT_PATH_FOLLOW,
