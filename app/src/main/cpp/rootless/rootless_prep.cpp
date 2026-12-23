@@ -933,12 +933,12 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (own_audio_hal && !copy_mode(hal_service, R + "/vendor/bin/hw/vine_hal_service", 0755, error))
         return false;
     if (modern_vendor) {
+        // ColorOS/Android 17 init parses every file in init dirs; moving the rc
+        // aside as *.disabled is not enough. Remove it so the generated
+        // vine_hal_service definition owns the vendor.audio-hal service slot.
         const std::string audio_rc = R + "/vendor/etc/init/android.hardware.audio.service.rc";
-        if (is_regular_file(audio_rc)) {
-            const std::string disabled = audio_rc + ".disabled";
-            if (rename(audio_rc.c_str(), disabled.c_str()) != 0 && errno != ENOENT)
-                return fail_errno(error, "disable " + audio_rc);
-        }
+        if (unlink(audio_rc.c_str()) != 0 && errno != ENOENT)
+            return fail_errno(error, "remove " + audio_rc);
     }
     if (!o.host_has_32bit) {
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
