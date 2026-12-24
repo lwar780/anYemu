@@ -1,6 +1,7 @@
 #include "rootless_prep.h"
 #include "ext4_extract.h"
 #include "apex_flatten.h"
+#include "linkerconfig_gen.h"
 #include "rootless_profile.h"
 #include "rootless_patchpacks.h"
 #include "../utils/vine_utils.h"
@@ -1372,6 +1373,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
     if (!flatten_apex_files(R, l.store + "/owners", error)) return false;
+    if (is_regular_file(l.instance + "/debug/linkerconfig")) {
+        if (!generate_linkerconfig(R, error)) return false;
+    }
 
     // Flattened APEXes, where /apex/<name> is expected
     if (DIR* d = opendir((R + "/system/apex").c_str())) {
