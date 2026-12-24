@@ -722,6 +722,48 @@ std::vector<std::pair<std::string, std::string>> parse_environ_rc(const std::str
     return env;
 }
 
+// Rootfs images such as OneUI contain absolute rootdir symlinks (/bin ->
+// /system/bin, /system_ext -> /system/system_ext, /system/vendor -> /vendor).
+// Host-side prep runs outside the guest chroot, so following those links
+// would escape into the host's read-only /system. Relativize top-level and
+// /system symlinks whose targets exist inside the extracted rootfs.
+bool relativize_rootfs_symlinks(const std::string& root, const std::string& rel_dir, std::string* error) {
+    const std::string dir = rel_dir.empty() ? root : root + "/" + rel_dir;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return true;
+    bool ok = true;
+    while (ok) {
+        dirent* e = readdir(d);
+        if (!e) break;
+        const std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        const std::string p = dir + "/" + n;
+        struct stat st{};
+        if (lstat(p.c_str(), &st) != 0 || !S_ISLNK(st.st_mode)) continue;
+        char buf[PATH_MAX];
+        const ssize_t len = readlink(p.c_str(), buf, sizeof(buf) - 1);
+        if (len <= 0) continue;
+        buf[len] = '\0';
+        if (buf[0] != '/') continue;
+        const std::string target_rel = buf + 1;
+        struct stat target_st{};
+        if (stat((root + "/" + target_rel).c_str(), &target_st) != 0) continue;
+        std::string rel;
+        if (!rel_dir.empty()) {
+            size_t depth = 1;
+            for (char c : rel_dir)
+                if (c == '/') ++depth;
+            for (size_t i = 0; i < depth; ++i) rel += "../";
+        }
+        rel += target_rel;
+        if (unlink(p.c_str()) != 0 || symlink(rel.c_str(), p.c_str()) != 0) {
+            ok = fail_errno(error, "relativize symlink " + p);
+        }
+    }
+    closedir(d);
+    return ok;
+}
+
 bool extract_rootfs(const Layout& l, std::string* error) {
     const std::string stamp_path = l.work + "/rootfs.stamp";
     const std::string stamp = image_stamp(l);
@@ -743,6 +785,8 @@ bool extract_rootfs(const Layout& l, std::string* error) {
         }
     }
     if (!is_regular_file(l.rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
+    if (!relativize_rootfs_symlinks(l.rootfs, "", error)) return false;
+    if (!relativize_rootfs_symlinks(l.rootfs, "system", error)) return false;
     return write_file_atomic(stamp_path, stamp) || fail(error, "could not write " + stamp_path);
 }
 

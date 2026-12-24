@@ -432,6 +432,12 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	 * in libnetd_resolv.so passes, and zero_on_lookup=1 so lookup returns a
 	 * zeroed 4-byte idle config instead of ENOENT. */
 	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 4, 1};
+	/* Samsung/QTI SemApe maps opened as BpfMapRO<unsigned int, unsigned char>
+	 * (and typed variants); keep sizes matching the templates so abortOnMismatch
+	 * does not kill netd during SemApeController::initMaps(). */
+	if (bpf_path_has(p, "ape_uid_dest6_map"))       return (struct bpf_stub_meta){1, 4, 16, 0};
+	if (bpf_path_has(p, "ape_uid_dest_map"))        return (struct bpf_stub_meta){1, 4, 1, 0};
+	if (bpf_path_has(p, "oem_uid_owner_map"))       return (struct bpf_stub_meta){1, 4, 8, 0};
 	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8, 0};
 	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8, 0};
