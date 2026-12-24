@@ -237,17 +237,18 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
               "    onrestart restart audioserver\n"
               "    override\n";
     }
+    // Waydroid's graphics.composer@2.1-service (shipped by both the old and
+    // the modern Waydroid vendor) waits forever for
+    // vendor.waydroid.task@1.0::IWaydroidTask/default before it registers
+    // IComposer. Its implementation ships in the Waydroid *system* image,
+    // which an OEM GSI replaces, so provide it for every vendor.
+    rc += "\n"
+          "service task-hal-1-0 /vendor/bin/hw/vendor.waydroid.task@1.0-service\n"
+          "    interface vendor.waydroid.task@1.0::IWaydroidTask default\n"
+          "    class hal\n"
+          "    user system\n"
+          "    group system\n";
     if (!modern_vendor) {
-        // Waydroid's graphics.composer@2.1-service waits forever for
-        // vendor.waydroid.task@1.0::IWaydroidTask/default (its implementation,
-        // vendor.waydroid.task@1.0-service, ships in the Waydroid *system* image,
-        // not its vendor). Without it SurfaceFlinger never gets IComposer.
-        rc += "\n"
-              "service task-hal-1-0 /vendor/bin/hw/vendor.waydroid.task@1.0-service\n"
-              "    interface vendor.waydroid.task@1.0::IWaydroidTask default\n"
-              "    class hal\n"
-              "    user system\n"
-              "    group system\n";
         // Android 16 GSIs' HintManagerService requires the AIDL power HAL
         // (android.hardware.power.IPower/default). The Waydroid arm64 vendor only
         // ships the HIDL power@1.0 service, so system_server's
@@ -1274,8 +1275,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (!mkdirs_or_fail(R + "/vendor/bin/hw", error))
             return false;
-        if (!modern_vendor &&
-            !copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
+        if (!copy_mode(o.lib_dir + "/libwaydroid_task_service.so",
                        R + "/vendor/bin/hw/vendor.waydroid.task@1.0-service", 0755, error))
             return false;
 
