@@ -1508,7 +1508,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         !drop_vendor_hals(R, {"android.hardware.media.omx"}, error))
         return false;
     if (!copy_mode(o.lib_dir + "/libvine_lmkd.so", R + "/system/bin/vine_lmkd", 0755, error)) return false;
-    if (!copy_mode(o.lib_dir + "/libvine_host_bridge.so", R + "/system/bin/vine_host_bridge", 0755, error)) return false;
+    if (is_regular_file(o.lib_dir + "/libvine_host_bridge.so") &&
+        !copy_mode(o.lib_dir + "/libvine_host_bridge.so", R + "/system/bin/vine_host_bridge", 0755, error))
+        return false;
     // netd drives iptables through /system/bin/iptables-restore and
     // /system/bin/ip6tables-restore, which are symlinks to the guest's
     // multi-call /system/bin/iptables binary, and refuses to start when they
