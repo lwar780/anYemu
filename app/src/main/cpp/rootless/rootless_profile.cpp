@@ -198,20 +198,21 @@ void read_strings(const Json& obj, const char* key, std::vector<std::string>* ou
 }
 
 void apply_object(const Json& obj, RomProfile* p, bool allow_name) {
+    auto parse_logical_size = [](const Json& v, RomProfile* out) {
+        if (v.kind != Json::Kind::String) return;
+        const size_t x = v.str.find('x');
+        if (x == std::string::npos) return;
+        int w = std::atoi(v.str.substr(0, x).c_str());
+        int h = std::atoi(v.str.substr(x + 1).c_str());
+        if (w >= 240 && h >= 240) { out->logical_width = w; out->logical_height = h; }
+    };
     if (allow_name) {
         if (const Json* n = member(obj, "name"); n && n->kind == Json::Kind::String)
             p->name = n->str;
     }
     if (const Json* v = member(obj, "sync_timezone"); v && v->kind == Json::Kind::Bool)
         p->sync_timezone = v->boolean;
-    if (const Json* v = member(obj, "logical_size"); v && v->kind == Json::Kind::String) {
-        const size_t x = v->str.find('x');
-        if (x != std::string::npos) {
-            int w = std::atoi(v->str.substr(0, x).c_str());
-            int h = std::atoi(v->str.substr(x + 1).c_str());
-            if (w >= 240 && h >= 240) { p->logical_width = w; p->logical_height = h; }
-        }
-    }
+    if (const Json* v = member(obj, "logical_size")) parse_logical_size(*v, p);
     if (const Json* v = member(obj, "logical_density"); v && v->kind == Json::Kind::Number) {
         int d = (int)v->number;
         if (d >= 80 && d <= 960) p->logical_density = d;
@@ -229,6 +230,63 @@ void apply_object(const Json& obj, RomProfile* p, bool allow_name) {
     read_strings(obj, "hal_adapters", &p->hal_adapters);
     if (const Json* v = member(obj, "notes"); v && v->kind == Json::Kind::String)
         p->notes = v->str;
+    // Coherent virtual device v2 nested objects (all optional; flat keys above stay valid).
+    if (const Json* id = member(obj, "identity"); id && id->kind == Json::Kind::Object) {
+        if (const Json* v = member(*id, "manufacturer"); v && v->kind == Json::Kind::String)
+            p->identity_manufacturer = v->str;
+        if (const Json* v = member(*id, "brand"); v && v->kind == Json::Kind::String)
+            p->identity_brand = v->str;
+        if (const Json* v = member(*id, "model"); v && v->kind == Json::Kind::String)
+            p->identity_model = v->str;
+        if (const Json* v = member(*id, "device"); v && v->kind == Json::Kind::String)
+            p->identity_device = v->str;
+        if (const Json* v = member(*id, "vendor_profile"); v && v->kind == Json::Kind::String)
+            p->vendor_profile = v->str;
+        if (const Json* v = member(*id, "target_sdk"); v && v->kind == Json::Kind::Number) {
+            int sdk = (int)v->number;
+            if (sdk >= 0 && sdk <= 99) p->target_sdk = sdk;
+        }
+        read_strings(*id, "hal_adapters", &p->hal_adapters);
+        read_strings(*id, "props", &p->identity_props);
+    }
+    if (const Json* disp = member(obj, "display"); disp && disp->kind == Json::Kind::Object) {
+        if (const Json* v = member(*disp, "logical_size")) parse_logical_size(*v, p);
+        if (const Json* v = member(*disp, "logical_density"); v && v->kind == Json::Kind::Number) {
+            int d = (int)v->number;
+            if (d >= 80 && d <= 960) p->logical_density = d;
+        }
+        if (const Json* v = member(*disp, "override_below_width"); v && v->kind == Json::Kind::Number) {
+            int w = (int)v->number;
+            if (w >= 0 && w <= 4096) p->logical_override_below_width = w;
+        } else if (const Json* v2 = member(*disp, "logical_override_below_width");
+                   v2 && v2->kind == Json::Kind::Number) {
+            int w = (int)v2->number;
+            if (w >= 0 && w <= 4096) p->logical_override_below_width = w;
+        }
+        if (const Json* v = member(*disp, "refresh_hz"); v && v->kind == Json::Kind::Number) {
+            int hz = (int)v->number;
+            if (hz >= 0 && hz <= 240) p->display_refresh_hz = hz;
+        }
+    }
+    if (const Json* waits = member(obj, "waits"); waits && waits->kind == Json::Kind::Object) {
+        read_strings(*waits, "init_strip_waits", &p->init_strip_waits);
+        if (const Json* v = member(*waits, "keyguard_dismiss_attempts"); v && v->kind == Json::Kind::Number) {
+            int a = (int)v->number;
+            if (a >= 0 && a <= 60) p->keyguard_dismiss_attempts = a;
+        }
+        if (const Json* v = member(*waits, "keyguard_dismiss_interval_ms"); v && v->kind == Json::Kind::Number) {
+            int ms = (int)v->number;
+            if (ms >= 0 && ms <= 60000) p->keyguard_dismiss_interval_ms = ms;
+        }
+    }
+    if (const Json* strat = member(obj, "strategy"); strat && strat->kind == Json::Kind::Object) {
+        if (const Json* v = member(*strat, "gralloc"); v && v->kind == Json::Kind::String)
+            p->strategy_gralloc = v->str;
+        if (const Json* v = member(*strat, "allocator"); v && v->kind == Json::Kind::String)
+            p->strategy_allocator = v->str;
+        if (const Json* v = member(*strat, "audio"); v && v->kind == Json::Kind::String)
+            p->strategy_audio = v->str;
+    }
     // Also accept nested "vendor" / "hal" metadata objects.
     if (const Json* vendor = member(obj, "vendor"); vendor && vendor->kind == Json::Kind::Object) {
         if (const Json* vp = member(*vendor, "profile"); vp && vp->kind == Json::Kind::String)

@@ -11,19 +11,39 @@ namespace vine::rootless {
 struct RomProfile {
     std::string name = "default";
     bool sync_timezone = true;
+    // Display overrides (mirrors nested "display" object or legacy flat keys).
     int logical_width = 1080;
     int logical_height = 2400;
     int logical_density = 440;
     int logical_override_below_width = 720;
+    int display_refresh_hz = 0; // 0 = unspecified (keep host/configured refresh)
+    // Coherent virtual device identity / vendor / HAL metadata.
+    std::string identity_manufacturer;
+    std::string identity_brand;
+    std::string identity_model;
+    std::string identity_device;
+    std::vector<std::string> identity_props;
     // Per-ROM vendor / HAL selection metadata.
     std::string vendor_profile;
     int target_sdk = 0; // 0 = unspecified/auto
     std::vector<std::string> hal_adapters;
+    // Declarative graphics/audio strategy metadata (not yet acted on by HAL code).
+    std::string strategy_gralloc;
+    std::string strategy_allocator;
+    std::string strategy_audio;
     std::string notes;
     std::vector<std::string> disable_packages;
     std::vector<std::string> init_strip_waits;
+    int keyguard_dismiss_attempts = 6;
+    int keyguard_dismiss_interval_ms = 3000;
     std::vector<std::string> init_props;
 };
+
+// True when logical display scaling should be applied for a surface width.
+inline bool should_override_logical_display(const RomProfile& p, int width) {
+    return p.logical_override_below_width > 0 && width < p.logical_override_below_width &&
+           p.logical_width > 0 && p.logical_height > 0 && p.logical_density > 0;
+}
 
 // Selects the best profile for the guest's build.prop text. `profiles_path`
 // is the copied rom-profiles.json; `debug_override_path` (optional) can

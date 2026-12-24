@@ -628,12 +628,21 @@ void Instance::poll() {
             exec_detached({"wm", "dismiss-keyguard"});
             if (!post_boot_done_) {
                 post_boot_done_ = true;
+                // Match the same build.prop sources as rootless_prep.cpp so
+                // vendor/odm-identified ROMs select the exact same profile.
+                std::string build_prop;
+                for (const char* prop_file : {"/system/build.prop", "/vendor/build.prop",
+                                              "/vendor/odm/etc/build.prop"}) {
+                    if (auto t = read_file(layout_.rootfs + prop_file)) build_prop += *t;
+                }
                 const RomProfile profile = load_rom_profile(
                     cfg_.rom_profiles_path,
-                    read_file(layout_.rootfs + "/system/build.prop").value_or(""),
+                    build_prop,
                     cfg_.path + "/debug/rom-profile.json");
-                for (const auto& pkg : profile.disable_packages)
-                    exec_detached({"pm", "disable-user", pkg});
+                // (a) Profile-driven post-boot package disables.
+                for (const auto& pkg : profile.disable_packages) {
+                    if (!pkg.empty()) exec_detached({"pm", "disable-user", pkg});
+                }
                 if (profile.sync_timezone) {
 #ifdef __ANDROID__
                     char host_tz[PROP_VALUE_MAX] = {};
@@ -645,9 +654,8 @@ void Instance::poll() {
                     }
 #endif
                 }
-                // Stock OEM QS panels clip tiles on narrow logical widths;
-                // use the selected ROM profile's logical size and density.
-                if (cfg_.width < profile.logical_override_below_width) {
+                // (b) Profile-driven logical wm size/density scaling.
+                if (should_override_logical_display(profile, cfg_.width)) {
                     exec_detached({"wm", "size", std::to_string(profile.logical_width) + "x" +
                                                std::to_string(profile.logical_height)});
                     exec_detached({"wm", "density", std::to_string(profile.logical_density)});

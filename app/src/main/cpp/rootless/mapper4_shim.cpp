@@ -204,7 +204,18 @@ namespace hidl {
 namespace base {
 namespace V1_0 {
 
-struct DebugInfo;
+struct DebugInfo {
+    enum class Architecture : int32_t {
+        UNKNOWN = 0,
+        IS_64BIT = 1,
+        IS_32BIT = 2,
+    };
+    int32_t pid = 0;
+    uint64_t ptr = 0;
+    Architecture arch = Architecture::UNKNOWN;
+};
+
+static_assert(sizeof(DebugInfo) == 24, "DebugInfo ABI size mismatch");
 
 /* Vtable order verified against CrosGralloc4Mapper in mapper4_minigbm.so:
  *   [3]  isRemote
@@ -343,7 +354,7 @@ class IMapper : public ::android::hidl::base::V1_0::IBase {
 
     using BufferDescriptor = hidl_vec<uint8_t>;
 
-    /* Inherit guest's IMapper@4.0 IBase implementations from android.hardware.graphics.mapper@4.0.so */
+    /* IBase overrides defined below so no std::__ndk1 HIDL symbols remain undefined. */
     Return<void> interfaceChain(
         std::function<void(const hidl_vec<hidl_string>&)> _hidl_cb) override;
     Return<void> debug(
@@ -432,6 +443,175 @@ static_assert(sizeof(IMapper::BufferDescriptorInfo) == 48,
 static_assert(sizeof(IMapper::Rect) == 16, "Rect ABI size mismatch");
 static_assert(sizeof(IMapper::MetadataType) == 24, "MetadataType ABI size mismatch");
 static_assert(sizeof(Return<Error>) == 40, "Return<Error> ABI size mismatch");
+
+}  // namespace V4_0
+}  // namespace mapper
+}  // namespace graphics
+}  // namespace hardware
+
+/* Define IBase and IMapper HIDL base methods out-of-line (keeping vtable order
+ * unchanged) so the static-libstdc++ .so does not depend on std::__ndk1-mangled
+ * symbols that cannot resolve against guest libhidlbase/libui (std::__1).
+ */
+namespace {
+
+constexpr char kMapper4Descriptor[] = "android.hardware.graphics.mapper@4.0::IMapper";
+constexpr char kBaseDescriptor[] = "android.hidl.base@1.0::IBase";
+
+hardware::Return<void> stubInterfaceChain(
+    const std::function<void(const hardware::hidl_vec<hardware::hidl_string>&)>& _hidl_cb) {
+    if (_hidl_cb) {
+        static const hardware::hidl_string kChain[2] = {
+            {kMapper4Descriptor, static_cast<uint32_t>(sizeof(kMapper4Descriptor) - 1), false, {}},
+            {kBaseDescriptor, static_cast<uint32_t>(sizeof(kBaseDescriptor) - 1), false, {}},
+        };
+        hardware::hidl_vec<hardware::hidl_string> vec{
+            const_cast<hardware::hidl_string*>(kChain), 2, false, {}};
+        _hidl_cb(vec);
+    }
+    return hardware::Return<void>();
+}
+
+hardware::Return<void> stubInterfaceDescriptor(
+    const std::function<void(const hardware::hidl_string&)>& _hidl_cb) {
+    if (_hidl_cb) {
+        hardware::hidl_string desc{
+            kMapper4Descriptor, static_cast<uint32_t>(sizeof(kMapper4Descriptor) - 1), false, {}};
+        _hidl_cb(desc);
+    }
+    return hardware::Return<void>();
+}
+
+hardware::Return<void> stubGetHashChain(
+    const std::function<void(
+        const hardware::hidl_vec<hardware::hidl_array<uint8_t, 32>>&)>& _hidl_cb) {
+    if (_hidl_cb) {
+        static const hardware::hidl_array<uint8_t, 32> kZeroHash[1] = {};
+        hardware::hidl_vec<hardware::hidl_array<uint8_t, 32>> vec{
+            const_cast<hardware::hidl_array<uint8_t, 32>*>(kZeroHash), 1, false, {}};
+        _hidl_cb(vec);
+    }
+    return hardware::Return<void>();
+}
+
+hardware::Return<void> stubGetDebugInfo(
+    const std::function<void(const hidl::base::V1_0::DebugInfo&)>& _hidl_cb) {
+    if (_hidl_cb) {
+        _hidl_cb(hidl::base::V1_0::DebugInfo{});
+    }
+    return hardware::Return<void>();
+}
+
+}  // namespace
+
+namespace hidl {
+namespace base {
+namespace V1_0 {
+
+hardware::Return<void> IBase::interfaceChain(
+    std::function<void(const hardware::hidl_vec<hardware::hidl_string>&)> _hidl_cb) {
+    return stubInterfaceChain(_hidl_cb);
+}
+
+hardware::Return<void> IBase::debug(
+    const hardware::hidl_handle&,
+    const hardware::hidl_vec<hardware::hidl_string>&) {
+    return hardware::Return<void>();
+}
+
+hardware::Return<void> IBase::interfaceDescriptor(
+    std::function<void(const hardware::hidl_string&)> _hidl_cb) {
+    return stubInterfaceDescriptor(_hidl_cb);
+}
+
+hardware::Return<void> IBase::getHashChain(
+    std::function<void(const hardware::hidl_vec<hardware::hidl_array<uint8_t, 32>>&)> _hidl_cb) {
+    return stubGetHashChain(_hidl_cb);
+}
+
+hardware::Return<void> IBase::setHALInstrumentation() {
+    return hardware::Return<void>();
+}
+
+hardware::Return<bool> IBase::linkToDeath(
+    const sp<hardware::hidl_death_recipient>&, uint64_t) {
+    return hardware::Return<bool>(false);
+}
+
+hardware::Return<void> IBase::ping() {
+    return hardware::Return<void>();
+}
+
+hardware::Return<void> IBase::getDebugInfo(
+    std::function<void(const DebugInfo&)> _hidl_cb) {
+    return stubGetDebugInfo(_hidl_cb);
+}
+
+hardware::Return<void> IBase::notifySyspropsChanged() {
+    return hardware::Return<void>();
+}
+
+hardware::Return<bool> IBase::unlinkToDeath(
+    const sp<hardware::hidl_death_recipient>&) {
+    return hardware::Return<bool>(false);
+}
+
+}  // namespace V1_0
+}  // namespace base
+}  // namespace hidl
+
+namespace hardware {
+namespace graphics {
+namespace mapper {
+namespace V4_0 {
+
+Return<void> IMapper::interfaceChain(
+    std::function<void(const hidl_vec<hidl_string>&)> _hidl_cb) {
+    return stubInterfaceChain(_hidl_cb);
+}
+
+Return<void> IMapper::debug(
+    const hidl_handle&,
+    const hidl_vec<hidl_string>&) {
+    return Return<void>();
+}
+
+Return<void> IMapper::interfaceDescriptor(
+    std::function<void(const hidl_string&)> _hidl_cb) {
+    return stubInterfaceDescriptor(_hidl_cb);
+}
+
+Return<void> IMapper::getHashChain(
+    std::function<void(const hidl_vec<hidl_array<uint8_t, 32>>&)> _hidl_cb) {
+    return stubGetHashChain(_hidl_cb);
+}
+
+Return<void> IMapper::setHALInstrumentation() {
+    return Return<void>();
+}
+
+Return<bool> IMapper::linkToDeath(
+    const sp<hidl_death_recipient>&, uint64_t) {
+    return Return<bool>(false);
+}
+
+Return<void> IMapper::ping() {
+    return Return<void>();
+}
+
+Return<void> IMapper::getDebugInfo(
+    std::function<void(const ::android::hidl::base::V1_0::DebugInfo&)> _hidl_cb) {
+    return stubGetDebugInfo(_hidl_cb);
+}
+
+Return<void> IMapper::notifySyspropsChanged() {
+    return Return<void>();
+}
+
+Return<bool> IMapper::unlinkToDeath(
+    const sp<hidl_death_recipient>&) {
+    return Return<bool>(false);
+}
 
 }  // namespace V4_0
 }  // namespace mapper
