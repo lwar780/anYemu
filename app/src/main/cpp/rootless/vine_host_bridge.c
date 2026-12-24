@@ -761,6 +761,7 @@ struct vine_location_fix {
 };
 
 struct vine_location_inject_state {
+    char start_count[92]; /* sys.system_server.start_count the flags below belong to */
     int appops_attempted;
     int gps_ready;
     int fused_ready;
@@ -1155,11 +1156,6 @@ static int inject_one_provider(const struct vine_location_fix *loc,
  * state starts over with every new system_server. */
 static int location_service_ready(void)
 {
-    static uint64_t last_check_ms;
-    const uint64_t now = monotonic_ms();
-    if (last_check_ms && now - last_check_ms < 2000ULL) return 0;
-    last_check_ms = now;
-
     char booted[92] = {0};
     __system_property_get("sys.boot_completed", booted);
     if (strcmp(booted, "1") != 0) return 0;
@@ -1183,20 +1179,35 @@ static int inject_location_cmd(const struct vine_location_fix *loc,
 {
     if (!loc || !loc->has_fix || !st) return 1;
 
-    if (!st->gps_ready || !st->fused_ready) {
-        if (!location_service_ready()) return 1;
-        ensure_mock_location_prereqs(st);
+    /* Test providers live in system_server and are gone after it restarts, but
+     * setting a location can still exit 0 then. Start over on every restart. */
+    char count[92] = {0};
+    __system_property_get("sys.system_server.start_count", count);
+    if (strcmp(count, st->start_count) != 0) {
+        memset(st, 0, sizeof *st);
+        memcpy(st->start_count, count, sizeof st->start_count);
     }
-    if (!st->gps_ready) {
-        if (ensure_test_provider("gps", 0) == 0) {
-            st->gps_ready = 1;
+
+    /* The checks spawn processes, so retry missing providers every 2 s at most;
+     * a missing fused provider must not hold back gps. */
+    static uint64_t last_setup_ms;
+    const uint64_t now = monotonic_ms();
+    if ((!st->gps_ready || !st->fused_ready) &&
+        (!last_setup_ms || now - last_setup_ms >= 2000ULL)) {
+        last_setup_ms = now;
+        if (location_service_ready()) {
+            ensure_mock_location_prereqs(st);
+            /* Checked again right before each add: system_server may have
+             * restarted while the commands above ran. */
+            if (!st->gps_ready && location_service_ready() &&
+                ensure_test_provider("gps", 0) == 0)
+                st->gps_ready = 1;
+            if (!st->fused_ready && location_service_ready() &&
+                ensure_test_provider("fused", 0) == 0)
+                st->fused_ready = 1;
         }
     }
-    if (!st->fused_ready) {
-        if (ensure_test_provider("fused", 0) == 0) {
-            st->fused_ready = 1;
-        }
-    }
+    if (!st->gps_ready) return 1;
 
     int gps_rc = inject_one_provider(loc, "gps", st);
     if (gps_rc != 0) {

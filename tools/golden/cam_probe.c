@@ -1,6 +1,7 @@
 // Opens each guest camera through Camera2, streams 640x480 YUV and counts frames.
 #include <camera/NdkCameraCaptureSession.h>
 #include <camera/NdkCameraManager.h>
+#include <dlfcn.h>
 #include <media/NdkImageReader.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -50,6 +51,10 @@ done:
     if (rd) AImageReader_delete(rd);
 }
 int main(void) {
+    // cameraserver calls back into this process for buffers; apps get this pool for free.
+    void *b = dlopen("libbinder_ndk.so", RTLD_NOW);
+    void (*pool)(void) = b ? (void (*)(void))dlsym(b, "ABinderProcess_startThreadPool") : NULL;
+    if (pool) pool(); else printf("no binder thread pool\n");
     ACameraManager *m = ACameraManager_create(); ACameraIdList *l = NULL;
     int rc = ACameraManager_getCameraIdList(m, &l);
     printf("list rc=%d count=%d\n", rc, l ? l->numCameras : -1); fflush(stdout);

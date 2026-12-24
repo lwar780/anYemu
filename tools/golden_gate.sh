@@ -69,8 +69,10 @@ rm -f "$tone/t.c" "$tone/t"; rmdir "$tone"
 check sound_plays "$([[ $played == played=* ]] && echo 1 || echo 0)" "${played:-no frames}"
 
 echo "== apps"
+APPS=0
 for app in com.android.settings com.sec.android.app.myfiles com.android.chrome com.samsung.android.dialer com.samsung.android.app.contacts; do
-  [ -n "$(guest 8000 "pm path $app")" ] || continue
+  if [ -z "$(guest 8000 "pm path $app")" ]; then echo "SKIP  app:$app  (not installed)"; continue; fi
+  APPS=$((APPS + 1))
   # Not monkey: it cannot link in the helper's shell and launches nothing.
   guest 20000 "am start -S -W -n \$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $app 2>/dev/null | tail -1)" >/dev/null
   sleep 3
@@ -79,6 +81,7 @@ for app in com.android.settings com.sec.android.app.myfiles com.android.chrome c
   dead=$(guest 8000 "logcat -b crash -d | grep -aF \"Process: $app,\" | wc -l" | tr -d ' ')
   check "app:$app" "$([[ $top == *"$app/"* ]] && [ "$dead" = 0 ] && echo 1 || echo 0)" "crashes=$dead top=$(grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' <<<"$top" | head -1)"
 done
+check apps_tested "$([ "$APPS" -ge 3 ] && echo 1 || echo 0)" "$APPS apps"
 guest 10000 'input keyevent 3' >/dev/null
 
 echo "== soak ${SOAK}s"
@@ -89,8 +92,10 @@ starts_after=$(guest 8000 'getprop sys.system_server.start_count')
 check system_server_stable "$([ -n "$starts_after" ] && [ "$starts_before" = "$starts_after" ] && echo 1 || echo 0)" "start_count $starts_before -> $starts_after"
 audio_after=$(guest 8000 'getprop init.svc_debug_pid.audioserver')
 check audioserver_stable "$([ -n "$audio_after" ] && [ "$audio_before" = "$audio_after" ] && echo 1 || echo 0)" "pid $audio_before -> $audio_after"
-crashes=$(guest 15000 'logcat -b crash -d | grep -aE "Process: |>>> "' | sed -E 's/.*Process: ([^,]+),.*/\1/; s/.*>>> ([^ ]+) <<<.*/\1/' | sort | uniq -c | sort -rn)
-check no_crashes "$([ -z "$crashes" ] && echo 1 || echo 0)" "$(echo ${crashes:-none})"
+# READ_OK proves the log was read; an empty answer must not count as "no crashes".
+crashlog=$(guest 15000 'logcat -b crash -d | grep -aE "Process: |>>> "; echo READ_OK')
+crashes=$(grep -v READ_OK <<<"$crashlog" | sed -E 's/.*Process: ([^,]+),.*/\1/; s/.*>>> ([^ ]+) <<<.*/\1/' | sort | uniq -c | sort -rn)
+check no_crashes "$([ -z "$crashes" ] && grep -q READ_OK <<<"$crashlog" && echo 1 || echo 0)" "$(echo ${crashes:-none})"
 fix=$(guest 10000 'dumpsys location | grep -m1 -aE "last location=Location\["' | sed -E 's/(-?[0-9]+\.[0-9])[0-9]*/\1xxx/g' | cut -c1-70)
 check location_fix "$([ -n "$fix" ] && echo 1 || echo 0)" "${fix:-no fix}"
 # Real frames from every camera, not just an entry in dumpsys.
@@ -101,7 +106,7 @@ cam=$(mktemp)
 # The guest has no generated linker config, so name the APEX library dirs.
 shots=$(guest 40000 'LD_LIBRARY_PATH=/apex/com.android.i18n/lib64:/apex/com.android.art/lib64:/system/lib64:/system_ext/lib64 timeout 30 vine_cam_probe')
 "$ADB" -s "$DEV" shell "run-as $PKG rm -f $ROOTFS/system/bin/vine_cam_probe; rm -f /data/local/tmp/vine_cam_probe"
-total=$(grep -c '^cam=' <<<"$shots"); good=$(grep -cE '^cam=.* frames=[1-9]' <<<"$shots")
+total=$(grep -c '^cam=' <<<"$shots"); good=$(grep -cE '^cam=.* rc=0 dev_err=0 frames=[0-9]{2,} luma=[0-9]' <<<"$shots")
 check cameras_stream "$([ "$total" -gt 0 ] && [ "$total" = "$good" ] && echo 1 || echo 0)" "$(tr '\n' ';' <<<"$shots")"
 
 echo "== $FAILED failed"
