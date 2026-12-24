@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "hosted.h"
+#include "namespace.h"
 
 #include "errno_neg.h"
 #include "sysnr.h"
@@ -87,5 +88,78 @@ test(hosted_seccomp_reports_unsupported)
 			            TAWC_ENOSYS);
 	for (int mode = 0; mode < 4; ++mode)
 		test_int_eq(th_sys(TAWC_SYS_prctl, 22, mode, NULL, 0, 0, 0), TAWC_EINVAL);
+	th_teardown(&v);
+}
+static void check_bpf_map_meta(const char *path, uint32_t want_type,
+			       uint32_t want_key, uint32_t want_val)
+{
+	struct {
+		uint64_t pathname;
+		uint32_t bpf_fd;
+		uint32_t file_flags;
+	} get_attr = { (uint64_t)(uintptr_t)path, 0, 0 };
+
+	long fd = th_sys(TAWC_SYS_bpf, 7 /* BPF_OBJ_GET */,
+			 (long)&get_attr, sizeof(get_attr), 0, 0, 0);
+	test_true(fd >= 0);
+
+	uint32_t info[21];
+	for (size_t i = 0; i < sizeof(info) / sizeof(info[0]); ++i)
+		info[i] = 0xdeadbeefU;
+	struct {
+		uint32_t bpf_fd;
+		uint32_t info_len;
+		uint64_t info;
+	} info_attr = { (uint32_t)fd, sizeof(info), (uint64_t)(uintptr_t)info };
+
+	test_int_eq(th_sys(TAWC_SYS_bpf, 15 /* BPF_OBJ_GET_INFO_BY_FD */,
+			   (long)&info_attr, sizeof(info_attr), 0, 0, 0), 0);
+	/* struct bpf_map_info header: type, id, key_size, value_size */
+	test_int_eq(info[0], want_type);
+	test_int_eq(info[2], want_key);
+	test_int_eq(info[3], want_val);
+
+	close((int)fd);
+}
+
+/* Verify BPF_OBJ_GET_INFO_BY_FD metadata and substring ordering traps where
+ * vendor/offload map names contain generic names (iface_stats_map, stats_map,
+ * uid_permission_map). */
+test(hosted_bpf_map_meta_and_ordering)
+{
+	th_view v;
+	th_setup(&v, "ctl-bpf-meta");
+	unsigned int prev_session = tawcroot_namespace.session;
+	tawcroot_namespace.session |= TAWC_NS_INIT_SESSION;
+
+	/* Ordering traps: specific names must match before generic substrings */
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_vivo_iface_stats_map", 1, 4, 48);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_tether_stats_map", 1, 4, 48);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_tcp_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_tcp_ipv6_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_tcp_uid_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_udp_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_udp_ipv6_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_udp_uid_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_pack_stats_map", 1, 32, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map", 1, 4, 1024);
+
+	/* Generic stats, permission, and policy maps */
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_app_uid_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_stats_map", 1, 4, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_iface_index_name_map", 1, 4, 16);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_stats_map_A", 1, 16, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_stats_map_B", 1, 16, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_app_uid_dev_stats_map", 1, 16, 32);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_uid_permission_map", 1, 4, 1);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_blocked_ports_map", 2, 4, 8);
+	check_bpf_map_meta("/sys/fs/bpf/net_shared/map_clatd_clat_ingress6_map", 1, 36, 24);
+	check_bpf_map_meta("/sys/fs/bpf/net_shared/map_clatd_clat_egress4_map", 1, 8, 56);
+	check_bpf_map_meta("/sys/fs/bpf/net_shared/map_dscp_ipv4_dscp_policies_map", 2, 4, 48);
+	check_bpf_map_meta("/sys/fs/bpf/net_shared/map_dscp_ipv6_dscp_policies_map", 2, 4, 48);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_local_net_blocked_uid_map", 1, 4, 1);
+	check_bpf_map_meta("/sys/fs/bpf/netd_shared/map_netd_ingress_discard_map", 1, 16, 8);
+
+	tawcroot_namespace.session = prev_session;
 	th_teardown(&v);
 }

@@ -453,20 +453,32 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	if (bpf_path_has(p, "semSmartHS_mbb_ip_priority_map")) return (struct bpf_stub_meta){11, 16, 1, 0};
 	if (bpf_path_has(p, "semSmartHS_mbb_"))         return (struct bpf_stub_meta){1, 8, 8, 0};
 	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8, 0};
+	if (bpf_path_has(p, "uid_permission_chunk_map")) return (struct bpf_stub_meta){1, 4, 1024, 0};
 	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8, 0};
+	/* First match wins: vendor/offload names that contain a generic name below
+	 * (iface_stats_map, stats_map) must come before it. */
+	if (bpf_path_has(p, "vivo_iface_stats_map"))    return (struct bpf_stub_meta){1, 4, 48, 0};
+	if (bpf_path_has(p, "tether_stats_map"))        return (struct bpf_stub_meta){1, 4, 48, 0};
+	if (bpf_path_has(p, "iface_tcp_") || bpf_path_has(p, "iface_udp_"))
+		return (struct bpf_stub_meta){1, 4, 32, 0};
+	if (bpf_path_has(p, "pack_stats_map"))          return (struct bpf_stub_meta){1, 32, 32, 0};
 	if (bpf_path_has(p, "app_uid_stats_map"))       return (struct bpf_stub_meta){1, 4, 32, 0};
 	if (bpf_path_has(p, "iface_stats_map"))         return (struct bpf_stub_meta){1, 4, 32, 0};
 	if (bpf_path_has(p, "iface_index_name_map"))    return (struct bpf_stub_meta){1, 4, 16, 0};
 	if (bpf_path_has(p, "stats_map"))               return (struct bpf_stub_meta){1, 16, 32, 0};
 	if (bpf_path_has(p, "uid_counterset_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1, 0};
+	/* ROM disagreement: OriginOS netd.o and AOSP main use IngressDiscardValue (8B);
+	 * One UI 9.5 netd.o BTF uses uint32_t (4B). Keep 8B default until per-ROM override exists. */
 	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8, 0};
-	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4, 0};
+	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 8, 0};
+	if (bpf_path_has(p, "clat_ingress6_map"))       return (struct bpf_stub_meta){1, 36, 24, 0};
+	if (bpf_path_has(p, "clat_egress4_map"))        return (struct bpf_stub_meta){1, 8, 56, 0};
+	if (bpf_path_has(p, "dscp_policies_map"))       return (struct bpf_stub_meta){2, 4, 48, 0};
 	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 28, 1, 0};
 	if (bpf_path_has(p, "gpuMem") || bpf_path_has(p, "gpu_mem")) return (struct bpf_stub_meta){1, 8, 8, 0};
-	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 1, 0};
-	if (bpf_path_has(p, "vivo_iface_stats_map"))     return (struct bpf_stub_meta){1, 4, 48, 0};
+	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "app_uid_iface_map"))       return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "pack_separ_map"))          return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "multi_network_limitation_map")) return (struct bpf_stub_meta){1, 4, 4, 0};
