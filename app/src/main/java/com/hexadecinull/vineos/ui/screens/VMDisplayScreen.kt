@@ -156,7 +156,7 @@ fun VMDisplayScreen(instanceId: String, onBack: () -> Unit, modifier: Modifier =
         }
 
         StatusOverlay(
-            visible = !vm.hasFrame || !vm.isActive,
+            visible = !vm.hasFrame,
             name = vm.instanceName,
             status = vm.status,
             error = vm.errorText,

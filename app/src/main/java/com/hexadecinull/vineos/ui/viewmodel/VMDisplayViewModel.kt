@@ -17,6 +17,7 @@ import com.hexadecinull.vineos.domain.VineVMManager
 import com.hexadecinull.vineos.helper.TouchPoint
 import com.hexadecinull.vineos.native.VineRuntime
 import dagger.hilt.android.lifecycle.HiltViewModel
+import java.io.File
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,36 +86,55 @@ class VMDisplayViewModel @Inject constructor(
         hasFrame = false
     }
 
-    // Opens the guest's frame buffer as soon as it exists and keeps the guest size up to date
+    // Opens the guest's frame buffer as soon as it exists and keeps the guest size up to date.
+    // Also attaches when shared/vinefb is already present (e.g. instance started outside the app
+    // or after process recreation when DB statuses were reset to STOPPED).
     private suspend fun displayLoop(found: VMInstance) {
+        val fbPath = vmManager.vinefbPath(found)
+        var wasActive = false
         while (true) {
-            val handle = synchronized(lock) { displayHandle }
-            if (handle == 0L) {
-                if (isActive && VineRuntime.isLoaded) openDisplay(found)
-            } else {
+            val active = isActive
+            if (active) wasActive = true
+            var handle = synchronized(lock) { displayHandle }
+            if (handle == 0L && VineRuntime.isLoaded && (active || File(fbPath).isFile)) {
+                handle = openDisplay(found)
+            }
+            if (handle != 0L) {
                 val info = VineRuntime.displayInfo(handle)
-                hasFrame = info.size > 4 && info[4] > 0
+                val open = info.isNotEmpty() && info[0] > 0
+                val guestFrames = if (info.size > 4) info[4] else 0L
+                val drawnFrames = if (info.size > 5) info[5] else 0L
+                hasFrame = guestFrames > 0 || drawnFrames > 0
                 if (info.size > 3 && info[2] > 0) {
                     guestWidth = info[2].toInt()
                     guestHeight = info[3].toInt()
                 }
-                if (!isActive) closeDisplay()
+                if (!open || (wasActive && !active)) {
+                    closeDisplay()
+                    wasActive = false
+                    handle = 0L
+                }
             }
             delay(if (handle == 0L) OPEN_RETRY_MS else INFO_POLL_MS)
         }
     }
 
-    private fun openDisplay(found: VMInstance) {
+    private fun openDisplay(found: VMInstance): Long {
         val handle = VineRuntime.openDisplay(vmManager.vinefbPath(found))
-        if (handle == 0L) return
+        if (handle == 0L) return 0L
         VineRuntime.setDisplayFrameRate(handle, found.refreshHz)
         synchronized(lock) {
+            if (displayHandle != 0L) {
+                VineRuntime.closeDisplay(handle)
+                return displayHandle
+            }
             displayHandle = handle
             surface?.let {
                 VineRuntime.attachSurface(handle, it)
                 VineRuntime.startRendering(handle)
             }
         }
+        return handle
     }
 
     private fun closeDisplay() {
