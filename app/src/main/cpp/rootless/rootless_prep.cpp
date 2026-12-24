@@ -923,6 +923,119 @@ static void keep_guest_awake(const Layout& l) {
     set_settings_xml_value(user0 + "settings_global.xml", "stay_on_while_plugged_in", "7");
 }
 
+static bool read_pb_varint(const std::string& buf, size_t& pos, uint64_t& out) {
+    out = 0;
+    unsigned shift = 0;
+    while (pos < buf.size()) {
+        const unsigned char b = (unsigned char)buf[pos++];
+        if (shift == 63 && b > 1) return false;
+        out |= uint64_t(b & 0x7f) << shift;
+        if ((b & 0x80) == 0) return true;
+        shift += 7;
+        if (shift > 63) return false;
+    }
+    return false;
+}
+
+static void append_pb_varint(std::string& out, uint64_t v) {
+    do {
+        unsigned char b = (unsigned char)(v & 0x7f);
+        v >>= 7;
+        if (v != 0) b |= 0x80;
+        out.push_back((char)b);
+    } while (v != 0);
+}
+
+// ColorOS /system_ext/bin/boot_monitor_service reads persist.sys.boot_monitor.mode
+// from /data/property/persistent_properties (binary PersistentProperties protobuf:
+// repeated message { string name = 1; string value = 2; } = 1). When escalated to
+// "opex_incremental_disable", it sets sys.powerctl=reboot,opex_incremental_disable
+// and stops all services mid-boot. Idempotently rewrite that entry to "normal",
+// leaving the file untouched if absent, already normal, or malformed.
+static void reset_coloros_boot_monitor_mode(const Layout& l) {
+    const std::string path = l.data + "/property/persistent_properties";
+    const auto f = read_file(path);
+    if (!f || f->empty()) return;
+
+    static const std::string kKey = "persist.sys.boot_monitor.mode";
+    static const std::string kBadVal = "opex_incremental_disable";
+    static const std::string kNormalVal = "normal";
+
+    const std::string& data = *f;
+    std::string out;
+    out.reserve(data.size());
+    bool changed = false;
+    size_t pos = 0;
+
+    while (pos < data.size()) {
+        const size_t rec_start = pos;
+        uint64_t tag = 0;
+        uint64_t entry_len = 0;
+        if (!read_pb_varint(data, pos, tag) || tag != 0x0a) return;
+        if (!read_pb_varint(data, pos, entry_len)) return;
+        if (entry_len > data.size() - pos) return;
+        const size_t entry_start = pos;
+        const size_t entry_end = entry_start + (size_t)entry_len;
+        pos = entry_end;
+
+        size_t ipos = entry_start;
+        bool inner_ok = true;
+        bool has_name = false;
+        bool has_value = false;
+        std::string name;
+        std::string value;
+
+        while (ipos < entry_end) {
+            uint64_t itag = 0;
+            uint64_t flen = 0;
+            if (!read_pb_varint(data, ipos, itag)) {
+                inner_ok = false;
+                break;
+            }
+            if (itag == 0x0a || itag == 0x12) {
+                if (!read_pb_varint(data, ipos, flen) || flen > entry_end - ipos) {
+                    inner_ok = false;
+                    break;
+                }
+                const std::string slice = data.substr(ipos, (size_t)flen);
+                ipos += (size_t)flen;
+                if (itag == 0x0a) {
+                    has_name = true;
+                    name = slice;
+                } else {
+                    has_value = true;
+                    value = slice;
+                }
+            } else {
+                inner_ok = false;
+                break;
+            }
+        }
+
+        if (inner_ok && has_name && name == kKey && has_value && value == kBadVal) {
+            std::string inner;
+            inner.push_back((char)0x0a);
+            append_pb_varint(inner, kKey.size());
+            inner.append(kKey);
+            inner.push_back((char)0x12);
+            append_pb_varint(inner, kNormalVal.size());
+            inner.append(kNormalVal);
+
+            out.push_back((char)0x0a);
+            append_pb_varint(out, inner.size());
+            out.append(inner);
+            changed = true;
+        } else {
+            out.append(data, rec_start, entry_end - rec_start);
+        }
+    }
+
+    if (changed) {
+        std::string err;
+        (void)write_mode(path, out, 0600, &err);
+    }
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -1626,6 +1739,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                        cbnz_loopback, nop, sizeof nop);
     }
     keep_guest_awake(l);
+    reset_coloros_boot_monitor_mode(l);
     return mkdirs_or_fail(l.run + "/pulse", error);
 }
 
