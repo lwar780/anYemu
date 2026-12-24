@@ -79,6 +79,9 @@
 #define NE_OUT_CAP TAWCROOT_PATH_SCRATCH_SIZE
 /* Distinct port-id bit marking NETLINK_XFRM stubs (vs NETLINK_ROUTE). */
 #define NE_PORT_XFRM 0x40000000u
+/* ...and NETLINK_GENERIC (genl_ctrl_resolve in NetworkStack's JNI_OnLoad). */
+#define NE_PORT_GENL 0x20000000u
+#define NE_NETLINK_GENERIC 16
 
 struct ne_link { int32_t index; uint32_t flags, mtu; uint16_t type; uint8_t mac[6]; char name[16]; };
 struct ne_addr { int32_t index; uint8_t family, prefix, scope, used; uint32_t flags; uint8_t addr[16]; };
@@ -652,6 +655,21 @@ static long nl_process(long fd, uint32_t port, const char *in, size_t total)
 		out_flush(&o);
 		return (long)total;
 	}
+	if (port & NE_PORT_GENL) {
+		/* No generic-netlink family exists: every lookup answers
+		 * ENOENT at once instead of waiting for a kernel reply. */
+		for (size_t off = 0; off + NLMSG_HDRLEN <= total;) {
+			const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
+			if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
+			if ((h->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
+				out_done(&o, h);
+			else
+				out_ack(&o, h, TAWC_ENOENT);
+			off += NLMSG_ALIGN(h->nlmsg_len);
+		}
+		out_flush(&o);
+		return (long)total;
+	}
 	struct ne_map map;
 	long e = state_open(&map, 0);
 	if (e < 0) return e;
@@ -798,7 +816,7 @@ static uint32_t get_groups(uint32_t port)
 long tawcroot_netemu_socket(long domain, long type, long proto)
 {
 	if (!enabled() || domain != NE_NETLINK ||
-	    (proto != NETLINK_ROUTE && proto != NETLINK_XFRM)) return TAWC_ENOSYS;
+	    (proto != NETLINK_ROUTE && proto != NETLINK_XFRM && proto != NE_NETLINK_GENERIC)) return TAWC_ENOSYS;
 	long fd = TAWC_RAW(TAWC_SYS_socket, NE_UNIX, (type & ~0xfL) | NE_DGRAM, 0, 0, 0, 0);
 	if (fd < 0) return fd;
 	struct ne_map m;
@@ -806,7 +824,8 @@ long tawcroot_netemu_socket(long domain, long type, long proto)
 	if (e < 0) { tawc_close((int)fd); return e; }
 	/* Like the kernel: the first socket gets the process id, later
 	 * ones a distinct high id. */
-	uint32_t flag = (proto == NETLINK_XFRM) ? NE_PORT_XFRM : 0;
+	uint32_t flag = (proto == NETLINK_XFRM) ? NE_PORT_XFRM
+			: (proto == NE_NETLINK_GENERIC ? NE_PORT_GENL : 0);
 	uint32_t port = (uint32_t)tawc_getpid() | flag;
 	for (int i = 0; i < 64; ++i) {
 		struct ne_un un;
