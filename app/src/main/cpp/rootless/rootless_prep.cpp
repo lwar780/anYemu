@@ -1571,9 +1571,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
     }
     // Avoid libhidlbase threadpool shrink assert race inside hwc_binder_thread.
-    (void)patch_hwcomposer_threadpool(hw + "/hwcomposer.waydroid.so");
-    // Old waydroid HWC builds crash on an early-boot layer with a null buffer handle.
-    (void)patch_hwcomposer_null_handle(hw + "/hwcomposer.waydroid.so");
+    // A patch that does not match (or does not apply) must not be silent.
+    if (const auto f = read_file(hw + "/hwcomposer.waydroid.so")) {
+        if (f->find("\x20\x00\x80\x52\x21\x00\x80\x52", 0) != std::string::npos &&
+            !patch_hwcomposer_threadpool(hw + "/hwcomposer.waydroid.so"))
+            fprintf(stderr, "prep: hwcomposer threadpool patch did not apply\n");
+        if (!patch_hwcomposer_null_handle(hw + "/hwcomposer.waydroid.so"))
+            fprintf(stderr, "prep: hwcomposer null-handle patch not applicable\n");
+    }
     if (!drop_keychords(R, error)) return false;
     if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
