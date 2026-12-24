@@ -40,6 +40,7 @@ extern int tawcroot_rootfs_fd;
  *                                to the bind src
  *   - Otherwise: -errno (we deliberately don't escape outside the view).
  */
+struct tawcroot_bind;
 typedef struct {
 	int   base_fd;
 	long  err;       /* 0 on success, -errno otherwise */
@@ -48,6 +49,10 @@ typedef struct {
 	                  * fidelity consumers (statfs ST_RDONLY, linkat's
 	                  * src EXDEV) — NEVER for enforcement, which
 	                  * already happened inside the translator. */
+	const struct tawcroot_bind *via;
+	                 /* bind of a directory or file inside the
+	                  * copy-on-write root (overlay.h): base_fd and
+	                  * suffix then name its place there. Else NULL. */
 } tawcroot_path_result;
 
 /* Resolution mode — see docs/tawcroot/path-translation.md §"Translation rules" for the
@@ -98,6 +103,10 @@ typedef enum {
 	                                   * fidelity in translate_local —
 	                                   * the kernel EROFSes a create
 	                                   * before the leaf lookup. */
+	TAWCROOT_PATH_INTENT_WRITE_PROBE = 3, /* asks whether WRITE would be
+	                                   * allowed (access W_OK). Same
+	                                   * refusals, but must not copy
+	                                   * a base file into the overlay. */
 } tawcroot_path_intent;
 
 /* Translate a guest path. `out_suffix` must point to a buffer of at
@@ -163,6 +172,9 @@ struct tawcroot_bind {
 	                              * the new tawcroot can re-open it.
 	                              * Stable across chroot — host fs doesn't
 	                              * move.                                 */
+	size_t overlay_root;         /* nonzero: src lies in a layer of the
+	                              * copy-on-write root, whose host path
+	                              * is this long (overlay.h)              */
 	unsigned mount_id;           /* nonzero: mirrors entry `mount_id` of
 	                              * the shared mount table (mounts.c);
 	                              * never ferried through exec.           */
@@ -261,6 +273,11 @@ long tawcroot_fd_to_guest_abs(int fd, char *out, size_t out_cap);
 /* Resolve a guest name without exposing a hardlink's store object. */
 long tawcroot_path_guest_name(const char *path, char *out, size_t out_cap);
 /* Keep the selected guest route; reverse host lookup is ambiguous with aliases. */
+/* Guest name of a finished translation. */
+long tawcroot_path_result_to_guest(const tawcroot_path_result *r,
+				   const char *suffix,
+				   char *out, size_t out_cap);
+
 long tawcroot_path_route_to_guest(int base_fd, const char *suffix,
                                 char *out, size_t out_cap);
 

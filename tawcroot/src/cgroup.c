@@ -28,6 +28,7 @@
 #include "io.h"
 #include "linkstore.h"
 #include "namespace.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -361,7 +362,7 @@ int tawcroot_cgroup_locate(int fd, const char *suffix, char *rel, size_t cap)
     size_t n = 0;
     rel[0] = 0;
     if (fd != b->src_fd) {
-        if (fd == tawcroot_rootfs_fd) return 0;
+        if (tawcroot_fd_is_root_view(fd)) return 0;
         for (size_t i = 0; i < tawcroot_n_binds; ++i)
             if (tawcroot_binds[i].src_fd == fd) return 0;
         TAWCROOT_PATH_SCRATCH_AUTO(scratch);

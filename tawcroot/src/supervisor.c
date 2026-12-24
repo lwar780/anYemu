@@ -18,6 +18,7 @@
 #include "handler.h"
 #include "io.h"
 #include "linkstore.h"
+#include "overlay.h"
 #include "path.h"
 #include "pathcache.h"
 #include "stats.h"
@@ -81,6 +82,23 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 		while (k > 1 && tawcroot_rootfs_host_path[k - 1] == '/') k--;
 		tawcroot_rootfs_host_path[k] = 0;
 		tawcroot_rootfs_host_path_len = k;
+	}
+
+	/* (2.5) Overlay layers, before the binds: a bind source inside the
+	 * root is recognised as such when it is added. */
+	if (args->overlay_host_path) {
+		long oe = tawcroot_overlay_init(
+			args->overlay_base ? args->overlay_base
+					   : args->rootfs_host_path,
+			args->overlay_host_path, !args->overlay_base);
+		if (oe < 0) {
+			tawc_io_str("tawcroot: cannot use --overlay ");
+			tawc_io_str(args->overlay_host_path);
+			tawc_io_str(": errno ");
+			tawc_io_dec(-oe);
+			tawc_io_str("\n");
+			tawc_exit_group(97);
+		}
 	}
 
 	/* (3) usercopy probe (process_vm_readv via the stub). */

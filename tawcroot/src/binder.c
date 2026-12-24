@@ -28,6 +28,7 @@
 #include "identity.h"
 #include "io.h"
 #include "namespace.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -272,8 +273,8 @@ static void remember_guest_path(struct binder_slot *s, const char *path)
 			path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
 			TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
 		if (!r.err)
-			gl = tawcroot_path_route_to_guest(
-				r.base_fd, suffix, guest,
+			gl = tawcroot_path_result_to_guest(
+				&r, suffix, guest,
 				TAWCROOT_PATH_SCRATCH_SIZE);
 	}
 	if (gl > 0 && (size_t)gl < sizeof s->path)

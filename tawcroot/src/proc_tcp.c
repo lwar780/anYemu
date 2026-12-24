@@ -6,6 +6,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "raw_sys.h"
+#include "overlay.h"
 #include "path.h"
 #include "identity.h"
 #include "io.h"
@@ -34,7 +35,7 @@ static int enabled(void) {
     return value > 0;
 }
 static long registry_open(struct registry **out) {
-    long fd = tawc_openat(tawcroot_rootfs_fd, ".tawcroot-tcp-v1",
+    long fd = tawc_openat(tawcroot_view_write_fd(), ".tawcroot-tcp-v1",
                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return fd;
     long e = TAWC_RAW(__NR_flock, fd, 2, 0, 0, 0, 0);

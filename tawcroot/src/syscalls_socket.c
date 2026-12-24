@@ -64,6 +64,7 @@
 #include "fdtab.h"
 #include "io.h"
 #include "identity.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -254,6 +255,8 @@ static const char *host_path_for_base_fd(int base_fd, char *buffer, size_t cap)
 {
 	if (base_fd == tawcroot_rootfs_fd && tawcroot_rootfs_host_path_len > 0)
 		return tawcroot_rootfs_host_path;
+	const char *layer = tawcroot_overlay_fd_host(base_fd);
+	if (layer) return layer;
 	for (size_t i = 0; i < tawcroot_n_binds; i++) {
 		const struct tawcroot_bind *b = &tawcroot_binds[i];
 		if (b->src_fd != base_fd) continue;

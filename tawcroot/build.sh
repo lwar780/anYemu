@@ -195,6 +195,7 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/path_orchestrate.c"
     "$TAWCROOT_DIR/src/path_resolve.c"
     "$TAWCROOT_DIR/src/pathcache.c"
+    "$TAWCROOT_DIR/src/overlay.c"
     "$TAWCROOT_DIR/src/fdpath.c"
     "$TAWCROOT_DIR/src/linkobjs.c"
     "$TAWCROOT_DIR/src/fastpath.c"

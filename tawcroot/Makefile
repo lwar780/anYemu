@@ -157,6 +157,7 @@ PROD_C := \
     $(SRC_T)/src/path_orchestrate.c \
     $(SRC_T)/src/path_resolve.c \
     $(SRC_T)/src/pathcache.c \
+    $(SRC_T)/src/overlay.c \
     $(SRC_T)/src/fdpath.c \
     $(SRC_T)/src/linkobjs.c \
     $(SRC_T)/src/fastpath.c \

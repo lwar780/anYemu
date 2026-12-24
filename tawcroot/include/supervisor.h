@@ -35,6 +35,13 @@ struct tawcroot_supervisor_args {
 	 * copied into tawcroot_rootfs_host_path during init). */
 	const char *rootfs_host_path;
 
+	/* Writable copy-on-write directory over the rootfs (overlay.h), or
+	 * NULL. `overlay_base` is NULL for a top-level start: the base is
+	 * then the rootfs itself. An exec child passes the original base,
+	 * since rootfs_host_path follows the guest's chroot. */
+	const char *overlay_host_path;
+	const char *overlay_base;
+
 	/* Bind table — parallel arrays of n_binds (src, dst) pairs.
 	 * src is a host-absolute path; dst is a guest-absolute path.
 	 * Strings must outlive this call (the host bytes are copied into

@@ -310,6 +310,7 @@ tawcroot_path_result tawcroot_path_translate_with_ctx(
 	r.err     = 0;
 	r.base_fd = -1;
 	r.ro      = 0;
+	r.via     = 0;
 
 	/* Final bind route, for the RO check at `done`. Only the LAST
 	 * route_through_binds outcome matters — a memo/symlink walk may

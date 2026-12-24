@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include "dispatch.h"
 #include "identity.h"
+#include "overlay.h"
 #include "path.h"
 #include "raw_sys.h"
 #include "tawc_string.h"
@@ -37,7 +38,7 @@ static void close_table(struct mapping *m) {
     tawc_close(m->fd);
 }
 static long open_table(struct mapping *m) {
-    long fd = tawc_openat(tawcroot_rootfs_fd, ".tawcroot-sem-v1",
+    long fd = tawc_openat(tawcroot_view_write_fd(), ".tawcroot-sem-v1",
                          O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return fd;
     long result = lock(fd, 2);

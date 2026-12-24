@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 
 #include "io.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "pathcache.h"
@@ -298,7 +299,13 @@ void tawcroot_pathcache_walk_note(struct tawcroot_pathcache_walk *w,
 
 void tawcroot_pathcache_mutated(int base_fd, const char *suffix)
 {
-	if (!g_pc || base_fd != tawcroot_rootfs_fd) return;
+	if (!g_pc || !tawcroot_fd_is_root_view(base_fd)) return;
+	/* Reached through a bind while the guest is chrooted: the keys of
+	 * the current view do not fit. */
+	if (base_fd != tawcroot_rootfs_fd && base_fd != tawcroot_overlay_fd) {
+		tawcroot_pathcache_session_start();
+		return;
+	}
 	uint64_t h1, h2;
 	/* Trailing '/' (rmdir "dir/") names the same object. */
 	size_t len = suffix ? tawc_strlen(suffix) : 0;

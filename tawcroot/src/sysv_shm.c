@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include "dispatch.h"
 #include "identity.h"
+#include "overlay.h"
 #include "path.h"
 #include "raw_sys.h"
 #include "tawc_string.h"
@@ -47,7 +48,7 @@ static void close_table(struct mapping *m) {
     tawc_munmap(m->table,sizeof(*m->table)); lock(m->fd,8); tawc_close(m->fd);
 }
 static long open_table(struct mapping *m) {
-    long fd=tawc_openat(tawcroot_rootfs_fd,".tawcroot-shm-v1",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
+    long fd=tawc_openat(tawcroot_view_write_fd(),".tawcroot-shm-v1",O_RDWR|O_CREAT|O_CLOEXEC|O_NOFOLLOW,0600);
     if (fd<0) return fd;
     long r=lock(fd,2);
     if (!r) r=TAWC_RAW(__NR_ftruncate,fd,sizeof(struct table),0,0,0,0);
@@ -159,7 +160,7 @@ static long refresh(struct segment *s) {
     s->ds.shm_nattch=count;
     if (!count && (s->ds.shm_perm.mode&SHM_DEST)) {
         char path[64]; path_id(path,".tawcroot-shm-data-",s->id,"");
-        long r=TAWC_RAW(__NR_unlinkat,tawcroot_rootfs_fd,(long)path,0,0,0,0);
+        long r=TAWC_RAW(__NR_unlinkat,tawcroot_view_write_fd(),(long)path,0,0,0,0);
         if (r<0 && r!=-2) return r;
         s->used=0;
     }
@@ -195,13 +196,13 @@ static long shmget_handler(const tawcroot_syscall_args *a,ucontext_t *uc) {
         if (m.table->next>=0x00fffffe) break;
         int id=++m.table->next*SETS+i;
         char path[64]; path_id(path,".tawcroot-shm-data-",id,"");
-        long fd=tawc_openat(tawcroot_rootfs_fd,path,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
+        long fd=tawc_openat(tawcroot_view_write_fd(),path,O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,0600);
         if (fd<0) { r=fd; break; }
         struct stat st;
         r=TAWC_RAW(__NR_ftruncate,fd,a->b,0,0,0,0);
         if (!r) r=TAWC_RAW(__NR_fstat,fd,(long)&st,0,0,0,0);
         tawc_close(fd);
-        if (r<0) { TAWC_RAW(__NR_unlinkat,tawcroot_rootfs_fd,(long)path,0,0,0,0); break; }
+        if (r<0) { TAWC_RAW(__NR_unlinkat,tawcroot_view_write_fd(),(long)path,0,0,0,0); break; }
         memset(s,0,sizeof(*s)); s->used=1; s->id=id; s->inode=st.st_ino;
         tawc_identity identity; tawcroot_identity_get(&identity);
         s->ds.shm_perm.uid=s->ds.shm_perm.cuid=identity.euid;
@@ -225,7 +226,7 @@ static long shmat_handler(const tawcroot_syscall_args *a,ucontext_t *uc) {
     if (!r && !(a->c&SHM_RDONLY)) r=access_segment(s,1);
     if (r<0) goto done;
     char path[64]; path_id(path,".tawcroot-shm-data-",s->id,"");
-    long fd=tawc_openat(tawcroot_rootfs_fd,path,(a->c&SHM_RDONLY?O_RDONLY:O_RDWR)|O_CLOEXEC|O_NOFOLLOW,0);
+    long fd=tawc_openat(tawcroot_view_write_fd(),path,(a->c&SHM_RDONLY?O_RDONLY:O_RDWR)|O_CLOEXEC|O_NOFOLLOW,0);
     if (fd<0) { r=fd; goto done; }
     r=tawc_mmap(0,s->ds.shm_segsz,PROT_READ|(a->c&SHM_RDONLY?0:PROT_WRITE),MAP_SHARED,fd,0);
     tawc_close(fd);

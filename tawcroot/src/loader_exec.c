@@ -521,6 +521,8 @@ void tawcroot_loader_exec_child(int state_fd, const char *platform)
 	if (st.rootfs_host) {
 		struct tawcroot_supervisor_args sa = {
 			.rootfs_host_path = st.rootfs_host,
+			.overlay_host_path = st.overlay_upper,
+			.overlay_base     = st.overlay_base,
 			.bind_src         = st.bind_src,
 			.bind_dst         = st.bind_dst,
 			.bind_ro          = st.bind_ro,

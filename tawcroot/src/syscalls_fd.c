@@ -28,6 +28,7 @@
 #include "io.h"
 #include "linkstore.h"
 #include "namespace.h"
+#include "overlay.h"
 #include "path.h"
 #include "stats.h"
 #include "path_scratch.h"
@@ -446,6 +447,12 @@ static long handle_getdents64(const tawcroot_syscall_args *args,
 	int fd = (int)args->a;
 	void *buf = (void *)(uintptr_t)args->b;
 	unsigned int count = (unsigned int)args->c;
+
+	long merged;
+	if (tawcroot_overlay_getdents(fd, buf, count, &merged))
+		return merged > 0 && tawcroot_store_link_fd >= 0
+			? tawcroot_dirent_filter_delink_types(buf, merged)
+			: merged;
 
 	long n = TAWC_RAW(TAWC_SYS_getdents64, fd, (long)buf,
 	                  (long)count, 0, 0, 0);

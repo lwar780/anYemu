@@ -48,6 +48,7 @@
 #include "io.h"
 #include "linkobjs.h"
 #include "linkstore.h"
+#include "overlay.h"
 #include "path.h"
 #include "pathcache.h"
 #include "path_scratch.h"
@@ -263,6 +264,26 @@ static long open_emulated_leaf(int dirfd, const char *path, int flags,
 		return TAWC_ENOENT;
 	return tawc_openat(tawcroot_store_link_fd, tok,
 			   flags & ~(O_CREAT | O_EXCL), mode);
+}
+
+/* Metadata calls on an open fd act on its inode. For a file opened from
+ * the read-only base of a copy-on-write root, act on the overlay copy
+ * instead: returns its O_PATH fd, with the /proc name in `link`, for the
+ * caller to use and close. 0: not such an fd, go on natively. -ENOENT:
+ * the file has been removed from the view, there is nothing to change. */
+#define FD_TWIN_LINK 40
+static long fd_twin(int fd, int opath_ok, char *link)
+{
+	if (!tawcroot_overlay_on()) return 0;
+	if (!opath_ok) {
+		long fl = tawc_fcntl(fd, F_GETFL, 0);
+		if (fl < 0 || (fl & O_PATH)) return 0;
+	}
+	long twin = tawcroot_overlay_fd_twin(fd);
+	if (twin <= 0) return twin;
+	long e = tawc_proc_fd_path(link, FD_TWIN_LINK, (int)twin, 0);
+	if (e < 0) { tawc_close((int)twin); return e; }
+	return twin;
 }
 
 static long handle_openat(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -663,6 +684,60 @@ static long finish_stat_direct(long rv, struct stat *guest_out)
 	return 0;
 }
 
+static int fs_path_is_bound(const struct fs_path *t);
+
+/* Directory (t->fd, t->path), or fd itself with t NULL, was stat'ed: use
+ * the identity it had before any copy into the overlay. Binds elsewhere
+ * keep theirs; /proc links may lead back into the root. */
+static int merged_dir_identity(int fd, const struct fs_path *t,
+			       unsigned long *dev, unsigned long *ino)
+{
+	if (!tawcroot_overlay_on()) return 0;
+	if (t && fs_path_is_bound(t)) {
+		int proc = 0;
+		for (size_t i = 0; i < tawcroot_n_binds && !proc; i++)
+			proc = tawcroot_binds[i].active &&
+			       tawcroot_binds[i].src_fd == t->fd &&
+			       tawc_streq(tawcroot_binds[i].src, "/proc");
+		if (!proc) return 0;
+	}
+	return tawcroot_overlay_dir_identity(t ? t->fd : fd, t ? t->path : 0,
+					     dev, ino);
+}
+
+/* finish_stat_direct for a guest-visible object that may be one. */
+static long finish_stat_identity(long rv, int fd, const struct fs_path *t,
+				 struct stat *out)
+{
+	/* Owners are recorded under the real inode: decorate first. */
+	rv = finish_stat_direct(rv, out);
+	unsigned long dev, ino;
+	if (rv == 0 && S_ISDIR(out->st_mode) &&
+	    merged_dir_identity(fd, t, &dev, &ino)) {
+		out->st_dev = (__typeof__(out->st_dev))dev;
+		out->st_ino = (__typeof__(out->st_ino))ino;
+	}
+	return rv;
+}
+
+static long finish_statx_direct(long rv, struct statx *guest_out);
+
+static long finish_statx_identity(long rv, int fd, const struct fs_path *t,
+				  struct statx *out)
+{
+	rv = finish_statx_direct(rv, out);
+	unsigned long dev, ino;
+	if (rv == 0 && S_ISDIR(out->stx_mode) &&
+	    merged_dir_identity(fd, t, &dev, &ino)) {
+		out->stx_dev_major = (__u32)(((dev >> 8) & 0xfff) |
+					     ((dev >> 32) & ~0xfffUL));
+		out->stx_dev_minor = (__u32)((dev & 0xff) |
+					     ((dev >> 12) & ~0xffUL));
+		out->stx_ino = ino;
+	}
+	return rv;
+}
+
 static long handle_newfstatat(const tawcroot_syscall_args *args,
 			      ucontext_t *uc)
 {
@@ -706,7 +781,7 @@ static long handle_newfstatat(const tawcroot_syscall_args *args,
 				if (c) out->st_nlink =
 					(__typeof__(out->st_nlink))c;
 			}
-			return finish_stat_direct(rv, out);
+			return finish_stat_identity(rv, dirfd, 0, out);
 		}
 	}
 
@@ -774,7 +849,7 @@ static long handle_newfstatat(const tawcroot_syscall_args *args,
 		else
 			stat_fix_nlink_in_store(t.fd, t.path, out);
 	}
-	return finish_stat_direct(rv, out);
+	return finish_stat_identity(rv, t.fd, &t, out);
 }
 
 /* Fetch a guest-pointer path string into a stack-local buffer through
@@ -845,6 +920,8 @@ static int dirfd_leaf_shortcut(int dirfd, char *abs, size_t al,
 	if (intent != TAWCROOT_PATH_INTENT_READ ||
 	    (mode != TAWCROOT_PATH_FOLLOW && mode != TAWCROOT_PATH_NOFOLLOW))
 		return 0;
+	/* The leaf may be in the other layer than dirfd. */
+	if (tawcroot_overlay_on()) return 0;
 	size_t nl = 0;
 	for (; name[nl]; nl++)
 		if (name[nl] == '/') return 0;
@@ -1314,7 +1391,7 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	struct fs_path t;
 	long e = translate_local(scratch, 0, dirfd, TAWCROOT_PATH_FOLLOW,
 				 (mode & 2 /*W_OK*/)
-					 ? TAWCROOT_PATH_INTENT_WRITE
+					 ? TAWCROOT_PATH_INTENT_WRITE_PROBE
 					 : TAWCROOT_PATH_INTENT_READ,
 				 &t);
 	if (e) return e;
@@ -1331,8 +1408,14 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * xbps's `xbps_pkgdb_lock`, observed as
 	 * `[pkgdb] rootdir /: No such file or directory`. */
 	const char *p = t.is_root ? "." : t.path;
-	return TAWC_RAW(TAWC_SYS_faccessat, t.fd, (long)p,
-	                mode, 0, 0, 0);
+	long rv = TAWC_RAW(TAWC_SYS_faccessat, t.fd, (long)p,
+	                   mode, 0, 0, 0);
+	/* A base on a read-only mount is still writable to the guest: the
+	 * write would go to the overlay. */
+	if (rv == TAWC_EROFS && tawcroot_overlay_fd_is_base(t.fd))
+		rv = TAWC_RAW(TAWC_SYS_faccessat, t.fd, (long)p,
+			      mode & ~2 /* W_OK */, 0, 0, 0);
+	return rv;
 }
 
 static long handle_chdir(const tawcroot_syscall_args *args, ucontext_t *uc)
@@ -1536,6 +1619,12 @@ static long handle_fchmodat2(const tawcroot_syscall_args *args, ucontext_t *uc)
 		owned = 1;
 	} else if (!(flags & AT_EMPTY_PATH)) return TAWC_ENOENT;
 	else if (tawcroot_fd_is_reserved(fd)) return TAWC_EBADF;
+	else {
+		char link[FD_TWIN_LINK];
+		long twin = fd_twin(fd, 1, link);
+		if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+		if (twin > 0) { fd = (int)twin; owned = 1; }
+	}
 	struct stat st;
 	long result = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
 	if (!result && (st.st_mode & S_IFMT) == S_IFLNK) result = TAWC_EOPNOTSUPP;
@@ -1607,6 +1696,16 @@ static long handle_unlinkat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (t.is_root)
 		return (flag & AT_REMOVEDIR) ? TAWC_EBUSY : TAWC_EISDIR;
 
+	/* Copy-on-write root: hide the base entry first. That is all there
+	 * is to do for a name the overlay does not have. */
+	long ov = tawcroot_overlay_prepare_remove(t.fd, t.path,
+						  flag & AT_REMOVEDIR);
+	if (ov < 0) return ov;
+	if (ov > 0) {
+		tawcroot_pathcache_mutated(t.fd, t.path);
+		return 0;
+	}
+
 	/* Hardlink emulation: unlinking an emulated name is a counted DEL
 	 * (park → decrement → delete object at zero). Probe only when a
 	 * store is open; AT_REMOVEDIR passes through (kernel ENOTDIRs a
@@ -1669,6 +1768,15 @@ static long handle_utimensat(const tawcroot_syscall_args *args,
 		 * (stage 2). */
 		if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
 		if (fd_in_ro_bind(dirfd, 0)) return TAWC_EROFS;
+		char link[FD_TWIN_LINK];
+		long twin = fd_twin(dirfd, 0, link);
+		if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+		if (twin > 0) {
+			long rv = TAWC_RAW(TAWC_SYS_utimensat, AT_FDCWD,
+					   (long)link, args->c, 0, 0, 0);
+			tawc_close((int)twin);
+			return rv;
+		}
 		return TAWC_RAW(TAWC_SYS_utimensat, dirfd, 0,
 				args->c, flags, 0, 0);
 	}
@@ -1724,16 +1832,24 @@ static long handle_fchownat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		if (empty < 0) return empty;
 		if (empty) {
 			if (tawcroot_fd_is_reserved(dirfd)) return TAWC_EBADF;
-			if (!priv && !tawcroot_owners_on())
-				return TAWC_RAW(TAWC_SYS_fchownat, dirfd,
-						(long)"", args->c, args->d,
-						flags, 0);
+			char link[FD_TWIN_LINK];
+			long twin = fd_twin(dirfd, 1, link);
+			if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+			if (twin > 0) dirfd = (int)twin;
 			struct stat probe;
-			long rv = TAWC_RAW(TAWC_SYS_fstatat, dirfd, (long)"",
-					   (long)&probe, AT_EMPTY_PATH, 0, 0);
-			if (rv == 0 && tawcroot_owners_on())
-				return tawcroot_owners_chown(&probe, (uint32_t)args->c, (uint32_t)args->d);
-			return rv < 0 ? rv : 0;
+			long rv;
+			if (!priv && !tawcroot_owners_on()) {
+				rv = TAWC_RAW(TAWC_SYS_fchownat, dirfd,
+					      (long)"", args->c, args->d,
+					      flags, 0);
+			} else {
+				rv = TAWC_RAW(TAWC_SYS_fstatat, dirfd, (long)"",
+					      (long)&probe, AT_EMPTY_PATH, 0, 0);
+				if (rv == 0 && tawcroot_owners_on())
+					rv = tawcroot_owners_chown(&probe, (uint32_t)args->c, (uint32_t)args->d);
+			}
+			if (twin > 0) tawc_close((int)twin);
+			return rv;
 		}
 	}
 	if (!gpath) return TAWC_EFAULT;
@@ -1791,7 +1907,17 @@ static long handle_fchmod(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * before the fake-root swallow — root gets EROFS on a real RO fs
 	 * too. */
 	if (fd_in_ro_bind(fd, 1)) return TAWC_EROFS;
-	long rv = TAWC_RAW(TAWC_SYS_fchmod, fd, args->b, 0, 0, 0, 0);
+	char link[FD_TWIN_LINK];
+	long twin = fd_twin(fd, 0, link);
+	if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+	long rv;
+	if (twin > 0) {
+		rv = TAWC_RAW(TAWC_SYS_fchmodat, AT_FDCWD, (long)link, args->b,
+			      0, 0, 0);
+		tawc_close((int)twin);
+	} else {
+		rv = TAWC_RAW(TAWC_SYS_fchmod, fd, args->b, 0, 0, 0, 0);
+	}
 	if ((rv == TAWC_EPERM || rv == TAWC_EACCES) &&
 	    tawcroot_identity_euid() == 0)
 		return 0;
@@ -1813,6 +1939,22 @@ static long handle_fchown(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * gets EROFS), and the forwarding branch must not write through
 	 * the host-RW bind src. */
 	if (fd_in_ro_bind(fd, 1)) return TAWC_EROFS;
+	char link[FD_TWIN_LINK];
+	long twin = fd_twin(fd, 0, link);
+	if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+	if (twin > 0) {
+		struct stat st;
+		long rv = 0;
+		if (tawcroot_owners_on()) {
+			rv = TAWC_RAW(TAWC_SYS_fstat, twin, (long)&st, 0, 0, 0, 0);
+			if (!rv) rv = tawcroot_owners_chown(&st, (uint32_t)args->b, (uint32_t)args->c);
+		} else if (tawcroot_identity_euid() != 0) {
+			rv = TAWC_RAW(TAWC_SYS_fchownat, twin, (long)"",
+				      args->b, args->c, AT_EMPTY_PATH, 0);
+		}
+		tawc_close((int)twin);
+		return rv;
+	}
 	if (tawcroot_owners_on()) {
 		struct stat st;
 		long rv = TAWC_RAW(TAWC_SYS_fstat, fd, (long)&st, 0, 0, 0, 0);
@@ -2075,7 +2217,7 @@ static long handle_statx(const tawcroot_syscall_args *args, ucontext_t *uc)
 				tawcroot_statx_fill_mnt_id(dirfd, NULL,
 							   mask, out);
 			}
-			return finish_statx_direct(rv, out);
+			return finish_statx_identity(rv, dirfd, 0, out);
 		}
 	}
 
@@ -2181,7 +2323,7 @@ static long handle_statx(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * hardlink branch above already filled one. */
 	if (rv == 0)
 		tawcroot_statx_fill_mnt_id(t.fd, resolved, mask, out);
-	return finish_statx_direct(rv, out);
+	return finish_statx_identity(rv, t.fd, &t, out);
 }
 
 /* fstat with fake-root decoration. Without this, fstat(fd) reports the
@@ -2208,7 +2350,7 @@ static long handle_fstat(const tawcroot_syscall_args *args, ucontext_t *uc)
 						  (uint64_t)out->st_ino);
 		if (c) out->st_nlink = (__typeof__(out->st_nlink))c;
 	}
-	return finish_stat_direct(rv, out);
+	return finish_stat_identity(rv, fd, 0, out);
 }
 
 /* inotify_add_watch(fd, path, mask): translate the path, then route the
@@ -2233,6 +2375,17 @@ static long handle_inotify_add_watch(const tawcroot_syscall_args *args,
 	long e = translate_at(scratch, 0, AT_FDCWD, gpath,
 			      pmode, TAWCROOT_PATH_INTENT_READ, &t);
 	if (e) return e;
+	/* Every later change under a base directory happens in the overlay,
+	 * so that is the directory to watch. */
+	if (tawcroot_overlay_fd_is_base(t.fd)) {
+		struct stat st;
+		if (!TAWC_RAW(TAWC_SYS_fstatat, t.fd, (long)t.path, (long)&st,
+			      AT_SYMLINK_NOFOLLOW, 0, 0) &&
+		    S_ISDIR(st.st_mode)) {
+			e = tawcroot_overlay_copy_up(&t.fd, t.path);
+			if (e) return e;
+		}
+	}
 	char *host_path = scratch->buf[2];
 	long bp = tawc_proc_fd_path(host_path, TAWCROOT_PATH_SCRATCH_SIZE,
 				    t.fd, t.path);
@@ -2335,7 +2488,7 @@ static int link_path_in_instance(int fd, const char *path)
 
 static int fs_path_is_bound(const struct fs_path *t)
 {
-	return t->fd != tawcroot_rootfs_fd &&
+	return !tawcroot_fd_is_root_view(t->fd) &&
 	       t->fd != tawcroot_store_link_fd &&
 	       tawcroot_fd_is_reserved(t->fd);
 }
@@ -2433,8 +2586,22 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 	if (hn > 0 && tawcroot_host_path_in_ro_bind(hostp, (size_t)hn))
 		return TAWC_EXDEV;
 
+	/* Linking a base inode would share it with the overlay, where the
+	 * guest can write to it. Link the overlay copy. */
+	int copied = 0;
+	if (hn > 0 && tawcroot_overlay_on()) {
+		long oe = tawcroot_overlay_relocate(hostp,
+						    TAWCROOT_PATH_SCRATCH_SIZE);
+		if (oe < 0) return oe == TAWC_ENOENT ? TAWC_EXDEV : oe;
+		copied = oe > 0;
+		hn = (long)tawc_strlen(hostp);
+		if (tawcroot_overlay_fd_is_base(tnew.fd)) return TAWC_EEXIST;
+	}
+
 	char tok[TAWCROOT_LINK_TOKEN_MAX];
-	if (tawcroot_link_host_path_token(hostp, tok, sizeof tok)) {
+	if (tawcroot_link_host_path_token(hostp, tok, sizeof tok) ||
+	    (copied && tawcroot_store_link_fd >= 0 &&
+	     tawcroot_link_leaf_token(AT_FDCWD, hostp, tok, sizeof tok) == 1)) {
 		if (tawcroot_linkstore_state() != TAWCROOT_STORE_READY)
 			return TAWC_EPERM;
 		/* Store tokens never land in external/shared binds. */
@@ -2446,14 +2613,20 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 	if (tawcroot_link_host_path_tmp(hostp, tok, sizeof tok))
 		return tawcroot_link_publish_tmp(tok, tnew.fd, tnew.path);
 
-	long rv = TAWC_RAW(TAWC_SYS_linkat, olddirfd, (long)"",
+	long rv = copied
+		? TAWC_RAW(TAWC_SYS_linkat, AT_FDCWD, (long)hostp,
+			   tnew.fd, (long)tnew.path, 0, 0)
+		: TAWC_RAW(TAWC_SYS_linkat, olddirfd, (long)"",
 			   tnew.fd, (long)tnew.path, flags, 0);
 	if (rv == 0 ||
 	    (rv != TAWC_EACCES && rv != TAWC_EPERM && rv != TAWC_ENOENT))
 		return rv;
 
 	struct stat st;
-	if (TAWC_RAW(TAWC_SYS_fstat, olddirfd, (long)&st, 0, 0, 0, 0) != 0)
+	if (copied
+	    ? TAWC_RAW(TAWC_SYS_fstatat, AT_FDCWD, (long)hostp, (long)&st,
+		       AT_SYMLINK_NOFOLLOW, 0, 0) != 0
+	    : TAWC_RAW(TAWC_SYS_fstat, olddirfd, (long)&st, 0, 0, 0, 0) != 0)
 		return rv;
 	if (S_ISDIR(st.st_mode)) return rv;
 	if (st.st_nlink == 0 || hostp[0] != '/') return TAWC_EXDEV;
@@ -2476,12 +2649,9 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
 
 	/* Bind names may use the store only inside this instance. The
 	 * fd-only source is checked by its canonical host path. */
-	int src_in_bind =
-		!(hn >= (long)tawcroot_rootfs_host_path_len &&
-		  memcmp(hostp, tawcroot_rootfs_host_path,
-			 tawcroot_rootfs_host_path_len) == 0 &&
-		  ((size_t)hn == tawcroot_rootfs_host_path_len ||
-		   hostp[tawcroot_rootfs_host_path_len] == '/'));
+	int src_in_bind = !tawcroot_overlay_host_match(
+		hostp, (size_t)hn, tawcroot_rootfs_host_path,
+		tawcroot_rootfs_host_path_len);
 	if (fs_path_in_external_bind(&tnew) ||
 	    (src_in_bind && !link_path_in_instance(AT_FDCWD, hostp)))
 		return TAWC_EXDEV;
@@ -2527,6 +2697,43 @@ static long linkat_empty_path(struct tawcroot_path_scratch *scratch,
  *      out of link/, dangling the whole cluster.
  *   3. Otherwise host linkat first; only EACCES/EPERM engages the
  *      emulation, and a directory source keeps the kernel's EPERM. */
+/* linkat in a copy-on-write root: never link a base inode, which the
+ * guest could then write to through the new name. The source becomes its
+ * overlay copy, also when it was named by a /proc/self/fd link (`follow`;
+ * `buf` then holds the new path). */
+static long link_overlay_ends(struct fs_path *o, const struct fs_path *n,
+			      int follow, char *buf)
+{
+	long e = 0;
+	if (tawcroot_fd_is_root_view(o->fd)) {
+		struct stat st;
+		e = TAWC_RAW(TAWC_SYS_fstatat, o->fd, (long)o->path, (long)&st,
+			     AT_SYMLINK_NOFOLLOW, 0, 0);
+		if (e < 0) return e;
+		if (S_ISDIR(st.st_mode)) return TAWC_EPERM;
+		e = tawcroot_overlay_copy_up(&o->fd, o->path);
+	} else if (follow && o->fd != tawcroot_store_link_fd) {
+		long pfd = tawc_openat(o->fd, o->path, O_PATH | O_CLOEXEC, 0);
+		if (pfd < 0) return pfd;
+		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+		char *host = scratch->buf[0];
+		long hn = tawcroot_proc_fd_to_host_path((int)pfd, host,
+							TAWCROOT_PATH_SCRATCH_SIZE);
+		tawc_close((int)pfd);
+		if (hn > 0)
+			e = tawcroot_overlay_relocate(host,
+						      TAWCROOT_PATH_SCRATCH_SIZE);
+		if (e == TAWC_ENOENT) return TAWC_EXDEV;
+		if (e > 0) {
+			e = tawc_str_copy(buf, TAWCROOT_PATH_SCRATCH_SIZE, host);
+			o->fd   = AT_FDCWD;
+			o->path = buf;
+		}
+	}
+	if (e < 0) return e;
+	return tawcroot_overlay_fd_is_base(n->fd) ? TAWC_EEXIST : 0;
+}
+
 static long linkat_impl(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -2579,6 +2786,12 @@ static long linkat_impl(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * fidelity on purpose and refuse. Documented divergence
 	 * (docs/tawcroot/path-translation.md §"Read-only binds"). */
 	if (told.ro) return TAWC_EXDEV;
+	if (tawcroot_overlay_on()) {
+		long oe = link_overlay_ends(&told, &tnew,
+					    src_mode == TAWCROOT_PATH_FOLLOW,
+					    scratch->buf[1]);
+		if (oe) return oe;
+	}
 
 	/* A LATENT process may be running beside one that already minted
 	 * the store (it is created lazily, so any long-lived guest that
@@ -2757,6 +2970,11 @@ static long do_renameat(int olddirfd, const char *oldpath,
 	if (e2) return e2;
 	if (told.is_root || tnew.is_root) return TAWC_EINVAL;
 
+	/* Copy-on-write root: bring both ends into the overlay. */
+	long ov = tawcroot_overlay_prepare_rename(&told.fd, told.path,
+						  &tnew.fd, tnew.path, rflags);
+	if (ov) return ov < 0 ? ov : 0;
+
 	/* Hardlink emulation. Only the plain-replace shape needs work:
 	 *  - both names resolve to the same token → POSIX same-inode
 	 *    no-op (return 0, both names remain; the kernel does this by
@@ -2782,6 +3000,7 @@ static long do_renameat(int olddirfd, const char *oldpath,
 				long rv = tawcroot_link_clobber(
 					told.fd, told.path,
 					tnew.fd, tnew.path, rflags);
+				if (!rv) tawcroot_overlay_replaced(tnew.fd, tnew.path);
 				rename_mutated(&told, &tnew);
 				return rv;
 			}
@@ -2800,6 +3019,7 @@ static long do_renameat(int olddirfd, const char *oldpath,
 	long rv = TAWC_RAW(TAWC_SYS_renameat2, told.fd, (long)told.path,
 			   tnew.fd, (long)tnew.path, rflags, 0);
 	if (!rv && dies) tawcroot_owners_forget(&gone);
+	if (!rv) tawcroot_overlay_replaced(tnew.fd, tnew.path);
 	rename_mutated(&told, &tnew);
 	return rv;
 }
@@ -3221,13 +3441,14 @@ static long selinux_getxattr_fallback(long result, const tawcroot_syscall_args *
  * keep the /proc form. */
 static long xattr_host_path(char *out, size_t cap, int fd, const char *suffix)
 {
-	size_t rl = tawcroot_rootfs_host_path_len;
-	if (fd != tawcroot_rootfs_fd || rl == 0 || !suffix[0] ||
-	    tawcroot_rootfs_host_path[0] != '/')
+	const char *root = fd == tawcroot_rootfs_fd
+		? tawcroot_rootfs_host_path : tawcroot_overlay_fd_host(fd);
+	size_t rl = root ? tawc_strlen(root) : 0;
+	if (rl == 0 || !suffix[0] || root[0] != '/')
 		return tawc_proc_fd_path(out, cap, fd, suffix);
 	size_t pos = 0;
-	long e = tawc_str_append(out, cap, &pos, tawcroot_rootfs_host_path);
-	if (!e && tawcroot_rootfs_host_path[rl - 1] != '/')
+	long e = tawc_str_append(out, cap, &pos, root);
+	if (!e && root[rl - 1] != '/')
 		e = tawc_str_append(out, cap, &pos, "/");
 	if (!e) e = tawc_str_append(out, cap, &pos, suffix);
 	return e ? e : (long)pos;
@@ -3299,8 +3520,18 @@ static long handle_fsetxattr(const tawcroot_syscall_args *args,
 	int fd = (int)args->a;
 	if (tawcroot_fd_is_reserved(fd)) return TAWC_EBADF;
 	if (fd_in_ro_bind(fd, 1)) return TAWC_EROFS;
-	long result = TAWC_RAW(TAWC_SYS_fsetxattr, args->a, args->b, args->c,
-			args->d, args->e, 0);
+	char link[FD_TWIN_LINK];
+	long twin = fd_twin(fd, 0, link);
+	if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+	long result;
+	if (twin > 0) {
+		result = TAWC_RAW(TAWC_SYS_setxattr, (long)link, args->b,
+				  args->c, args->d, args->e, 0);
+		tawc_close((int)twin);
+	} else {
+		result = TAWC_RAW(TAWC_SYS_fsetxattr, args->a, args->b, args->c,
+				  args->d, args->e, 0);
+	}
 	return capability_metadata(result, args);
 }
 
@@ -3311,6 +3542,15 @@ static long handle_fremovexattr(const tawcroot_syscall_args *args,
 	int fd = (int)args->a;
 	if (tawcroot_fd_is_reserved(fd)) return TAWC_EBADF;
 	if (fd_in_ro_bind(fd, 1)) return TAWC_EROFS;
+	char link[FD_TWIN_LINK];
+	long twin = fd_twin(fd, 0, link);
+	if (twin < 0) return twin == TAWC_ENOENT ? 0 : twin;
+	if (twin > 0) {
+		long rv = TAWC_RAW(TAWC_SYS_removexattr, (long)link, args->b,
+				   0, 0, 0, 0);
+		tawc_close((int)twin);
+		return rv;
+	}
 	return TAWC_RAW(TAWC_SYS_fremovexattr, args->a, args->b, 0, 0, 0, 0);
 }
 

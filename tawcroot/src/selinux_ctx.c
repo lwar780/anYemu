@@ -18,6 +18,7 @@
 
 #include <sys/stat.h>
 
+#include "overlay.h"
 #include "path.h"
 #include "raw_sys.h"
 #include "tawc_string.h"
@@ -333,7 +334,7 @@ SELINUX_NOINLINE static int scan_context_file(const char *rel, const char *path,
                                               size_t label_cap,
                                               int *best_score, int *exact)
 {
-    long fd = tawc_openat(tawcroot_rootfs_fd, rel, O_RDONLY | O_CLOEXEC, 0);
+    long fd = tawc_openat(tawcroot_view_fd(rel), rel, O_RDONLY | O_CLOEXEC, 0);
     if (fd < 0) return 0;
 
     char buf[512];
@@ -440,7 +441,7 @@ SELINUX_NOINLINE static void resolve_symlinks(char *path, size_t cap, int follow
 
             char saved = path[end];
             path[end] = 0;
-            long rl = tawc_readlinkat(tawcroot_rootfs_fd, path + 1, target,
+            long rl = tawc_readlinkat(tawcroot_view_fd(path + 1), path + 1, target,
                                       sizeof target - 1);
             path[end] = saved;
 
@@ -480,7 +481,7 @@ SELINUX_NOINLINE static char query_file_type(const char *path)
 {
     if (path[0] == '/' && path[1] == 0) return 'd';
     struct stat st;
-    long rv = TAWC_RAW(TAWC_SYS_fstatat, tawcroot_rootfs_fd,
+    long rv = TAWC_RAW(TAWC_SYS_fstatat, tawcroot_view_fd(path + 1),
                        (long)(path + 1), (long)&st,
                        AT_SYMLINK_NOFOLLOW, 0, 0);
     if (rv < 0) return 0;

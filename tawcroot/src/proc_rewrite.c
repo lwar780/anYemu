@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include "errno_neg.h"
 #include "io.h"
+#include "overlay.h"
 #include "path_scratch.h"
 #include "proc_rewrite.h"
 #include "tawc_string.h"
@@ -29,10 +30,7 @@
 static size_t match_host_prefix(const char *host_path, size_t host_len,
 				const char *prefix, size_t pl)
 {
-	if (pl == 0 || pl > host_len) return 0;
-	if (memcmp(host_path, prefix, pl) != 0) return 0;
-	if (host_len > pl && host_path[pl] != '/') return 0;
-	return pl;
+	return tawcroot_overlay_host_match(host_path, host_len, prefix, pl);
 }
 
 /* Build "/<dst>/<rest>" into `out`. `dst` and `rest` are bare (no

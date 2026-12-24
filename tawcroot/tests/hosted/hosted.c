@@ -14,6 +14,7 @@
 #include "dispatch.h"
 #include "fdtab.h"
 #include "linkstore.h"
+#include "overlay.h"
 #include "path.h"
 #include "rescue.h"
 #include "shm.h"
@@ -132,6 +133,7 @@ void th_view_teardown_impl(TestCtx *test_ctx, th_view *v)
 	tawcroot_n_binds = 0;
 	tawcroot_rootfs_fd = -1;
 	tawcroot_root_ro = 0;
+	tawcroot_overlay_reset();
 	tawcroot_rootfs_host_path[0] = 0;
 	tawcroot_rootfs_host_path_len = 0;
 	tawcroot_set_guest_exe_path(NULL);

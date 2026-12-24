@@ -26,6 +26,7 @@
 #include "io.h"
 #include "linkstore.h"
 #include "namespace.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -313,7 +314,7 @@ static long guest_target(const char *gpath, char *out, int file_ok)
     /* By route, not by fd: two mounts may share one host source. But
      * a /proc/self/fd/N target (systemd mounts onto O_PATH fds) names
      * whatever that fd is. */
-    e = tawcroot_path_route_to_guest(r.base_fd, suffix, out, TAWCROOT_PATH_SCRATCH_SIZE);
+    e = tawcroot_path_result_to_guest(&r, suffix, out, TAWCROOT_PATH_SCRATCH_SIZE);
     if (e >= 0 && tawc_starts_with(out, "/proc/"))
         e = tawcroot_fd_to_guest_abs((int)fd, out, TAWCROOT_PATH_SCRATCH_SIZE);
     tawc_close((int)fd);
@@ -341,7 +342,7 @@ static long virtual_target(const char *gpath, char *out)
     if (n) suffix[n - 1] = saved;
     if (fd < 0) return TAWC_ENOENT;
     tawc_close((int)fd);
-    e = tawcroot_path_route_to_guest(r.base_fd, suffix, out, TAWCROOT_PATH_SCRATCH_SIZE);
+    e = tawcroot_path_result_to_guest(&r, suffix, out, TAWCROOT_PATH_SCRATCH_SIZE);
     return e < 0 ? e : 0;
 }
 
@@ -481,7 +482,7 @@ static long do_mount(const char *gsource, const char *gtarget, const char *gtype
         if (de >= 0) {
             dty[0] = 0;
             if (gtype) (void)tawc_copy_string_from_guest(dty, sizeof dty, gtype);
-            long dfd = TAWC_RAW(TAWC_SYS_openat, tawcroot_rootfs_fd, (long)"data/mount-debug.log",
+            long dfd = TAWC_RAW(TAWC_SYS_openat, tawcroot_view_write_fd(), (long)"data/mount-debug.log",
                                 O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0600, 0, 0);
             if (dfd >= 0) {
                 char line[160]; size_t n = 0;

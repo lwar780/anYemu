@@ -21,6 +21,7 @@
 #include "errno_neg.h"
 #include "fdtab.h"
 #include "io.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -90,7 +91,7 @@ static long open_chroot_target(const char *guest_path, int *ro_out, char *guest)
 	}
 	if (r.err) return r.err;
 	*ro_out = r.ro;
-	long gr = tawcroot_path_route_to_guest(r.base_fd, suffix, guest, 4096);
+	long gr = tawcroot_path_result_to_guest(&r, suffix, guest, 4096);
 	if (gr < 0) return gr;
 
 	/* tawcroot_path_translate writes "" into suffix when the request
@@ -136,6 +137,12 @@ static long apply_root(long new_fd, int new_root_ro, const char *guest)
 	} else gp = tawcroot_fd_to_guest_abs(new_root_fd, new_guest,
 	                                   TAWCROOT_PATH_SCRATCH_SIZE);
 	if (gp < 0) return gp;
+
+	/* Inside the copy-on-write root, the new view keeps both layers. */
+	int new_overlay_fd = -1;
+	hp = tawcroot_overlay_enter(new_host, TAWCROOT_PATH_SCRATCH_SIZE,
+				    &new_host_len, &new_root_fd, &new_overlay_fd);
+	if (hp < 0) return hp;
 	if (!tawc_streq(new_guest, "/"))
 		(void)tawcroot_path_binds_reanchor(tawcroot_binds, tawcroot_n_binds,
 		                                  "", 0, new_guest, (size_t)gp);
@@ -163,6 +170,7 @@ static long apply_root(long new_fd, int new_root_ro, const char *guest)
 	tawcroot_rootfs_host_path[new_host_len] = 0;
 	tawcroot_rootfs_host_path_len = new_host_len;
 	tawcroot_rootfs_fd = new_root_fd;
+	tawcroot_overlay_fd = new_overlay_fd;
 	/* Chroot into an RO bind dst makes the whole view read-only:
 	 * after the swap, routing goes through rootfs_fd rather than the
 	 * (now re-anchored / deactivated) bind, so the flag must ride the

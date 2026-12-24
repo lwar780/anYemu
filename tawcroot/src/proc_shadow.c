@@ -10,6 +10,7 @@
 #include "fdtab.h"
 #include "io.h"
 #include "loader_map.h"
+#include "overlay.h"
 #include "path.h"
 #include "proc_rewrite.h"
 #include "namespace.h"
@@ -876,8 +877,9 @@ long tawcroot_proc_shadow_open(int kind)
 		return memfd_from_bytes("tawcroot-config-gz", (const char *)cfg_gz, sizeof cfg_gz);
 	}
 	case TAWCROOT_PROC_SHADOW_SELINUX_POLICY: {
-		long fd = tawc_openat(tawcroot_rootfs_fd,
-			"vendor/etc/selinux/precompiled_sepolicy", O_RDONLY | O_CLOEXEC, 0);
+		static const char policy[] = "vendor/etc/selinux/precompiled_sepolicy";
+		long fd = tawc_openat(tawcroot_view_fd(policy), policy,
+				      O_RDONLY | O_CLOEXEC, 0);
 		if (fd >= 0) return fd;
 		return memfd_from_bytes("tawcroot-policy", "", 0);
 	}
@@ -896,7 +898,8 @@ long tawcroot_proc_shadow_open(int kind)
 		 * An empty real directory gives it "." and ".." and lets the
 		 * class index resolve; unknown perms then fall through to
 		 * security_deny_unknown()==0. */
-		long fd = tawc_openat(tawcroot_rootfs_fd, "system/etc/selinux/perms_shadow",
+		static const char perms[] = "system/etc/selinux/perms_shadow";
+		long fd = tawc_openat(tawcroot_view_fd(perms), perms,
 				      O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
 		if (fd >= 0) return fd;
 		return memfd_from_bytes("tawcroot-selinux-class-perms", "", 0);

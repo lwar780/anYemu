@@ -15,6 +15,7 @@
 #include "loader_elf.h"
 #include "loader_exec.h"
 #include "loader_map.h"
+#include "overlay.h"
 #include "path.h"
 #include "rescue.h"
 #include "proc_shadow.h"
@@ -231,6 +232,10 @@ static long prepare(const char *path, int argc,
 		 * Deriving from rootfs_host in the child would be wrong
 		 * after a guest chroot (rootfs_host is then the chrooted
 		 * root, not the store's sibling). */
+		if (tawcroot_overlay_on()) {
+			extras.overlay_base  = tawcroot_overlay_base_host;
+			extras.overlay_upper = tawcroot_overlay_upper_host;
+		}
 		extras.store_host = tawcroot_store_host_path_len > 0
 			? tawcroot_store_host_path : (const char *)0;
 		/* Source host paths come straight off the bind table.

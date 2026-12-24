@@ -35,6 +35,7 @@
 #include "linkstore.h"
 #include "mounts.h"
 #include "namespace.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_oracle.h"
 #include "fdpath.h"
@@ -90,7 +91,7 @@ void tawcroot_set_guest_exe_path(const char *path)
 		tawcroot_path_result r = tawcroot_path_translate(
 			path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
 			TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
-		if (r.err == 0 && r.base_fd == tawcroot_rootfs_fd) {
+		if (r.err == 0 && !r.via && tawcroot_fd_is_root_view(r.base_fd)) {
 			size_t pos = 0;
 			(void)tawc_str_append(tawcroot_guest_exe_path,
 					      sizeof tawcroot_guest_exe_path,
@@ -175,17 +176,13 @@ static long write_guest_abs_suffix(char *out, size_t out_cap,
 	return (long)off;
 }
 
-/* True iff `host[0..n)` starts with `prefix[0..pl)` and the next byte (if
- * any) is `/` — i.e. the prefix matches at a component boundary. */
-static int host_prefix_match(const char *host, size_t n,
-                             const char *prefix, size_t pl)
+/* Bytes of `host[0..n)` covered by `prefix[0..pl)` at a component
+ * boundary; 0 when it does not match. Usually `pl`, but a prefix in one
+ * layer of the copy-on-write root also covers the other layer's paths. */
+static size_t host_prefix_match(const char *host, size_t n,
+				const char *prefix, size_t pl)
 {
-	if (pl == 0) return 0;
-	if (pl > n)  return 0;
-	for (size_t i = 0; i < pl; i++)
-		if (host[i] != prefix[i]) return 0;
-	if (n > pl && host[pl] != '/') return 0;
-	return 1;
+	return tawcroot_overlay_host_match(host, n, prefix, pl);
 }
 
 long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
@@ -197,22 +194,21 @@ long tawcroot_host_path_to_guest_abs(const char *host, size_t n,
 	const struct tawcroot_bind *best_bind = 0;
 	size_t best_pl = 0;
 
-	if (host_prefix_match(host, n, tawcroot_rootfs_host_path,
-	                      tawcroot_rootfs_host_path_len))
-		best_pl = tawcroot_rootfs_host_path_len;
+	best_pl = host_prefix_match(host, n, tawcroot_rootfs_host_path,
+				    tawcroot_rootfs_host_path_len);
 
 	for (size_t bi = 0; bi < tawcroot_n_binds; bi++) {
 		const struct tawcroot_bind *b = &tawcroot_binds[bi];
 		if (!b->active || b->src_len == 0) continue;
-		if (!host_prefix_match(host, n, b->src, b->src_len))
-			continue;
+		size_t pl = host_prefix_match(host, n, b->src, b->src_len);
+		if (!pl) continue;
 		/* Equal sources: the newest bind, like a kernel path seen
 		 * through the mount it was last bound to (Android's zygote
 		 * binds /mnt/user/<u> onto /storage last) */
-		if (b->src_len > best_pl ||
-		    (best_bind && b->src_len == best_pl && b->mount_id > best_bind->mount_id)) {
+		if (pl > best_pl ||
+		    (best_bind && pl == best_pl && b->mount_id > best_bind->mount_id)) {
 			best_bind = b;
-			best_pl = b->src_len;
+			best_pl = pl;
 		}
 	}
 
@@ -238,19 +234,18 @@ int tawcroot_host_path_in_ro_bind(const char *host, size_t n)
 	int    best_ro = 0;
 	size_t best_pl = 0;
 
-	if (host_prefix_match(host, n, tawcroot_rootfs_host_path,
-	                      tawcroot_rootfs_host_path_len)) {
-		best_pl = tawcroot_rootfs_host_path_len;
-		best_ro = tawcroot_root_ro;
-	}
+	best_pl = host_prefix_match(host, n, tawcroot_rootfs_host_path,
+				    tawcroot_rootfs_host_path_len);
+	if (best_pl) best_ro = tawcroot_root_ro;
 	for (size_t bi = 0; bi < tawcroot_n_binds; bi++) {
 		const struct tawcroot_bind *b = &tawcroot_binds[bi];
 		if (!b->active || b->src_len == 0) continue;
-		if (!host_prefix_match(host, n, b->src, b->src_len)) continue;
-		if (b->src_len > best_pl ||
-		    (best_bind && b->src_len == best_pl && b->mount_id > best_bind->mount_id)) {
+		size_t pl = host_prefix_match(host, n, b->src, b->src_len);
+		if (!pl) continue;
+		if (pl > best_pl ||
+		    (best_bind && pl == best_pl && b->mount_id > best_bind->mount_id)) {
 			best_bind = b;
-			best_pl = b->src_len;
+			best_pl = pl;
 			best_ro = b->read_only;
 		}
 	}
@@ -261,7 +256,8 @@ long tawcroot_path_route_to_guest(int base_fd, const char *suffix,
                                 char *out, size_t out_cap)
 {
 	const char *prefix = "";
-	if (base_fd != tawcroot_rootfs_fd) {
+	if (base_fd != tawcroot_rootfs_fd &&
+	    (tawcroot_overlay_fd < 0 || base_fd != tawcroot_overlay_fd)) {
 		const struct tawcroot_bind *bind = 0;
 		for (size_t i = 0; i < tawcroot_n_binds; ++i)
 			if (tawcroot_binds[i].active && tawcroot_binds[i].src_fd == base_fd) {
@@ -276,6 +272,25 @@ long tawcroot_path_route_to_guest(int base_fd, const char *suffix,
 	long e = tawc_str_append(out, out_cap, &n, "/");
 	if (!e) e = tawc_str_append(out, out_cap, &n, prefix);
 	if (!e && *prefix && *suffix) e = tawc_str_append(out, out_cap, &n, "/");
+	if (!e) e = tawc_str_append(out, out_cap, &n, suffix);
+	return e ? e : (long)n;
+}
+
+long tawcroot_path_result_to_guest(const tawcroot_path_result *r,
+				   const char *suffix,
+				   char *out, size_t out_cap)
+{
+	const struct tawcroot_bind *b = r->via;
+	if (!b) return tawcroot_path_route_to_guest(r->base_fd, suffix, out, out_cap);
+	/* suffix = <src inside the layer>[/<rest>]; the name is dst + rest. */
+	const char *src = b->src + b->overlay_root;
+	while (*src == '/') src++;
+	suffix += tawc_strlen(src);
+	while (*suffix == '/') suffix++;
+	size_t n = 0;
+	long e = tawc_str_append(out, out_cap, &n, "/");
+	if (!e) e = tawc_str_append(out, out_cap, &n, b->dst);
+	if (!e && *suffix) e = tawc_str_append(out, out_cap, &n, "/");
 	if (!e) e = tawc_str_append(out, out_cap, &n, suffix);
 	return e ? e : (long)n;
 }
@@ -326,7 +341,7 @@ static void memo_one(const char *prefix)
 	if (plen + 1 > sizeof g_memo[0].src) return;
 
 	char buf[256];
-	long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_rootfs_fd,
+	long n = TAWC_RAW(TAWC_SYS_readlinkat, tawcroot_view_fd(prefix),
 			  (long)prefix, (long)buf, (long)sizeof buf,
 			  0, 0);
 	if (n <= 0) return;
@@ -417,7 +432,7 @@ long tawcroot_path_bind_guest(const char *source, const char *target)
 		tawc_close((int)fd);
 		return TAWC_ENOTDIR;
 	}
-	e = tawcroot_path_route_to_guest(r.base_fd, suffix, destination, 4096);
+	e = tawcroot_path_result_to_guest(&r, suffix, destination, 4096);
 	tawc_close((int)fd);
 	if (e < 0) return e;
 	/* Replacing an existing bind requires explicit lifecycle handling; do not
@@ -476,6 +491,7 @@ long tawcroot_path_fill_bind(struct tawcroot_bind *b, const char *src_host,
 	long pn = tawcroot_proc_fd_to_host_path((int)fd, b->src, sizeof b->src);
 	if (pn < 0) { tawc_close((int)fd); return pn; }
 	b->src_len = (size_t)pn;
+	b->overlay_root = tawcroot_overlay_host_root(b->src, b->src_len);
 	if (is_file) {
 		TAWCROOT_PATH_SCRATCH_AUTO(scratch);
 		char *parent = scratch->buf[0];
@@ -600,8 +616,12 @@ static long prod_readlink(void *ctx, const char *suffix,
 		if (plain) return TAWC_EINVAL;
 		epoch = tawcroot_pathcache_epoch();
 	}
-	long n = TAWC_RAW(TAWC_SYS_readlinkat, fd,
-			  (long)suffix, (long)out, (long)out_cap, 0, 0);
+	long n;
+	if (best ? best->overlay_root != 0 : tawcroot_overlay_fd >= 0)
+		n = tawcroot_overlay_readlink(best, suffix, out, out_cap);
+	else
+		n = TAWC_RAW(TAWC_SYS_readlinkat, fd,
+			     (long)suffix, (long)out, (long)out_cap, 0, 0);
 	if (n == TAWC_EINVAL && epoch) {
 		if (w) tawcroot_pathcache_walk_note(&w->pc, suffix, len, epoch);
 		else tawcroot_pathcache_note_plain(suffix, epoch);
@@ -845,6 +865,29 @@ static long contain_proc_magic_link(tawcroot_path_mode mode, int proc_bind,
 	return 0;
 }
 
+/* Opening /proc/self/fd/N for writing, or chmod through it, reaches the
+ * inode directly. When that is a base file, act on its overlay copy. */
+static long overlay_proc_magic_link(tawcroot_path_result *r,
+				    tawcroot_path_mode mode,
+				    tawcroot_path_intent intent,
+				    char *suffix, size_t cap)
+{
+	if (!tawcroot_overlay_on() || mode != TAWCROOT_PATH_FOLLOW ||
+	    (intent != TAWCROOT_PATH_INTENT_WRITE &&
+	     intent != TAWCROOT_PATH_INTENT_CREATE))
+		return 0;
+	size_t ml = tawcroot_proc_magic_link_prefix(suffix);
+	if (ml == 0 || suffix[ml]) return 0;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *host = scratch->buf[0];
+	long n = tawc_readlinkat(r->base_fd, suffix, host,
+				 TAWCROOT_PATH_SCRATCH_SIZE);
+	if (n <= 0 || n >= (long)TAWCROOT_PATH_SCRATCH_SIZE) return 0;
+	host[n] = 0;
+	long e = tawcroot_overlay_redirect_host(r, host, (size_t)n, suffix, cap);
+	return e < 0 ? e : 0;
+}
+
 /* Central-EROFS errno fidelity: for FOLLOW/NOFOLLOW leaf-must-exist
  * writes (chmod/chown/utimensat/truncate/setxattr/open-for-write/
  * access(W_OK)) the kernel looks the target up BEFORE mnt_want_write,
@@ -857,7 +900,8 @@ static long ro_refusal_errno(int base_fd, const char *suffix,
 			     tawcroot_path_mode mode,
 			     tawcroot_path_intent intent)
 {
-	if (intent != TAWCROOT_PATH_INTENT_WRITE ||
+	if ((intent != TAWCROOT_PATH_INTENT_WRITE &&
+	     intent != TAWCROOT_PATH_INTENT_WRITE_PROBE) ||
 	    (mode != TAWCROOT_PATH_FOLLOW && mode != TAWCROOT_PATH_NOFOLLOW))
 		return TAWC_EROFS;
 	struct stat probe;
@@ -882,6 +926,7 @@ static tawcroot_path_result path_translate(const char *guest_path,
 	r.err     = 0;
 	r.base_fd = -1;
 	r.ro      = 0;
+	r.via     = 0;
 
 	if (!guest_path || out_cap == 0) {
 		r.err = TAWC_EFAULT;
@@ -943,6 +988,11 @@ static tawcroot_path_result path_translate(const char *guest_path,
 		int kind;
 		size_t ml = tawcroot_proc_magic_link_classify(out_suffix, &kind);
 		int directory_fd = kind == TAWCROOT_PROC_MAGIC_FD_OWN && out_suffix[ml] == '/';
+		/* So must any traversal (cwd, another process's fd) that
+		 * would otherwise walk a single layer. */
+		if (tawcroot_overlay_on() && kind == TAWCROOT_PROC_MAGIC_CONTAIN &&
+		    out_suffix[ml] == '/')
+			directory_fd = 1;
 		if (ml == 0 || (kind != TAWCROOT_PROC_MAGIC_ROOT_OWN && !directory_fd)) break;
 		if (!magic_link_traversed(mode, out_suffix, ml)) break;
 		if (hop >= 8) { r.err = TAWC_ELOOP; break; }
@@ -981,21 +1031,30 @@ static tawcroot_path_result path_translate(const char *guest_path,
 	 * central check populates them. Containment runs before the RO
 	 * check: an out-of-view target's read-only-ness is not a question
 	 * the guest gets to ask. */
-	if (r.err == TAWC_EROFS)
+	if (r.err == TAWC_EROFS) {
+		r.err = 0;
+		tawcroot_overlay_finish(&r, out_suffix, out_cap, mode,
+					TAWCROOT_PATH_INTENT_READ);
 		r.err = ro_refusal_errno(r.base_fd, out_suffix, mode, intent);
-	else if (r.err == 0) {
+	} else if (r.err == 0) {
 		r.err = contain_proc_magic_link(mode, proc_bind, r.base_fd,
 						out_suffix);
 		if (r.err == 0)
 			r.err = ro_check_proc_magic_link(mode, intent, r.base_fd,
 							 out_suffix);
+		if (r.err == 0 && proc_bind)
+			r.err = overlay_proc_magic_link(&r, mode, intent,
+							out_suffix, out_cap);
+		tawcroot_overlay_finish(&r, out_suffix, out_cap, mode, intent);
 	}
 	/* Hand the finished route to the rescue wrapper (rescue.h). This
 	 * is THE recording point: every path-bearing handler, the AF_UNIX
 	 * sockaddr translation and the exec open all funnel through here,
 	 * so lazy DAC override needs no per-handler wiring. A no-op unless
 	 * a wrapper-owned slot is live on this thread. */
-	if (r.err == 0) tawcroot_rescue_note(r.base_fd, out_suffix);
+	/* Rescue changes modes on the way, so never offer it the base. */
+	if (r.err == 0 && !tawcroot_overlay_fd_is_base(r.base_fd))
+		tawcroot_rescue_note(r.base_fd, out_suffix);
 	return r;
 }
 
@@ -1013,5 +1072,5 @@ long tawcroot_path_guest_name(const char *path, char *out, size_t cap)
 		TAWCROOT_PATH_SCRATCH_SIZE, TAWCROOT_PATH_FOLLOW,
 		TAWCROOT_PATH_INTENT_READ, 1);
 	if (r.err) return r.err;
-	return tawcroot_path_route_to_guest(r.base_fd, suffix, out, cap);
+	return tawcroot_path_result_to_guest(&r, suffix, out, cap);
 }

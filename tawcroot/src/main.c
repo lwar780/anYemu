@@ -224,7 +224,7 @@ static __attribute__((noreturn)) void usage(int code)
 	            "  tawcroot-testhost -r ROOTFS [-b SRC:DST[:ro]]...\n");
 #else
 	tawc_io_str("tawcroot: usage:\n"
-	            "  tawcroot -r ROOTFS [--host-user] [--init [--all-caps] [--fake-net]] [--cgroup] [--owners] [-b SRC:DST[:ro]]... -- CMD [ARGS...]\n"
+	            "  tawcroot -r ROOTFS [--overlay DIR] [--host-user] [--init [--all-caps] [--fake-net]] [--cgroup] [--owners] [-b SRC:DST[:ro]]... -- CMD [ARGS...]\n"
 	            "  tawcroot --exec-child <fd>\n");
 #endif
 	tawc_exit_group(code);
@@ -283,13 +283,21 @@ long tawcroot_parse_bind_spec(const char *spec, char *src_buf, size_t src_cap,
  * Exit codes for prod-only failures: 80 (path), 84 (bind parse),
  * 86 (no_new_privs), 88 (filter install), 89 (too many traps).
  * Supervisor-internal failures use 90..95 (see supervisor.h). */
-static void prod_rootfs_init(const char *rootfs,
+static void prod_rootfs_init(const char *rootfs, const char *overlay,
                              const char *const *bind_specs, size_t n_binds)
 {
 	if (!rootfs || rootfs[0] != '/') {
 		tawc_io_str("tawcroot: -r ROOTFS must be an absolute path\n");
 		tawc_exit_group(80);
 	}
+	if (overlay && overlay[0] != '/') {
+		tawc_io_str("tawcroot: --overlay DIR must be an absolute path\n");
+		tawc_exit_group(80);
+	}
+	/* The first start of an instance; the parent has to exist. */
+	if (overlay)
+		(void)TAWC_RAW(TAWC_SYS_mkdirat, AT_FDCWD, (long)overlay, 0755,
+			       0, 0, 0);
 
 	/* Parse CLI bind specs into parallel src/dst arrays before
 	 * handing off to supervisor_init. The buffers live for the rest
@@ -323,12 +331,14 @@ static void prod_rootfs_init(const char *rootfs,
 	 * view but never the store. Derivation failure (rootfs directly
 	 * under "/", overlong path) leaves the store off; link falls back
 	 * to the v1 symlink emulation. */
+	/* With --overlay the store sits beside the overlay instead: the
+	 * rootfs may serve several instances, the store belongs to one. */
 	static char store_path[4096];
 	const char *store = 0;
 	{
 		/* A rootfs alias must select the same instance store as its
 		 * canonical path; deriving from argv creates a second store. */
-		long fd = tawc_openat(AT_FDCWD, rootfs, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+		long fd = tawc_openat(AT_FDCWD, overlay ? overlay : rootfs, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
 		long n = fd < 0 ? fd : tawcroot_proc_fd_to_host_path((int)fd, store_path, sizeof store_path);
 		if (fd >= 0) tawc_close((int)fd);
 		if (n > 0) {
@@ -350,6 +360,7 @@ static void prod_rootfs_init(const char *rootfs,
 
 	struct tawcroot_supervisor_args sa = {
 		.rootfs_host_path = rootfs,
+		.overlay_host_path = overlay,
 		.bind_src         = bind_src,
 		.bind_dst         = bind_dst,
 		.bind_ro          = bind_ro,
@@ -466,6 +477,7 @@ static enum tawcroot_entry classify_entry(int argc, char **argv)
 __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 {
 	const char *rootfs = 0;
+	const char *overlay = 0;
 	static const char *bind_specs[TAWCROOT_MAX_BINDS];
 	size_t      n_binds   = 0;
 	int         cmd_start = -1;
@@ -479,9 +491,13 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 	int i = 1;
 	while (i < argc) {
 		if (tawc_streq(argv[i], "--")) { cmd_start = i + 1; break; }
-		if (tawc_streq(argv[i], "-r")) {
+		if (tawc_streq(argv[i], "-r") || tawc_streq(argv[i], "--rootfs")) {
 			if (i + 1 >= argc) usage(2);
 			rootfs = argv[++i];
+			i++;
+		} else if (tawc_streq(argv[i], "--overlay")) {
+			if (i + 1 >= argc) usage(2);
+			overlay = argv[++i];
 			i++;
 		} else if (tawc_streq(argv[i], "--host-user")) {
 			host_user = 1;
@@ -518,7 +534,7 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 	}
 	if (!rootfs || cmd_start < 0 || cmd_start >= argc) usage(2);
 
-	prod_rootfs_init(rootfs, bind_specs, n_binds);
+	prod_rootfs_init(rootfs, overlay, bind_specs, n_binds);
 	if (cgroup && tawcroot_cgroup_setup() < 0) {
 		tawc_io_str("tawcroot: --cgroup setup failed\n");
 		tawc_exit_group(96);

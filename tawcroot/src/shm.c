@@ -24,6 +24,7 @@
 #include "fdtab.h"
 #include "io.h"
 #include "linkstore.h"
+#include "overlay.h"
 #include "path.h"
 #include "path_scratch.h"
 #include "raw_sys.h"
@@ -475,7 +476,7 @@ static long migrate_fds(const int *fds, size_t n)
 		tf = tawc_openat((int)sd, ".",
 				 TAWC_O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 	if (tf < 0)
-		tf = tawc_openat(tawcroot_rootfs_fd, ".",
+		tf = tawc_openat(tawcroot_view_write_fd(), ".",
 				 TAWC_O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
 	if (tf < 0) return tf;
 	r = TAWC_RAW(TAWC_SYS_fchmod, tf,
