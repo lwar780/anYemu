@@ -131,3 +131,32 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
 
 ## Upstream notes
 - See `docs/upstream-coloros17.md` for issues to report upstream/waydroid, upstream/aosp, upstream/tawcroot, and ROM-specific items.
+
+## 2026-12-24 14:18 IST — ColorOS 17 REACHED boot_completed=1 (one-shot)
+- Hot-swapped tawcroot (bpf batch ENOENT revert committed as e51b767) + local gfxstream FATAL bypass:
+  guest reached `sys.boot_completed=1` and SystemUI started (~60s from instance start, no watchdog spin).
+- Then system_server crashed 0.6s later in `com.oplus.athena` (`SQLiteCantOpenDatabaseException` opening
+  `/data/user_de/0/com.oplus.athena/databases/...`) + exsystemservice/telephony same cause. Root cause:
+  `ContextImpl.ensurePrivateDirExists()` mkdir ENOENT for per-package subdirs (databases/shared_prefs/cache).
+  Creating those subdirs for all packages under `/data/user_de/0` and `/data/data` fixed "Failed to ensure"
+  to 0. Added engine fix `precreate_app_data_subdirs(l.data)` in rootless_prep (commit a4a75fa, pushed).
+- With dirs pre-created, system_server stayed up past PackageManager -> StartAudioService; audio HAL was
+  verified healthy (vine_hal_service registered audio@7.1 IDevicesFactory/effect@7.0, audioserver created
+  AudioPolicy after ~12s). The later watchdog at StartAudioService was from a zygote/system_server restart
+  cycle triggered by the earlier Athena crash (audioserver stopped/restarted with zygote), so fixing the
+  Athena crash should let boot stay up.
+- GPU server: host gfxstream FATAL on YV12 ColorBuffer (guest `com.android.wallpaper.livepicker`/SystemUI
+  alloc 384x240 YV12 via VineAllocatorHal; blur/EGL failed as a consequence). Proper fix merged from agent:
+  `deps/rutabaga-patches/rutabaga_gfx/07-gralloc-service.patch` rejects VIRGL_FORMAT_YV12 (and YV21) in
+  `KumquatGpu::gralloc_alloc`, replies error status, keeps server alive; `scripts/gpu/build-gpu.sh` hash
+  bumped (GPU_HASH=30e9a2c6dceb) so CI rebuilds cached GPU libs (was in progress, ~5+ min).
+  My local binary bypass of gfxstream FATAL was quick + dirty (skips cleanup -> later abort 134); do not use.
+- Declarative patch-packs merged (ad3033c): `strategies/patch-packs/{coloros17,oneui95}.json`,
+  `app/src/main/cpp/rootless/rootless_patchpacks.{h,cpp}`, wired into prep + VineApplication asset
+  extraction; ColorOS/OneUI tethering APEX patches migrated out of rootless_prep.cpp; docs/patch-packs.md.
+- OneUI 9.5 investigation merged: `notes/oneui95-bringup.md` (d4a805f).
+- Device went offline at ~14:18 IST (port 36391 offline); next APK build (triggers on a4a75fa) rebuilds GPU
+  libs and includes bpf fix + precreate fix + patch packs. When phone returns: install latest build-*, kill
+  old helper, restart helper WITHOUT --libdir (so installed libs incl. new libvine_kumquat are used), start
+  ColorOS ram_mb=4096 boot_timeout=1800; expect boot_completed=1 to persist; verify SystemUI/launcher and
+  live wallpaper; then OneUI per notes/oneui95-bringup.md.
