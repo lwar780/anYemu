@@ -2303,9 +2303,40 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!mkdirs_or_fail(d, error) || !write_mode(d + "/ipconfig.txt", ethernet_ipconfig(), 0644, error)) return false;
     }
 
-    // libbinder access()es the driver before opening it
+    // libbinder access()es the driver before opening it.
+    //
+    // Vivo's FileDescriptorAllowlist::IsAllowed (OriginOS libandroid_runtime)
+    // admits an fd only if its /proc/self/fd path is on the stock allowlist
+    // or starts with /vendor/zygote_whitelist/. Vivo's zygote (libbinder
+    // BBinder_init) opens /dev/binder while preloading, so on a real device
+    // the device node resolves under that directory; without it
+    // forkSystemServer aborts ("Not allowlisted"). Keep a node path there
+    // and point /dev/<name> at it, so the guest-visible readlink path (which
+    // tawcroot synthesizes) satisfies the allowlist.
+    if (!mkdirs_or_fail(R + "/vendor/zygote_whitelist", error)) return false;
     for (const char* b : {"binder", "hwbinder", "vndbinder"}) {
-        if (!symlink_over(std::string("binderfs/") + b, R + "/dev/" + b, error)) return false;
+        const std::string node = R + "/vendor/zygote_whitelist/" + b;
+        if (!path_exists(node) && !write_mode(node, "", 0666, error)) return false;
+        if (!symlink_over(std::string("/vendor/zygote_whitelist/") + b, R + "/dev/" + b, error)) return false;
+    }
+    // Vivo's framework looks up VivoCommonService during zygote preload, which
+    // initializes libbinder's ProcessState before fork. Stock childPostFork
+    // then marks mForked and closes the driver fd, and the forked system_server
+    // aborts in ProcessState::init ("libbinder ProcessState can not be used
+    // after fork"). Under tawcroot every fork child rebuilds its fd table via
+    // zygote's FileDescriptorTable::ReopenOrDetach, which reopens the binder
+    // device at the same fd number with a fresh connection — so the inherited
+    // ProcessState fd is already private to the child. Keep it open and don't
+    // mark it forked. Guarded: skips silently on any other libbinder build.
+    {
+        const std::string libbinder = R + "/system/lib64/libbinder.so";
+        static const unsigned char strb_forked[4] = {0x09, 0xe1, 0x03, 0x39};
+        static const unsigned char bl_close[4]    = {0xba, 0x9a, 0x00, 0x94};
+        static const unsigned char str_fd_m1[4]   = {0x09, 0x11, 0x00, 0xb9};
+        static const unsigned char nop[4]         = {0x1f, 0x20, 0x03, 0xd5};
+        (void)patch_at(libbinder, 0x96254, strb_forked, nop, 4);
+        (void)patch_at(libbinder, 0x96258, bl_close,    nop, 4);
+        (void)patch_at(libbinder, 0x96264, str_fd_m1,   nop, 4);
     }
     // What first-stage init would have created; /dev/input empty for the
     // hwcomposer's FIFOs

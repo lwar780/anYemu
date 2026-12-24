@@ -1136,6 +1136,31 @@ static long handle_readlinkat(const tawcroot_syscall_args *args,
 	 * the exe-substitution equality test would silently fail the same
 	 * way. The kernel's own contract (return min(bufsiz, len) bytes,
 	 * silent truncation) is reproduced by the final clamp. */
+	/* Emulated binder fds are AF_UNIX sockets underneath, so the kernel
+	 * link reads "socket:[inode]". The guest sees a char device; the
+	 * kernel's readlink of such an fd is the device-node path, and
+	 * Vivo's zygote fd allowlist (§ "Not allowlisted") only admits
+	 * paths under /vendor/zygote_whitelist/. Answer the device path the
+	 * guest opened (resolved through the rootfs symlink). */
+	{
+		int bfd = -1;
+		if (p[0] == 0) {
+			if (tawcroot_binder_is_fd((int)t.fd)) bfd = (int)t.fd;
+		} else if (link_cls == TAWCROOT_PROC_LINK_FD) {
+			int cand = tawcroot_proc_self_fd_num(cls);
+			if (cand >= 0 && tawcroot_binder_is_fd(cand)) bfd = cand;
+		}
+		if (bfd >= 0) {
+			char *bp = scratch->buf[2];
+			long bl = tawcroot_binder_fd_path(bfd, bp,
+							  TAWCROOT_PATH_SCRATCH_SIZE);
+			if (bl > 0) {
+				if (bl > (long)size) bl = (long)size;
+				long ce = tawc_copy_to_guest(buf, bp, (size_t)bl);
+				return ce < 0 ? ce : bl;
+			}
+		}
+	}
 	char *readlink_scratch = scratch->buf[0];
 	long n = tawc_readlinkat(t.fd, p, readlink_scratch,
 				 TAWCROOT_PATH_SCRATCH_SIZE);
@@ -2168,6 +2193,8 @@ static long handle_fstat(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (!out) return TAWC_EFAULT;
 	long rv = TAWC_RAW(TAWC_SYS_fstat, fd, (long)out, 0, 0, 0, 0);
 	if (rv == 0) {
+		if (S_ISSOCK(out->st_mode) && tawcroot_binder_is_fd(fd))
+			out->st_mode = (out->st_mode & ~S_IFMT) | S_IFCHR;
 		int pad = S_ISSOCK(out->st_mode)
 			? tawcroot_gamepad_fd_slot(fd) : -1;
 		if (pad >= 0) tawcroot_gamepad_stat(out, pad);

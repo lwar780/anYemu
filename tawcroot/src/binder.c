@@ -29,6 +29,7 @@
 #include "io.h"
 #include "namespace.h"
 #include "path.h"
+#include "path_scratch.h"
 #include "raw_sys.h"
 #include "sysnr.h"
 #include "tawc_string.h"
@@ -97,6 +98,7 @@ struct binder_slot {
 	long owner;           /* host pid that opened it */
 	uint64_t map_base, map_size;
 	uint8_t *alias;       /* our RW view of the buffer */
+	char path[96];        /* guest device path, symlinks resolved (readlink) */
 };
 
 struct thread_slot {
@@ -251,11 +253,41 @@ static struct binder_slot *find_binder(int fd)
 
 /* ---- open --------------------------------------------------------------- */
 
+/* Remember the guest path behind a binder fd so readlink(/proc/self/fd/N)
+ * answers the resolved device-node path, like the kernel does for a char
+ * device. Vivo's zygote fd allowlist only admits paths under
+ * /vendor/zygote_whitelist/, so /dev/binder resolves through the rootfs
+ * symlink to /vendor/zygote_whitelist/binder (see rootless_prep). */
+static void remember_guest_path(struct binder_slot *s, const char *path)
+{
+	s->path[0] = 0;
+	if (!path || !path[0]) return;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *suffix = scratch->buf[0];
+	char *guest  = scratch->buf[1];
+	long gl = -1;
+	if (tawcroot_rootfs_fd >= 0) {
+		tawcroot_path_result r = tawcroot_path_translate(
+			path, suffix, TAWCROOT_PATH_SCRATCH_SIZE,
+			TAWCROOT_PATH_FOLLOW, TAWCROOT_PATH_INTENT_READ);
+		if (!r.err)
+			gl = tawcroot_path_route_to_guest(
+				r.base_fd, suffix, guest,
+				TAWCROOT_PATH_SCRATCH_SIZE);
+	}
+	if (gl > 0 && (size_t)gl < sizeof s->path)
+		memcpy(s->path, guest, (size_t)gl + 1);
+	else
+		(void)tawc_str_copy(s->path, sizeof s->path, path);
+}
+
 /* "binder" / "hwbinder" / "vndbinder" for a binder device path, else 0. */
 static const char *device_name(const char *path)
 {
 	const char *name;
 	if (tawc_starts_with(path, "/dev/binderfs/")) name = path + 14;
+	else if (tawc_starts_with(path, "/vendor/zygote_whitelist/"))
+		name = path + 25;  /* Vivo's allowlisted device-node dir */
 	else if (tawc_starts_with(path, "/dev/")) name = path + 5;
 	else return 0;
 	if (tawc_streq(name, "binder") || tawc_streq(name, "hwbinder") ||
@@ -357,6 +389,7 @@ long tawcroot_binder_open(int dirfd, const char *path, int flags)
 		s->owner = tawc_getpid();
 		s->map_base = s->map_size = 0;
 		s->alias = alias;
+		remember_guest_path(s, path);
 		__atomic_store_n(&s->fd, (int)guest_fd, __ATOMIC_RELEASE);
 	}
 	unlock();
@@ -746,6 +779,46 @@ static long handle_mmap(const tawcroot_syscall_args *args, ucontext_t *uc)
 	s->map_base = (uint64_t)p;
 	s->map_size = (uint64_t)args->b;
 	return p;
+}
+
+int tawcroot_binder_is_fd(int fd)
+{
+	return find_binder(fd) != 0;
+}
+
+/* Guest-visible device path behind a binder fd (e.g. readlink of
+ * /proc/self/fd/N). Returns the length written, or 0 if `fd` is not a
+ * binder fd in this process. */
+long tawcroot_binder_fd_path(int fd, char *out, size_t cap)
+{
+	struct binder_slot *s = find_binder(fd);
+	if (!s || !own_tables() || !s->path[0]) return 0;
+	long n = tawc_str_copy(out, cap, s->path);
+	return n < 0 ? 0 : n;
+}
+
+/* dup3(2) bookkeeping: the kernel atomically replaced `newfd` with a
+ * copy of `oldfd`. A binder connection bound to `newfd` is dropped, and
+ * one bound to `oldfd` follows the connection to its new fd number —
+ * zygote's post-fork FileDescriptorTable::ReopenOrDetach reopens the
+ * binder device and dup3s it onto the inherited fd. */
+void tawcroot_binder_dup3(int oldfd, int newfd)
+{
+	if (oldfd == newfd) return;
+	struct binder_slot *from = find_binder(oldfd);
+	struct binder_slot *onto = find_binder(newfd);
+	if (!from && !onto) return;
+	if (!own_tables()) return;
+	lock();
+	if (onto) {
+		if (onto->alias) tawc_munmap(onto->alias, BW_BUFFER_SIZE);
+		unreserve(onto->buf_fd);
+		onto->alias = 0;
+		onto->path[0] = 0;
+		__atomic_store_n(&onto->fd, 0, __ATOMIC_RELEASE);
+	}
+	if (from) __atomic_store_n(&from->fd, newfd, __ATOMIC_RELEASE);
+	unlock();
 }
 
 void tawcroot_binder_register(void)

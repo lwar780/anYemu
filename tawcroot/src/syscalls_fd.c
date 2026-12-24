@@ -337,7 +337,9 @@ static long handle_dup3(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * kernel keeps the two sets disjoint from then on (fdtab.h). */
 	if (tawcroot_fd_is_reserved(oldfd) ||
 	    tawcroot_fd_is_reserved(newfd)) return TAWC_EBADF;
-	return TAWC_RAW(TAWC_SYS_dup3, oldfd, newfd, flags, 0, 0, 0);
+	long rv = TAWC_RAW(TAWC_SYS_dup3, oldfd, newfd, flags, 0, 0, 0);
+	if (rv >= 0) tawcroot_binder_dup3(oldfd, newfd);
+	return rv;
 }
 
 /* fchdir: reserved fds must behave as EBADF (fdtab.h contract) — an
