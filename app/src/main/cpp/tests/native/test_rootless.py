@@ -87,12 +87,12 @@ import os, socket, sys
 a = sys.argv[1:]
 opt = {a[i]: a[i + 1] for i in range(0, len(a) - 1, 2)}
 open(opt["--vinefb"], "wb").write(b"\0" * 4096)
-open("wl-args.txt", "w").write(" ".join(a) + "\n")
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 if os.path.exists(opt["--input"]):
     os.unlink(opt["--input"])
 s.bind(opt["--input"])
 s.listen(4)
+open("wl-args.txt", "w").write(" ".join(a) + "\n")
 log = open("wl-lines.txt", "a", buffering=1)
 while True:
     c, _ = s.accept()
@@ -361,16 +361,28 @@ def main():
     check("/system/bin" in read(os.path.join(W, "init-env.txt")), "init gets the guest PATH")
 
     print("[input, exec, apps, launch]")
-    h.fire("agent_send", name, "touch 0 0 1 0 0.5 0.5")
-    h.fire("agent_send", name, "key 4 1")
-    h.fire("agent_send", name, "key 187 1")  # APP_SWITCH: no evdev code
-    h.fire("agent_send", name, "key 187 0")
-    wl = os.path.join(W, "wl-lines.txt")
-    check(wait_for(lambda: "key 4 1" in read(wl), 20), "input lines reach vine_wl: " + read(wl))
-    check("touch 0 0 1 0 0.5 0.5" in read(wl) and "187" not in read(wl), "touch passed, APP_SWITCH not")
-    calls = os.path.join(lib, "calls.txt")
-    check(wait_for(lambda: "input keyevent 187" in read(calls)), "APP_SWITCH through input: " + read(calls))
-    check(read(calls).count("keyevent 187") == 1, "only on key down")
+    # Ensure fake vine_wl has bound and is listening on its AF_UNIX input socket.
+    wait_for(lambda: os.path.exists(os.path.join(W, "wl-args.txt")), 10)
+    # Provide an EventHub FIFO reader so RootlessServer::cmd_agent forwards
+    # touch and evdev-mapped keys to vine_wl instead of the `input` CLI fallback.
+    fifo = os.path.join(R, "dev/input/wl_touch_events")
+    if os.path.exists(fifo):
+        os.unlink(fifo)
+    os.mkfifo(fifo)
+    fifo_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        h.fire("agent_send", name, "touch 0 0 1 0 0.5 0.5")
+        h.fire("agent_send", name, "key 4 1")
+        h.fire("agent_send", name, "key 187 1")  # APP_SWITCH: no evdev code
+        h.fire("agent_send", name, "key 187 0")
+        wl = os.path.join(W, "wl-lines.txt")
+        check(wait_for(lambda: "key 4 1" in read(wl), 20), "input lines reach vine_wl: " + read(wl))
+        check("touch 0 0 1 0 0.5 0.5" in read(wl) and "187" not in read(wl), "touch passed, APP_SWITCH not")
+        calls = os.path.join(lib, "calls.txt")
+        check(wait_for(lambda: "input keyevent 187" in read(calls)), "APP_SWITCH through input: " + read(calls))
+        check(read(calls).count("keyevent 187") == 1, "only on key down")
+    finally:
+        os.close(fifo_fd)
     ok, text = h.call("agent", name, "1500", "ping")
     check(ok, "agent ping: " + text)
     ok, text = h.call("exec", name, "5000", "echo", "a b", "c")
