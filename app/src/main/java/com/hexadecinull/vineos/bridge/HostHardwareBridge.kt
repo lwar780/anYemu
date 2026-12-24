@@ -13,6 +13,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -59,6 +61,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * - `dial.req`
  * - `bluetooth.req`
  * - `nfc.req`
+ * - `torch.req` (`on`, `on <level>` or `off`)
  */
 class HostHardwareBridge(
     context: Context,
@@ -66,6 +69,8 @@ class HostHardwareBridge(
     private val appContext: Context = context.applicationContext
     private val batteryBridge = BatteryBridge(appContext)
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile private var torchOn = false
 
     private val sensorManager: SensorManager? = appContext.getSystemService(SensorManager::class.java)
     private val locationManager: LocationManager? = appContext.getSystemService(LocationManager::class.java)
@@ -250,6 +255,8 @@ class HostHardwareBridge(
         }
         batteryBridge.clearCache()
         statsNotifier.clear()
+        // Never leave the flashlight burning after the guest that lit it is gone.
+        if (torchOn) runCatching { handleTorchRequest("off") }
 
         runCatching { thread?.quitSafely() }
         Log.i(TAG, "HostHardwareBridge stopped")
@@ -799,6 +806,41 @@ class HostHardwareBridge(
             runCatching { handleNfcRequest(payload) }
                 .onFailure { Log.w(TAG, "nfc.req handling failed", it) }
         }
+        StateWriters.consumeRequestFile(File(runDir, "torch.req"))?.let { payload ->
+            runCatching { handleTorchRequest(payload) }
+                .onFailure { Log.w(TAG, "torch.req handling failed", it) }
+        }
+    }
+
+    private fun handleTorchRequest(payload: String) {
+        val manager = appContext.getSystemService(CameraManager::class.java) ?: return
+        val words = payload.trim().lowercase().split(Regex("\\s+"))
+        val on = when (words.first()) {
+            "on" -> true
+            "off" -> false
+            else -> return
+        }
+        val withFlash = manager.cameraIdList.filter {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        }
+        // Prefer the rear flash: some phones also expose a front one.
+        val id = withFlash.firstOrNull {
+            manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                CameraCharacteristics.LENS_FACING_BACK
+        } ?: withFlash.firstOrNull() ?: return
+        val level = words.getOrNull(1)?.toIntOrNull()
+        val maxLevel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            manager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
+        } else {
+            1
+        }
+        if (on && level != null && maxLevel > 1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            manager.turnOnTorchWithStrengthLevel(id, level.coerceIn(1, maxLevel))
+        } else {
+            manager.setTorchMode(id, on)
+        }
+        torchOn = on
     }
 
     private fun getVibrator(): Vibrator? =
