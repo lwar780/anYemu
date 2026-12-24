@@ -110,5 +110,20 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
 - CI builds only on GitHub Actions (`Build Wayondroid APK`); GPU libs from cached release `gpu-libs-*` (~2 min).
 - Vendor binary patches in rootless_prep are offset+bytes guarded (idempotent, skip on mismatch).
 
+## Latest background work (device AFK)
+- Pushed main through build-141 (CI success). Code includes: all ColorOS fixes above + BootMonitorReset
+  (rootless_prep resets persist.sys.boot_monitor.mode opex_incremental_disable→normal) + netd fix
+  (`configuration_map` value_size back to 4 with zero_on_lookup; batch lookup success count@32=0).
+- OneUI 9.5 profile updated in `strategies/rom-profiles.json` (same lineage-23.2-20260313 vendor as ColorOS):
+  `dalvik.vm.heapsize=512m` (OneUI image sets 36m in /system/build.prop), `ro.casefolding.adjusted=1`,
+  init_strip_waits += `ro.casefolding.adjusted`, `kcmdline.loaded`, `arm64.memtag.bootctl_loaded`,
+  `init.svc.kcmdlinemodprobe`; Samsung disable_packages list appended. `tawcroot/src/syscalls_fs.c` EROFS
+  prefixes extended with `/prism/`, `/optics/`, `/omr/`, `/efs/`, `*_dlkm/`.
+- Next when phone returns: install latest `build-*` APK (build-141+), restart helper WITHOUT `--libdir`
+  (normal installed libs; the hot-swap `files/libtest` helper is still running and must be restarted via the
+  recipe), then start ColorOS with `ram_mb=4096 ... boot_timeout=1800` and verify boot reaches
+  `sys.boot_completed=1` (after netd fix; expect phase 600→boot complete; watch for next blocker in
+  dropbox / crash buffer). Then validate OneUI 9.5 box.
+
 ## Upstream notes
 - See `docs/upstream-coloros17.md` for issues to report upstream/waydroid, upstream/aosp, upstream/tawcroot, and ROM-specific items.
