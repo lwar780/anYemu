@@ -210,7 +210,8 @@
       ],
       "init_props": [
         "ro.casefolding.adjusted=1",
-        "ro.apex.updatable=false"
+        "ro.apex.updatable=false",
+        "dalvik.vm.heapsize=512m"
       ]
     },
     "oneui": {
