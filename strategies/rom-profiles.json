@@ -281,6 +281,8 @@
         "audio": "pulse-hal-7.1"
       },
       "disable_packages": [
+        "com.samsung.android.svcagent",
+        "com.android.bluetooth",
         "com.google.android.gms",
         "com.android.phone",
         "com.samsung.android.knox.sc",
