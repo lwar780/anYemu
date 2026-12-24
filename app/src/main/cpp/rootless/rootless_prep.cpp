@@ -412,6 +412,9 @@ std::string waydroid_prop(int dpi, bool gpu) {
            "ro.config.media_vol_default=15\n"
            "ro.opengles.version=196610\n"
            "ro.sf.lcd_density=" + std::to_string(dpi) + "\n"
+           // Android 16+/17 SurfaceFlinger reads this one (logs "ro.sf.init.lcd_density
+           // must be defined as a build property" and falls back to 213 dpi otherwise)
+           "ro.sf.init.lcd_density=" + std::to_string(dpi) + "\n"
            "waydroid.background_start=false\n"
            "waydroid.stub_sensors_hal=1\n";
 }

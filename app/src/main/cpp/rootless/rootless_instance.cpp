@@ -654,7 +654,9 @@ void Instance::poll() {
                     cfg_.path + "/debug/rom-profile.json");
                 // (a) Profile-driven post-boot package disables.
                 for (const auto& pkg : profile.disable_packages) {
-                    if (!pkg.empty()) exec_detached({"pm", "disable-user", pkg});
+                    // --user 0: bare `pm disable-user` silently skips packages
+                    // that live in an APEX (e.g. com.google.android.gms) early in boot.
+                    if (!pkg.empty()) exec_detached({"pm", "disable-user", "--user", "0", pkg});
                 }
                 // OneUI's PackageManager skips system apps outside its allow list
                 // ("Package is not in allowed list"), so install the bundled browser
