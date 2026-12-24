@@ -83,6 +83,8 @@
 #define NETLINK_AUDIT_PROTO 9
 #define NETLINK_KOBJECT_UEVENT_PROTO 15
 #define NETLINK_NFLOG_PROTO 5
+/* Samsung's filesystem event channel (vold's FsHandlerThread, libepm) */
+#define NETLINK_SEC_FS_PROTO 28
 #define NETLINK_NETFILTER_PROTO 12
 #define SOL_SOCKET_LEVEL 1
 #define SO_PEERCRED_OPT 17
@@ -716,6 +718,38 @@ static long handle_listen(const tawcroot_syscall_args *args, ucontext_t *uc)
  * dest_addr. Untranslated it went to the host fs and the message
  * vanished. Translate dest_addr exactly like connect; everything else
  * (buf/len/flags) passes through. NULL dest_addr → ordinary send. */
+struct tawc_msghdr {
+	uint64_t msg_name;        /* void*  */
+	uint32_t msg_namelen;     /* socklen_t */
+	uint32_t _pad;
+	uint64_t msg_iov;         /* struct iovec* */
+	uint64_t msg_iovlen;
+	uint64_t msg_control;
+	uint64_t msg_controllen;
+	int32_t  msg_flags;
+	uint32_t _pad2;
+};
+
+/* A stub not connected to itself has no peer: what the guest tells the
+ * kernel through it is accepted and dropped, never echoed back. */
+static long stub_sent(long rv, long len)
+{
+	return rv == TAWC_ENOTCONN ? len : rv;
+}
+
+static long iov_total(const struct tawc_msghdr *mh)
+{
+	long total = 0;
+	for (uint64_t i = 0; i < mh->msg_iovlen && i < 1024; i++) {
+		uint64_t iov[2]; /* base, len */
+		if (tawc_copy_from_guest(iov, sizeof iov,
+			(const void *)(uintptr_t)(mh->msg_iov + i * sizeof iov)) < 0)
+			return TAWC_EFAULT;
+		total += (long)iov[1];
+	}
+	return total;
+}
+
 static long handle_sendto(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
@@ -725,10 +759,13 @@ static long handle_sendto(const tawcroot_syscall_args *args, ucontext_t *uc)
 	if (ne != TAWC_ENOSYS) return ne;
 	long pr = tawcroot_ports_call(args);
 	if (pr != TAWC_ENOSYS) return pr;
-	if (!dest || addrlen <= 0 || to_netlink_stub((int)args->a, dest, addrlen)) {
+	if (!dest || addrlen <= 0)
 		return TAWC_RAW(TAWC_SYS_sendto, args->a, args->b, args->c,
 				args->d, 0, 0);
-	}
+	if (to_netlink_stub((int)args->a, dest, addrlen))
+		return stub_sent(TAWC_RAW(TAWC_SYS_sendto, args->a, args->b,
+					  args->c, args->d, 0, 0),
+				 (long)args->c);
 	struct tawc_sockaddr_un un_out;
 	long new_addrlen;
 	int close_fd;
@@ -748,17 +785,6 @@ static long handle_sendto(const tawcroot_syscall_args *args, ucontext_t *uc)
 /* Local mirror of struct msghdr (64-bit ABI; matches the kernel's
  * user_msghdr layout). We only touch msg_name / msg_namelen; the iov /
  * control fields are forwarded as the guest gave them. */
-struct tawc_msghdr {
-	uint64_t msg_name;        /* void*  */
-	uint32_t msg_namelen;     /* socklen_t */
-	uint32_t _pad;
-	uint64_t msg_iov;         /* struct iovec* */
-	uint64_t msg_iovlen;
-	uint64_t msg_control;
-	uint64_t msg_controllen;
-	int32_t  msg_flags;
-	uint32_t _pad2;
-};
 
 #define SCM_CREDENTIALS_TYPE 2
 #define CRED_CONTROL_MAX 256
@@ -829,7 +855,8 @@ static long handle_sendmsg(const tawcroot_syscall_args *args, ucontext_t *uc)
 			    (long)mh.msg_namelen)) {
 		mh.msg_name = 0;
 		mh.msg_namelen = 0;
-		return TAWC_RAW(TAWC_SYS_sendmsg, args->a, (long)&mh, args->c, 0, 0, 0);
+		return stub_sent(TAWC_RAW(TAWC_SYS_sendmsg, args->a, (long)&mh,
+					  args->c, 0, 0, 0), iov_total(&mh));
 	}
 	struct tawc_sockaddr_un un_out;
 	long new_addrlen;
@@ -1096,7 +1123,10 @@ static long handle_socket(const tawcroot_syscall_args *args, ucontext_t *uc)
 		int proto = (int)args->c;
 		int nflog = (proto == NETLINK_NFLOG_PROTO || proto == NETLINK_NETFILTER_PROTO) &&
 			(tawcroot_namespace.session & TAWC_NS_INIT_SESSION);
-		if (proto == NETLINK_KOBJECT_UEVENT_PROTO || nflog) {
+		/* Refused, Samsung's vold reopens it in a busy loop. */
+		int sec_fs = proto == NETLINK_SEC_FS_PROTO &&
+			(tawcroot_namespace.session & TAWC_NS_INIT_SESSION);
+		if (proto == NETLINK_KOBJECT_UEVENT_PROTO || nflog || sec_fs) {
 			long stub = open_uevent_stub(args->b, nflog);
 			if (stub >= 0) return stub;
 		}

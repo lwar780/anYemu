@@ -603,6 +603,45 @@ bool restore_modern_gralloc_mappers(const std::string& R, std::string* error) {
 
 bool drop_vendor_hals(const std::string& R, const std::vector<std::string>& hals, std::string* error);
 
+// init's keychord watcher (started only when some service has `keycodes`)
+// opens every node that appears in /dev/input with a blocking open(). The
+// hwcomposer creates its wl_*_events FIFOs there during `class_start hal`,
+// so init's main thread sleeps in wait_for_partner and never reaches
+// `class_start core`: no surfaceflinger, no boot (OneUI's dumpstate.rc).
+bool drop_keychords(const std::string& R, std::string* error) {
+    for (const char* dir : {"/system/etc/init", "/system/etc/init/hw", "/system_ext/etc/init",
+                            "/system/system_ext/etc/init", "/product/etc/init",
+                            "/system/product/etc/init", "/vendor/etc/init",
+                            "/vendor/etc/init/hw", "/odm/etc/init"}) {
+        const std::string init_dir = R + dir;
+        DIR* d = opendir(init_dir.c_str());
+        if (!d) continue;
+        std::vector<std::string> rcs;
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 3 && n.compare(n.size() - 3, 3, ".rc") == 0) rcs.push_back(init_dir + "/" + n);
+        }
+        closedir(d);
+        for (const auto& rc : rcs) {
+            const auto text = read_file(rc);
+            if (!text || text->find("keycodes") == std::string::npos) continue;
+            std::string out;
+            bool changed = false;
+            for (const auto& line : split_lines(*text)) {
+                const size_t a = line.find_first_not_of(" \t");
+                if (a != std::string::npos && line.compare(a, 8, "keycodes") == 0 &&
+                    a + 8 < line.size() && (line[a + 8] == ' ' || line[a + 8] == '\t')) {
+                    changed = true;
+                    continue;
+                }
+                out += line + "\n";
+            }
+            if (changed && !write_mode(rc, out, 0644, error)) return false;
+        }
+    }
+    return true;
+}
+
 // Services the host can't run (32-bit only binaries, e.g. mediaserver and
 // the omx HAL): their rc files go, and for vendor HALs their VINTF entries
 // too, so nothing waits for them (system_server waits forever for a
@@ -1070,7 +1109,7 @@ bool patch_hwcomposer_null_handle(const std::string& path) {
     if (epi != 0xa9484ff4u) return false;
     const size_t ldrsw_off = match_off + 20;
     const int64_t cbz_imm = (static_cast<int64_t>(cave) - static_cast<int64_t>(ldrsw_off)) / 4;
-    const int64_t b_imm = (static_cast<int64_t>(match_off + 0x158) - static_cast<int64_t>(cave + 8)) / 4;
+    const int64_t b_imm = (static_cast<int64_t>(match_off + 0x158) - static_cast<int64_t>(cave + 4)) / 4;
     if (cbz_imm < -(1 << 18) || cbz_imm >= (1 << 18) || b_imm < -(1 << 25) || b_imm >= (1 << 25))
         return false;
     const uint32_t cbz = 0xb4000000u | ((static_cast<uint32_t>(cbz_imm) & 0x7ffffu) << 5) | 21u;
@@ -1486,24 +1525,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     (void)patch_hwcomposer_threadpool(hw + "/hwcomposer.waydroid.so");
     // Old waydroid HWC builds crash on an early-boot layer with a null buffer handle.
     (void)patch_hwcomposer_null_handle(hw + "/hwcomposer.waydroid.so");
-    // Android 17 SurfaceFlinger registers the AIDL service SurfaceFlingerAIDL; without
-    // `interface aidl SurfaceFlingerAIDL` init cannot start it on demand and
-    // system_server waits forever (OneUI 9.5).
-    {
-        const std::string sf_rc = R + "/system/etc/init/surfaceflinger.rc";
-        if (const auto text = read_file(sf_rc)) {
-            if (text->find("interface aidl SurfaceFlingerAIDL") == std::string::npos &&
-                text->find("service surfaceflinger ") != std::string::npos) {
-                std::string out;
-                for (const auto& line : split_lines(*text)) {
-                    out += line + "\n";
-                    if (line.rfind("service surfaceflinger ", 0) == 0)
-                        out += "    interface aidl SurfaceFlingerAIDL\n";
-                }
-                if (!write_mode(sf_rc, out, 0644, error)) return false;
-            }
-        }
-    }
+    if (!drop_keychords(R, error)) return false;
     if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
     if (modern_vendor) {
@@ -1589,6 +1611,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                             "</manifest>\n",
                             0644, error))
                 return false;
+            // Nothing serves the HIDL allocators any more; still declared,
+            // SurfaceFlinger's Gralloc4Allocator waits for them forever.
+            const std::string manifest = R + "/vendor/etc/vintf/manifest.xml";
+            if (const auto xml = read_file(manifest)) {
+                const std::string edited = drop_manifest_hal_fqnames(
+                    *xml, "android.hardware.graphics.allocator", {"@3.0::", "@4.0::"});
+                if (edited != *xml && !write_mode(manifest, edited, 0644, error)) return false;
+            }
         }
     }
     // Android <=15 images keep product content under system/product; Android

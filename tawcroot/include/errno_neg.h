@@ -55,6 +55,7 @@
 #define TAWC_EADDRNOTAVAIL (-99)
 #define TAWC_ENETUNREACH   (-101)
 #define TAWC_ECONNREFUSED  (-111)
+#define TAWC_ENOTCONN      (-107)
 
 /* Compile-time guard against the previous positive-valued convention
  * silently coming back. If a future edit defines `TAWC_EINVAL` as `22`,
