@@ -349,7 +349,8 @@
       "match": [
         "com.vivo.",
         "OriginOS",
-        "vivo"
+        "vivo",
+        "V2505A"
       ],
       "sync_timezone": true,
       "logical_size": "1080x2400",
@@ -377,7 +378,9 @@
           "keymint"
         ],
         "props": [
-          "ro.apex.updatable=false"
+          "ro.casefolding.adjusted=1",
+          "ro.apex.updatable=false",
+          "dalvik.vm.heapsize=512m"
         ]
       },
       "display": {
@@ -388,31 +391,45 @@
       },
       "waits": {
         "init_strip_waits": [
+          "ro.casefolding.adjusted",
           "apexd.status",
+          "keystore.module_hash.sent",
+          "odsign.key.done",
+          "odsign.verification.done",
           "bpf.progs_loaded",
-          "odsign.verification.done"
+          "kcmdline.loaded",
+          "arm64.memtag.bootctl_loaded",
+          "init.svc.kcmdlinemodprobe"
         ],
         "keyguard_dismiss_attempts": 6,
         "keyguard_dismiss_interval_ms": 3000
       },
       "strategy": {
-        "gralloc": "kumquat-gralloc0",
-        "allocator": "waydroid-ashmem",
-        "audio": "pulse-hal-auto"
+        "gralloc": "mapper4-passthrough",
+        "allocator": "gralloc0-wrapped",
+        "audio": "pulse-hal-7.1"
       },
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "vivo OriginOS 16 GSI profile.",
+      "notes": "vivo OriginOS 16 (V2505A AxisGSI) profile: strip unsatisfiable casefolding/apexd/keystore/odsign/bpf/kcmdline/memtag/kcmdlinemodprobe init waits and set casefolding/apex/heapsize props. Unverified on device (no OriginOS image/device available yet).",
       "init_strip_waits": [
+        "ro.casefolding.adjusted",
         "apexd.status",
+        "keystore.module_hash.sent",
+        "odsign.key.done",
+        "odsign.verification.done",
         "bpf.progs_loaded",
-        "odsign.verification.done"
+        "kcmdline.loaded",
+        "arm64.memtag.bootctl_loaded",
+        "init.svc.kcmdlinemodprobe"
       ],
       "init_props": [
-        "ro.apex.updatable=false"
+        "ro.casefolding.adjusted=1",
+        "ro.apex.updatable=false",
+        "dalvik.vm.heapsize=512m"
       ]
     }
   }

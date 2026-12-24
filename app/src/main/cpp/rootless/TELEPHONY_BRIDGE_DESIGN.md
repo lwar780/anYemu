@@ -27,6 +27,18 @@
   - `ro.ril.oem.imei`, `ril.imei`, `ril.imei0`, `gsm.imei` (OEM/diagnostic cache names).
 - CLI helpers: `--imei`, `--imei-identity <mfr> <brand> <model> <device> [serial]`, `--verify-imei <imei>`.
 
+### Privileged Local Unix Socket IPC (`vine_dial`)
+- Server: `app/src/main/cpp/rootless/vine_host_bridge.c` (integrated into the 1s daemon loop via `poll()` with `CLOCK_MONOTONIC` deadline so IPC requests complete immediately without drifting the mirror cadence).
+- Init wiring: `app/src/main/cpp/rootless/rootless_prep.cpp` declares `socket vine_dial stream 0666 system system` on `service vine_host_bridge`.
+- Socket discovery: reads Android `init`'s `ANDROID_SOCKET_vine_dial` fd if present, otherwise binds `VINE_DIAL_SOCKET` (for host testing / standalone runs). No socket is opened if neither is set.
+- Line-oriented protocol (max 128 bytes, 2s `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SIGPIPE` ignored):
+  - `PING` -> `PONG`
+  - `GET_IMEI` -> `<15-digit Luhn-valid guest IMEI>` (derived from guest properties only)
+  - `DIAL <number|tel:uri>` -> validates via `normalize_dial_number()`, atomically writes `<state_dir>/dial.req`, replies `OK` / `ERR invalid number` / `ERR write failed`
+  - Any other command -> `ERR unknown command`
+- CLI client helper: `/system/bin/vine_host_bridge --dial-ipc <number|tel:uri>` (uses `VINE_DIAL_SOCKET`, defaults to `/dev/socket/vine_dial`).
+- Host selftest: `app/src/main/cpp/rootless/vine_host_bridge_selftest.py` (verifies `--imei-identity`, `--verify-imei`, `--dial`, invalid-number rejection, and `vine_dial` IPC `PING`/`GET_IMEI`/`DIAL`/`--dial-ipc`).
+
 ---
 
 ## 2. Outgoing Calls from Guest Dialer -> Host OS (Designed; Requires APK)
@@ -45,7 +57,7 @@ Install as `/system/priv-app/VineTelephonyBridge/VineTelephonyBridge.apk` (~15 K
    - `BootReceiver` on `ACTION_BOOT_COMPLETED` (and `LOCKED_BOOT_COMPLETED`) registering a `PhoneAccount` (`CAPABILITY_CALL_PROVIDER`, **omit** `CAPABILITY_PLACE_EMERGENCY_CALLS`).
 2. **`HostDialConnectionService.onCreateOutgoingConnection()`**
    - Extract `request.address?.schemeSpecificPart`.
-   - Hand off number to `/system/bin/vine_host_bridge --dial <number>` (preferred: via a small root-owned local Unix socket in `vine_host_bridge` so the APK does not need write permission on `/run/user/1000/`).
+   - Hand off number over the implemented `/dev/socket/vine_dial` Unix socket (`DIAL <number>\n` -> `OK\n`) so the APK does not need root or write permission on `/run/user/1000/` (can also invoke `GET_IMEI\n` over the same socket).
    - Return a `Connection` immediately transitioned to `STATE_DISCONNECTED` with `DisconnectCause(DisconnectCause.OTHER, "Handed off to host dialer")` so the guest Dialer exits the calling screen cleanly instead of hanging.
 3. **Default account selection**
    - During first-boot provisioning, set the default outgoing `PhoneAccount` via `telecom set-user-selected-outgoing-phone-account` (or let Telecom select the sole registered `CAPABILITY_CALL_PROVIDER` account).
@@ -105,5 +117,14 @@ AOSP `TelephonyManager.getImei()` does **not** read any system property. While `
    - **Not recommended:** `ITelephony.aidl` has 200+ methods whose transaction codes change between Android releases (and Samsung adds OEM methods). Brittle across OneUI/ColorOS/NothingOS GSIs.
 
 ### Summary
-- **Implemented & Verified:** `vine_host_bridge` guest-only Luhn-valid IMEI derivation (`persist.vine.imei` + OEM cache props) and atomic `dial.req` writer (`--dial`), compiled cleanly with ASan/UBSan and tested on host.
-- **Designed (Next Slice):** Minimal `com.hexadecinull.vineos.telephony` APK for Telecom Call-button interception, coherent identity/fingerprint/verified-boot props in `strategies/rom-profiles.json` + `rootless_prep.cpp`, and Option A (`IRadioModem` stub) or Option B (`framework.jar` patch) to feed `persist.vine.imei` into `TelephonyManager.getImei()`.
+- **Implemented & Host-Verified:**
+  - `vine_host_bridge`: guest-only Luhn-valid IMEI derivation (`persist.vine.imei` + OEM cache props), atomic `dial.req` writer (`--dial`), `vine_dial` Unix domain socket IPC server (`PING`, `GET_IMEI`, `DIAL <number>`), and `--dial-ipc` client helper.
+  - `rootless_prep.cpp`: declares `socket vine_dial stream 0666 system system` on `service vine_host_bridge`.
+  - `vine_host_bridge_selftest.py`: compiled with `clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined` and passed all assertions on host.
+- **Not Verified in This Pass (No `adb` / Android SDK / NDK / Live Device Available):**
+  - Live guest logs for `com.samsung.android.dialer` `ACTION_CALL` / `TelecomManager.placeCall()` handling, actual `TelephonyManager.getImei()` / `getDeviceId()` return values, and `com.android.phone` state.
+  - Android NDK cross-compile of `vine_host_bridge` and `rootless_prep.cpp` C++ build.
+- **Designed (Next Slice Requiring Android SDK/NDK + Live Guest):**
+  - Minimal `com.hexadecinull.vineos.telephony` APK (`CallIntentActivity` + `HostDialConnectionService` + `BootReceiver`) connecting to `/dev/socket/vine_dial`.
+  - Option A (`IRadioModem` AIDL stub + re-enable `com.android.phone`) or Option B (`framework.jar` bytecode patch) to feed `persist.vine.imei` into `TelephonyManager.getImei()` / Settings -> About Phone.
+  - Coherent identity/fingerprint/verified-boot props in `strategies/rom-profiles.json` + `rootless_prep.cpp`.
