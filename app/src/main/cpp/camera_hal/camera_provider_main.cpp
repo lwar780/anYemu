@@ -336,6 +336,11 @@ bool ensure_camera_list_locked(std::string* err = nullptr) {
         return false;
     }
     g_cameras = std::move(list);
+    LOGI("camera list: %zu cameras", g_cameras.size());
+    for (const auto& c : g_cameras) {
+        LOGI("  camera id=%s facing=%s sensor_orientation=%d", c.camera_id.c_str(),
+             c.facing.c_str(), c.sensor_orientation);
+    }
     return true;
 }
 
@@ -1008,6 +1013,8 @@ binder_status_t on_device_transact(AIBinder* binder, transaction_code_t code,
                 info = *found;
             }
             const auto blob = vine::camera::build_characteristics_metadata(info);
+            LOGI("getCameraCharacteristics(%s): facing=%s blob=%zu", cam_id.c_str(),
+                 info.facing.c_str(), blob.size());
             AParcel_writeInt32(out, EX_NONE);
             return write_camera_metadata_parcel(out, blob);
         }
