@@ -1,0 +1,157 @@
+# OneUI 9.5 (`CP4A.261205.008`, Android 17) Bring-Up Investigation
+
+Offline analysis of `/tmp/boxes/oneui95/system.img` (Samsung `m3qxxx` / `SM-S948B`, Android 17, SDK 37.2, `ro.build.version.oneui=90500`, `ro.build.version.sep=180500`, `ro.build.version.sem=3702`, XGSI build) paired with `/tmp/boxes/oneui95/vendor.img` (`lineage-23.2-20260313-MAINLINE-waydroid_arm64-vendor`, Android 16 / SDK 36).
+
+---
+
+## Executive Summary (Prioritized)
+
+| Priority | Area | Status | Finding |
+|---|---|---|---|
+| **P0** | Tethering APEX / `netd` | **New offsets needed** | `netd` `Controllers::init()` `exit(1)/(2)/(3)` branches (`0xb5cbc`, `0xb5cd0`, `0xb5d18`) have **no OneUI patch yet** in `rootless_prep.cpp`. |
+| **P0** | Tethering APEX / `libnet_utils_device_common_bpfjni.so` | **New offset needed** | `fcntl(F_OFD_SETLK)` call at `0x8a6c` (`75 17 00 94`) has **no OneUI patch yet** (equivalent to older `bpfjni 0x555c`). |
+| **P1** | Startup services (`.rc`) | **New risk** | 12 non-disabled, non-oneshot Samsung/QTI services exist (`vendor.atfwd` targets missing `/vendor/bin/ATFWD-daemon`, `imsd`, `SMD-daemon`, `DR-daemon`, `BCS-daemon`, `at_distributor`, `perfmond`, `spqr_service`, `vendor.perfservice`, `qccsyshal_aidl-service`, `dualdard`, `ztd`). |
+| **P1** | `disable_packages` list | **Mostly stale** | Most Samsung packages currently in `strategies/rom-profiles.json` (`lool`, `kgclient`, `knox.sc`, `smdms`, `spay*`, `samsungpass*`, `mdm`, `voc`) are **absent** from this debloated ShortGSI image, while present Knox/IMS/QTI/AI/YUV-risk packages are not listed. |
+| **P1** | Profile `build.prop` override | **Covered (verified)** | `/system/build.prop` sets `dalvik.vm.heapsize=36m` and `ro.apex.updatable=true` (mode `0600`). Disassembly of `/system/bin/init` confirms `/vendor/build.prop` is loaded **after** `/system/build.prop`, so `rootless_prep.cpp`'s injected block overrides them. |
+| **P2** | Existing OneUI APEX patches | **Covered (verified)** | All 5 existing OneUI patch sites match exact bytes; `libnetd_updatable_init` at `0x128c0` is **already a no-op** (`mov w0, #0; ret`). |
+| **P2** | `libnetd_resolv.so` / `libnetworkstats.so` | **Monitor on device** | `libnetd_resolv.so` has `FATAL: init.svc.mdnsd_netbpfload=stopped, yet !mainlineNetBpfLoadDone` (`0xfb184`). `libnetworkstats.so` has 49 `bl <abort@plt>` sites (no `abortOnMismatch` symbol name). |
+| **P2** | Partitions / EROFS prefixes | **Covered (minor caveat)** | `/prism`, `/optics`, `/omr`, `/system_dlkm` are empty; `/odm` has no APKs/JARs; all prefixes are covered in `tawcroot/src/syscalls_fs.c`. Note `/efs/` is in the `W_OK` EROFS list even though `init.rc` creates subdirs under `/efs/` (not blocked today since only `access(W_OK)` checks it). |
+| **P3** | APEX flatten / SELinux / 16KB | **Covered (verified)** | `apex_flatten.cpp` reads `apex_manifest.pb` field 1 so Samsung `.signed.apex`/`_signed.apex` and `*_compressed.apex` flatten cleanly. All sampled binaries are 16KB-aligned (`align=0x4000`, `delta=0x0`). `system.img` ships `202504.cil` + `plat_sepolicy_genfs_202504.cil` matching `vendor.img`'s `202504`. |
+| **P3** | Box config | **Covered** | `boxes/oneui95.box.json` exists (`oneui95-a17`, API 37). Runtime args (`ram_mb=4096`, `graphics=gfxstream`, `boot_timeout=1800`) are passed to the helper `start` command, not stored in `boxVersion: 1`. |
+
+---
+
+## 1. Profile Match & Props
+
+- **`strategies/rom-profiles.json` match**: `oneui.match` = `["com.samsung.", "OneUI", "One UI", "m3q", "samsung"]`. `rootless_profile.cpp:314-323` (`has_match`) does substring matching across `/system/build.prop` + `/vendor/build.prop` + `/vendor/odm/etc/build.prop`. `/system/build.prop` contains `samsung` and `m3q` (`m3qxxx`), so the **`oneui` profile matches**.
+- **Where OneUI props live**:
+  - `/system/build.prop` (inode mode **`0600`**, `root:root`): `ro.product.system.model=SM-S948B`, `ro.product.system.device=qssi_64`, `ro.product.system.name=m3qxxx`, `ro.build.id=CP4A.261205.008`, `ro.build.display.id=CP4A.261205.008.S948BXXU6ZZKN.XGSI`, `ro.product.property_source_order=odm,vendor,product,system_ext,system`, **`dalvik.vm.heapsize=36m`**, **`ro.apex.updatable=true`**.
+  - `/system/system_ext/etc/build.prop` and `/system/product/etc/build.prop` contain no `dalvik.vm.heapsize`, `ro.apex.updatable`, or `ro.casefolding.adjusted`.
+  - `/vendor` is an empty mountpoint in `system.img`. `vendor.img` `/build.prop` sets Waydroid identity (`ro.product.vendor.*=waydroid`) and no `dalvik.vm.heapsize` / `ro.apex.updatable`.
+  - Note: `dalvik.vm.heapgrowthlimit` is **not** set anywhere in `system.img` or `vendor.img`.
+  - Note: `/product` and `/system_ext` are **symlinks** to `system/product` and `system/system_ext`. `rootless_prep.cpp:1301-1305` checks `lstat("/product")` with `S_ISDIR`, so it correctly writes `vine-rootless.rc` to `/system/product/etc/init`.
+- **Override order in Android 17 `/system/bin/init`** (verified by `llvm-objdump` on `system.img` `/system/bin/init`):
+  - `0x8d31a8`: `/system/build.prop`
+  - `0x8d3234`: `/system_dlkm/etc/build.prop`
+  - `0x8d326c`: `/system_ext/etc/build.prop`
+  - `0x8d32a4`: `/vendor/build.prop`
+  - `0x8d32dc`: `/vendor_dlkm/etc/build.prop`
+  - `0x8d3314`: `/odm_dlkm/etc/build.prop`
+  - `LoadPropertiesFromFile` (`0x8d56f0`) is called with `filter = nullptr` and logs `Overriding previous property '` (`0x8d6864`, line 851 of `property_service.cpp`) on duplicate keys (last-write-wins in map before `PropertySetNoSocket`).
+  - `rootless_prep.cpp:1321-1361` writes `profile.init_props` (`ro.apex.updatable=false`, `dalvik.vm.heapsize=512m`, `ro.casefolding.adjusted=1`) into both `/vendor/waydroid.prop` and a delimited block in `/vendor/build.prop`.
+
+**Action**: Keep current `init_props`. Watch early boot logcat/getprop on device for `dalvik.vm.heapsize` and `ro.apex.updatable` to confirm runtime values.
+
+---
+
+## 2. Startup Services & Waits
+
+Dumped 149 `.rc` files from `/system/etc/init`, `/system/etc/init/hw`, `/system/etc/init/config`, `/system/system_ext/etc/init`, `/system/product/etc/init`, `/init.container.rc`, and `/init.environ.rc`.
+
+### `wait_for_prop` (9 total — **all 9 already in `init_strip_waits`**)
+- `/system/etc/init/kcmdlinectrl.rc:21`: `wait_for_prop kcmdline.loaded 1`
+- `/system/etc/init/kcmdlinemodprobe.rc:25`: `wait_for_prop init.svc.kcmdlinemodprobe "stopped"`
+- `/system/etc/init/mtectrl.rc:25`: `wait_for_prop arm64.memtag.bootctl_loaded 1`
+- `/system/etc/init/netbpfload.rc:53`: `wait_for_prop bpf.progs_loaded 1`
+- `/system/etc/init/hw/init.rc:1222`: `wait_for_prop ro.casefolding.adjusted 1`
+- `/system/etc/init/hw/init.rc:1288`: `wait_for_prop apexd.status activated`
+- `/system/etc/init/hw/init.rc:1291`: `wait_for_prop keystore.module_hash.sent true`
+- `/system/etc/init/hw/init.rc:1328`: `wait_for_prop odsign.key.done 1`
+- `/system/etc/init/hw/init.rc:1373`: `wait_for_prop odsign.verification.done 1`
+
+### `wait` (2 total — charger mode only)
+- `/system/etc/init/init.sec-charger.rc:3`: `wait /dev/block/by-name/sec_efs` (`on charger`)
+- `/system/etc/init/init.sec-charger.rc:66`: `wait /dev/block/by-name/cache` (`on charger`)
+
+### `critical` / `reboot_on_failure`
+- **0** `critical` services and **0** `reboot_on_failure` directives found across all 149 `.rc` files (only `shutdown critical` on standard AOSP services).
+
+### Non-disabled, non-oneshot Samsung/QTI services (potential crash-loopers)
+| File | Service | Class | Risk |
+|---|---|---|---|
+| `init.rilchip.qcom.rc` | `vendor.atfwd /vendor/bin/ATFWD-daemon` | `late_start` | Binary missing on Waydroid vendor |
+| `init.rilchip.qcom.rc` | `SMD-daemon /system/bin/smdexe` | `main` | No QTI modem |
+| `init.rilcommon.rc` | `at_distributor /system/bin/at_distributor` | `late_start` | No modem |
+| `init.rilcommon.rc` | `DR-daemon /system/bin/ddexe` | `main` | No modem |
+| `init.rilcommon.rc` | `BCS-daemon /system/bin/connfwexe` | `main` | No modem |
+| `imsd.rc` | `imsd /system/bin/imsd` | `main` | No IMS/RIL |
+| `perfmond.rc` | `perfmond /system/bin/perfmond` | `core` | Missing Samsung sysfs/perf nodes |
+| `spqr_service.rc` | `spqr_service /system/bin/spqr_service` | `main` | Samsung telemetry |
+| `perfservice.rc` | `vendor.perfservice /system_ext/bin/perfservice` | `main` | QTI perf HAL absent |
+| `vendor.qti.qccsyshal_aidl-service.rc` | `qccsyshal_aidl-service` | `hal` | QTI telemetry HAL absent |
+| `dualdard.rc` | `dualdard /system/bin/dualdard` | (none) | Runs as `vendor_knoxcore` |
+| `ztd.rc` | `ztd /system/bin/ztd` | (none) | Samsung ZTD daemon |
+
+### Installed APKs vs `oneui.disable_packages`
+In `strategies/rom-profiles.json`, the following entries do **not** have corresponding APK directories in this ShortGSI image (kept harmlessly for stock/full OneUI): `lool`, `kgclient`, `knox.sc`, `knox.cloudmdm.smdms`, `spay`, `spayfw`, `samsungpass`, `samsungpassautofill`, `mdm`, `voc`.
+
+Present APKs/priv-apps that are **candidates to disable** if they crash-loop during boot:
+- **Security / Knox / Key**: `KmxService`, `SkpmAgent`, `SKMSAgent`, `SamsungSeAgent`, `SecurityClient`, `Securitybrief`, `ContainerService`, `SVCAgent`, `DrmBigdata`, `DigitalKey`
+- **Telephony / IMS / QTI**: `imsservice`, `ImsSettings`, `EpdgService`, `EuiccService`, `EuiccGoogle`, `NrsaEntitlement`, `UnifiedWFC`, `UnifiedTetheringProvision`, `SimAgent`, `CarrierDefaultApp`, `com.qualcomm.location`, `com.qualcomm.qti.services.systemhelper`, `QCC`, `QdcmFF`, `MoseyApp`
+- **AI / Background / Telemetry**: `RubinVersion39`, `SamsungAiCore`, `AICore`, `QaiorScreenUnderstandingService`, `screenunderstanding`, `MhsAiService`, `WifiAiService`, `WifiIntelligence`, `FotaAgent`, `OdaAgent`, `SIAAgent`, `GalaxyBetaService`, `WarrantyCare`, `PayNow`, `SPPPushClient`
+
+---
+
+## 3. Partitions & Read-Only Dex Checks
+
+`tawcroot/src/syscalls_fs.c:1258-1281` covers `/system/`, `/system_ext/`, `/product/`, `/vendor/`, `/apex/`, `/my_`, `/odm/`, `/oem/`, `/prism/`, `/optics/`, `/omr/`, `/efs/`, `/vendor_dlkm/`, `/odm_dlkm/`, `/system_dlkm/`.
+
+- `/prism`, `/optics`, `/omr`, `/system_dlkm`, `/system/hidden`, `/system/preload`, `/system/saiv` are **empty** in `oneui95/system.img`.
+- `/odm` contains subdirectories (`apex`, `app`, `bin`, `etc`, `firmware`, `framework`, `lib`, `lib64`, `overlay`, `priv-app`, `usr`), with `app/`, `priv-app/`, `framework/`, `apex/` all empty.
+- `/system/vendor_overlay/34` contains only `etc/`.
+- `/system/etc/init/hw/init.rc` creates `/efs/sec_efs`, `/efs/rtts`, `/efs/ssm`, `/efs/Battery`, `/efs/Battery/qi_digests`. Currently only `access(W_OK)` checks the prefix list, so `mkdir` is unaffected.
+
+---
+
+## 4. Tethering APEX & `netd` Patch Sites
+
+All extracted ELF binaries have `align=0x4000` (16KB) and `vaddr - file_offset == 0x0`.
+
+### Verified existing OneUI 9.5 patches (all **MATCH** in `rootless_prep.cpp:1741-1758`)
+- `libservice-connectivity.so @ 0xbd2c`: `00 0a 00 54` (ClatCoordinator JNI_OnLoad abort)
+- `libservice-connectivity.so @ 0xf340`: `e8 01 00 35` (LocalNet GetRingbuf)
+- `libservice-connectivity.so @ 0x11ea0`: `88 0a 00 35` (Loopback GetPoller)
+- `libnet_utils_device_common_bpfjni.so @ 0x8624`: `41 0a 00 54` (BpfMap JNI KeySize)
+- `libnet_utils_device_common_bpfjni.so @ 0x86c0`: `c1 05 00 54` (BpfMap JNI ValueSize)
+
+### Already safe (no patch needed)
+- `libnetd_updatable.so`: `libnetd_updatable_init` at `0x128c0` is already `mov w0, #0; ret` (`00 00 80 52 c0 03 5f d6`).
+
+### **New** patch sites derived (not applied to `rootless_prep.cpp`)
+1. **`/system/bin/netd`** — `Controllers::init()` exit branches (NOP to `1f 20 03 d5`):
+   - `0xb5cbc`: `60 40 00 35` (`cbnz w0, 0xb64c8` → `exit(1)`, BandwidthController)
+   - `0xb5cd0`: `a0 40 00 35` (`cbnz w0, 0xb64e4` → `exit(2)`, RouteController)
+   - `0xb5d18`: `a0 3f 00 35` (`cbnz w0, 0xb650c` → `exit(3)`, XfrmController)
+2. **`/apex/com.android.tethering/lib64/libnet_utils_device_common_bpfjni.so`** — `F_OFD_SETLK` (`mov w1, #0x25`):
+   - `0x8a6c`: `75 17 00 94` (`bl fcntl@plt`) → `00 00 80 52` (`mov w0, #0`) if `F_OFD_SETLK` fails on stub BPF memfds.
+
+### Watch on device
+- `libnetd_resolv.so`: contains `FATAL: init.svc.mdnsd_netbpfload=stopped, yet !mainlineNetBpfLoadDone` (`0xfb184`, `DnsBpfHelper.cpp`) and references `/sys/fs/bpf/netd_shared/map_netd_configuration_map` (`0xfa738`, `0xfb044`).
+- `libnetd_updatable.so`: same `FATAL` string at `0x2b2f`.
+- `libnetworkstats.so`: references `map_netd_configuration_map` (`0x29270`) and has 49 `bl <abort@plt>` sites (no `abortOnMismatch` symbol name); check tombstones on boot if network stats aborts.
+
+---
+
+## 5. GPU YUV / YV12 ColorBuffer Risk
+
+Samsung apps in `oneui95/system.img` likely to allocate YUV/YV12/camera/wallpaper surfaces during or shortly after boot:
+- **Camera / scan / video**: `MotionPhoto`, `SingleTakeService`, `VideoScan`, `OneScan`, `VexScanner`, `DeviceAsWebcam`
+- **Wallpaper / AOD / Lockscreen**: `LiveWallpapersPicker`, `SpriteWallpaper`, `DynamicLockscreen`, `AiWallpaper`, `AODService_v80`, `WallpaperCropper`, `DressRoom`
+- **Media / Continuity**: `CMHProvider`, `SecMediaProvider`, `MultiControl`, `StorageShare`, `HWResourceShare`
+
+If gfxstream YUV rejection is insufficient, disable `DeviceAsWebcam`, `MotionPhoto`, `SingleTakeService`, `VideoScan`, `AiWallpaper`, `SpriteWallpaper`, `DynamicLockscreen`, `AODService_v80` first.
+
+---
+
+## 6. SELinux, APEX Flattening, 16KB Alignment
+
+- **APEX flattening**: `/system/apex` contains 50 `.apex` files including Samsung-specific `.signed.apex`/`_signed.apex` (`com.samsung.android.lifeguard.signed.apex`, `com.samsung.android.media.extractor_signed.apex`, `com.samsung.android.media.imagecodec.system.signed.apex`, `com.samsung.android.media.swcodec.system.signed.apex`, `com.samsung.android.mediacontextanalyzer_signed.apex`, `com.samsung.android.shell.apex`, `com.samsung.android.spqr.apex`) and `*_compressed.apex`. `apex_flatten.cpp` parses `apex_manifest.pb` field 1 (`manifest_name`) and handles both EROFS and ext4 payloads, so all Samsung and compressed APEXes flatten to canonical names without changes.
+- **SELinux**: `system.img` ships `.cil` policies (`plat_sepolicy.cil` 3.4 MB, `system_ext_sepolicy.cil` 836 KB, `product_sepolicy.cil` 401 KB) with no precompiled policy. `vendor.img` specifies `plat_sepolicy_vers.txt=202504` and `genfs_labels_version.txt=202504`; `system.img` includes matching `mapping/202504.cil`, `202504.compat.cil`, and `plat_sepolicy_genfs_202504.cil`.
+- **16KB alignment**: All 7 inspected binaries (`init`, `netd`, `libservice-connectivity.so`, `libnet_utils_device_common_bpfjni.so`, `libnetd_updatable.so`, `libnetd_resolv.so`, `libnetworkstats.so`) are 16KB-aligned (`align=0x4000`).
+
+---
+
+## 7. Box Config
+
+- `boxes/oneui95.box.json` exists (`id: "oneui95-a17"`, `androidVersion: "17"`, `apiLevel: 37`, `status: "device-testing"`), pairing `m3q_oneui9.5_17.img` with `lineage-23.2-20260313-MAINLINE-waydroid_arm64-vendor.zip`.
+- `boxVersion: 1` does not encode `ram_mb`, `graphics`, or `boot_timeout`; pass them on helper `start` (recommended: `ram_mb=4096 width=568 height=1280 dpi=220 refresh=60 graphics=gfxstream boot_timeout=1800`).
