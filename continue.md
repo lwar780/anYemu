@@ -71,3 +71,13 @@ Note: the helper must be restarted after the app process dies / phone reconnects
 - Do NOT leave the ColorOS instance running in a crash loop (SF SIGABRT loop eats CPU) — `stop` it.
 - Do NOT run `git` in `/Users/aaykumar/Documents/Self/code/oss` (not a repo); the repo root is `…/oss/anYemu` (needed for isolated worktree agents — launch sessions from inside `anYemu`).
 - CI builds only on GitHub Actions (workflow `Build Wayondroid APK` in `.github/workflows/build-wayondroid.yml`); GPU libs come from cached release `gpu-libs-*` so APK runs take ~2.5 min.
+
+## Progress 2026-12-24 (after handoff)
+
+Commits on main since `8c0e3ea` (all CI-built as build-133..build-137, installed on phone):
+- `4c5a73d`/`4dd9306` mapper4 shim NEEDED libutils.so/libcutils.so (stub soname libs, `OUTPUT_NAME utils/cutils`). Verified: `VineMapper4` now loads gralloc.vine and SF gets IMapper4.
+- `7aaf1f1`/`0b2c062` apex_service: apex-info-list.xml now emits `partition=` per APEX inferred from its `etc/vintf/*.xml` type (device→VENDOR, framework→SYSTEM) and ApexInfo parcelable partition. Fixes `VINTF parse error: Cannot add a device manifest fragment to a framework manifest` → authgraph/secretkeeper nonsecure register OK.
+- `7f40bfc` rootless_prep: ship + start `vendor.waydroid.task@1.0-service` (rc `task-hal-1-0`) for modern vendors too (previously `!modern_vendor` only). Fixes Waydroid composer 2.1 blocking on `IWaydroidTask/default` → `Waydroid hwcomposer services are ready.`
+
+Current ColorOS 17 state (build-137, 13:14 boot log): SF boots to "SurfaceFlinger's main thread ready to run", gets IMapper4 + allocator, bootanimation layer exists, then **HWC 2.1 service (vendor hwcomposer.waydroid.so) SIGSEGVs in `create_android_wl_buffer` (null `layer->handle`)** → SF restarts → loop. Vendor binary lacks the null-handle/`metadata.format==0` guards that waydroid `dev/lineage-23.2` source has (see `hwcomposer/hwcomposer.cpp` get_wl_buffer). Next: build/patch a guarded hwcomposer (or composer3 AIDL path) rather than continue with stock SF+unpatched HWC.
+Also seen: netd loops "Failed to initialize iptables rules" (iptables-restore unable to initialize table 'mangle') — second-order, boot blocked earlier.
