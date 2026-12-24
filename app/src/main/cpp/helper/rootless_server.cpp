@@ -251,7 +251,8 @@ void RootlessServer::cmd_agent(const std::string& id, const std::vector<std::str
     const long long now = now_ms();
     if (now - ts.probe_ms > 2000 || ts.probe_ms == 0) {
         ts.probe_ms = now;
-        const std::string fifo = in->layout().rootfs + "/dev/input/wl_touch_events";
+        std::string fifo = in->layout().overlay + "/dev/input/wl_touch_events";
+        if (access(fifo.c_str(), F_OK) != 0) fifo = in->layout().rootfs + "/dev/input/wl_touch_events";
         const int fd = ::open(fifo.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd >= 0) {
             ::close(fd);

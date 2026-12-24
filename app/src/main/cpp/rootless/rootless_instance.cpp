@@ -343,7 +343,7 @@ bool copy_overlay_tree(const std::string& src, const std::string& dst, std::stri
 }
 
 bool apply_debug_overlay(const Layout& l, std::string* error) {
-    return copy_overlay_tree(l.instance + "/debug/overlay", l.rootfs, error);
+    return copy_overlay_tree(l.instance + "/debug/overlay", l.overlay, error);
 }
 
 bool run_debug_preboot(const Layout& l, std::string* error) {
@@ -404,22 +404,25 @@ bool Instance::start(std::string* error) {
     booted_ = false;
     const std::string log_path = layout_.logs + "/prepare.log";
     const int log = open_log(log_path, true);
+    PrepOptions o;
+    o.lib_dir = cfg_.lib_dir;
+    o.rom_profiles_path = cfg_.rom_profiles_path;
+    o.patch_packs_bundled_path = cfg_.patch_packs_bundled_path;
+    o.patch_packs_user_path = cfg_.patch_packs_user_path;
+    o.dpi = cfg_.dpi;
+    o.host_has_32bit = cfg_.host_has_32bit;
+    o.gpu = cfg_.gpu;
+    o.ram_mb = cfg_.ram_mb;
+    // Resolve the shared content-addressed base rootfs before fork() so
+    // both parent and prep child see the exact same base path.
+    set_base_rootfs(layout_, compute_base_key(layout_, o));
     prep_pid_ = fork();
     if (prep_pid_ == 0) {
         prctl(PR_SET_PDEATHSIG, SIGKILL);
         redirect_stdio(log);
         close_other_fds();
-        PrepOptions o;
-        o.lib_dir = cfg_.lib_dir;
-        o.rom_profiles_path = cfg_.rom_profiles_path;
-        o.patch_packs_bundled_path = cfg_.patch_packs_bundled_path;
-        o.patch_packs_user_path = cfg_.patch_packs_user_path;
-        o.dpi = cfg_.dpi;
-        o.host_has_32bit = cfg_.host_has_32bit;
-        o.gpu = cfg_.gpu;
-        o.ram_mb = cfg_.ram_mb;
         std::string why;
-        const bool ok = extract_rootfs(layout_, &why) && prepare_rootfs(layout_, o, &why);
+        const bool ok = prepare_rootfs(layout_, o, &why);
         if (!ok) fprintf(stderr, "%s\n", why.c_str());
         _exit(ok ? 0 : 1);
     }
@@ -491,7 +494,7 @@ bool Instance::launch_init(std::string* error) {
     const std::string debug_dir = layout_.instance + "/debug";
     if (!apply_debug_overlay(layout_, error)) return false;
     if (!run_debug_preboot(layout_, error)) return false;
-    std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
+    std::vector<std::string> argv = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--overlay", layout_.overlay, "--init", "--all-caps", "--fake-net", "--cgroup", "--owners"};
     for (const auto& a : split_words(read_file(debug_dir + "/tawcroot_args").value_or(""))) argv.push_back(a);
     for (const auto& b : binds(layout_)) argv.push_back(b);
     if (const auto extra = read_file(debug_dir + "/extra_binds")) {
@@ -646,7 +649,9 @@ void Instance::poll() {
                 std::string build_prop;
                 for (const char* prop_file : {"/system/build.prop", "/vendor/build.prop",
                                               "/vendor/odm/etc/build.prop"}) {
-                    if (auto t = read_file(layout_.rootfs + prop_file)) build_prop += *t;
+                    auto t = read_file(layout_.overlay + prop_file);
+                    if (!t) t = read_file(layout_.rootfs + prop_file);
+                    if (t) build_prop += *t;
                 }
                 const RomProfile profile = load_rom_profile(
                     cfg_.rom_profiles_path,
@@ -821,7 +826,7 @@ bool Instance::resume() {
 }
 
 std::vector<std::string> Instance::exec_argv(const std::vector<std::string>& argv) const {
-    std::vector<std::string> out = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--owners"};
+    std::vector<std::string> out = {cfg_.lib_dir + "/libtawcroot.so", "-r", layout_.rootfs, "--overlay", layout_.overlay, "--owners"};
     for (const auto& b : binds(layout_)) out.push_back(b);
     for (const char* a : {"--", "/system/bin/sh", "-c", "exec \"$@\"", "sh"}) out.push_back(a);
     out.insert(out.end(), argv.begin(), argv.end());
@@ -946,7 +951,8 @@ std::string Instance::diagnostics() const {
         const std::string t = tail_file(layout_.logs + "/" + name, lines);
         if (!t.empty()) out += std::string("\n--- ") + name + "\n" + t;
     }
-    const std::string kmsg = tail_file(layout_.rootfs + "/dev/kmsg", 40);
+    std::string kmsg = tail_file(layout_.overlay + "/dev/kmsg", 40);
+    if (kmsg.empty()) kmsg = tail_file(layout_.rootfs + "/dev/kmsg", 40);
     if (!kmsg.empty()) out += "\n--- kmsg\n" + kmsg;
     if (booted_ && state_ == State::Running) {
         const ExecResult r = exec({"logcat", "-d", "-t", "80", "-v", "brief"}, 8000);

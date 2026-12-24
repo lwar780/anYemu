@@ -9,11 +9,15 @@
 namespace vine::rootless {
 
 // Where one instance keeps its rootless state, all under the instance dir
+// (except the shared read-only content-addressed base rootfs).
 struct Layout {
     std::string instance;   // <instance>: system.img, vendor.img, shared/
     std::string work;       // <instance>/rootless
-    std::string rootfs;     // work/rootfs, the extracted images
-    std::string store;      // work/tawcroot, tawcroot's store (<rootfs>/../tawcroot)
+    std::string rootfs;     // shared read-only base rootfs (<base_root>/<base_key>/rootfs)
+    std::string overlay;    // work/overlay, per-instance writable CoW overlay
+    std::string base_root;  // <files>/rootfs-base, parent of content-addressed bases
+    std::string base_key;   // sha256 content-addressed key for this instance's base
+    std::string store;      // work/tawcroot, tawcroot's store (<overlay>/../tawcroot)
     std::string binderfs;   // binderd's directory, /dev/binderfs in the guest
     std::string data;       // the guest's /data
     std::string run;        // /run/user/1000: wayland-0, pulse/native, boot_completed
@@ -35,14 +39,23 @@ struct PrepOptions {
     int ram_mb = 0;         // vine_lmkd's budget for the guest's apps, 0: none
 };
 
-// Extracts system.img (and vendor.img into /vendor) unless the rootfs
-// already holds these images. A fresh extraction also starts /data and
-// the ownership table over: the old table's inode keys mean nothing for
-// the new files.
+// Computes the content-addressed base key for an instance's ROM images and
+// base-affecting prep options (excludes per-instance dpi, ram_mb, gpu, props.json).
+std::string compute_base_key(const Layout& l, const PrepOptions& o);
+
+// Points l.base_key and l.rootfs at <l.base_root>/<key>/rootfs.
+void set_base_rootfs(Layout& l, const std::string& key);
+
+// Returns <l.base_root>/<l.base_key> (or parent of l.rootfs if base_key is unset).
+std::string base_dir_for(const Layout& l);
+
+// Extracts system.img (and vendor.img into /vendor) into the base rootfs
+// unless the base already holds these images.
 bool extract_rootfs(const Layout& l, std::string* error);
 
-// Readies an extracted rootfs for a boot. Run before every boot: it also
-// clears the previous boot's runtime state.
+// Readies a rootfs for a boot. Run before every boot: builds the shared
+// content-addressed base once if missing/invalidated, then prepares the
+// per-instance overlay, tawcroot store, /data, and runtime state.
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error);
 
 // `ro.<partition>.product.cpu.abilist*` set to 64-bit only and

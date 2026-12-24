@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 #include <dirent.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -23,7 +25,198 @@ namespace vine::rootless {
 
 namespace {
 
-const char* const kStampVersion = "vine-rootfs 3";
+const char* const kStampVersion = "vine-rootfs 4-overlay";
+
+// Self-contained FIPS 180-4 SHA-256 for content-addressed base rootfs keys.
+struct Sha256 {
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    uint64_t total_len = 0;
+    uint8_t buf[64] = {};
+    size_t buf_len = 0;
+
+    static uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
+
+    void compress(const uint8_t block[64]) {
+        static const uint32_t k[64] = {
+            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+        };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (uint32_t(block[i * 4]) << 24) | (uint32_t(block[i * 4 + 1]) << 16) |
+                   (uint32_t(block[i * 4 + 2]) << 8) | uint32_t(block[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t temp1 = hh + S1 + ch + k[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t temp2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    }
+
+    void update(const void* data, size_t len) {
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        total_len += len;
+        while (len > 0) {
+            size_t take = std::min(len, size_t(64) - buf_len);
+            std::memcpy(buf + buf_len, p, take);
+            buf_len += take;
+            p += take;
+            len -= take;
+            if (buf_len == 64) {
+                compress(buf);
+                buf_len = 0;
+            }
+        }
+    }
+
+    void update_str(const std::string& s) {
+        update(s.data(), s.size());
+        update("\0", 1);
+    }
+
+    std::string final_hex() {
+        uint64_t bit_len = total_len * 8;
+        uint8_t pad = 0x80;
+        update(&pad, 1);
+        uint8_t zero = 0;
+        while (buf_len != 56) update(&zero, 1);
+        uint8_t len_be[8];
+        for (int i = 0; i < 8; ++i) len_be[7 - i] = uint8_t(bit_len >> (i * 8));
+        update(len_be, 8);
+        static const char hex[] = "0123456789abcdef";
+        std::string out(64, '0');
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 4; ++j) {
+                uint8_t byte = uint8_t(h[i] >> ((3 - j) * 8));
+                out[(i * 4 + j) * 2] = hex[byte >> 4];
+                out[(i * 4 + j) * 2 + 1] = hex[byte & 0x0f];
+            }
+        }
+        return out;
+    }
+};
+
+void sha256_file_sample(Sha256& sha, const std::string& tag, const std::string& path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) != 0) return;
+    sha.update_str(tag);
+    sha.update_str(std::to_string((long long)st.st_size));
+    sha.update_str(std::to_string((long long)st.st_mtime));
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    constexpr off_t kSample = 1024 * 1024;
+    std::vector<uint8_t> buf(kSample);
+    auto hash_at = [&](off_t off) {
+        if (lseek(fd, off, SEEK_SET) != off) return;
+        const ssize_t n = read(fd, buf.data(), buf.size());
+        if (n > 0) sha.update(buf.data(), size_t(n));
+    };
+    const off_t sz = st.st_size;
+    if (sz > 0) {
+        hash_at(0);
+        if (sz > kSample) hash_at(sz / 2);
+        if (sz > kSample * 2) hash_at(sz - kSample);
+    }
+    close(fd);
+}
+
+void sha256_file_full(Sha256& sha, const std::string& tag, const std::string& path) {
+    if (path.empty()) return;
+    const auto text = read_file(path);
+    if (!text) return;
+    sha.update_str(tag);
+    sha.update_str(*text);
+}
+
+void sha256_dir_meta(Sha256& sha, const std::string& tag, const std::string& dir, const char* prefix_filter = nullptr) {
+    if (dir.empty()) return;
+    DIR* d = opendir(dir.c_str());
+    if (!d) return;
+    std::vector<std::string> names;
+    while (dirent* e = readdir(d)) {
+        const std::string n = e->d_name;
+        if (n == "." || n == "..") continue;
+        if (prefix_filter && n.rfind(prefix_filter, 0) != 0) continue;
+        names.push_back(n);
+    }
+    closedir(d);
+    std::sort(names.begin(), names.end());
+    sha.update_str(tag);
+    for (const auto& n : names) {
+        struct stat st{};
+        const std::string full = dir + "/" + n;
+        if (stat(full.c_str(), &st) != 0) continue;
+        sha.update_str(n);
+        sha.update_str(std::to_string((long long)st.st_size));
+        sha.update_str(std::to_string((long long)st.st_mtime));
+    }
+}
+
+std::string path_dirname(const std::string& p) {
+    size_t end = p.size();
+    while (end > 1 && p[end - 1] == '/') --end;
+    const size_t slash = p.rfind('/', end - 1);
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return p.substr(0, slash);
+}
+
+std::string path_basename(const std::string& p) {
+    size_t end = p.size();
+    while (end > 1 && p[end - 1] == '/') --end;
+    const size_t slash = p.rfind('/', end - 1);
+    if (slash == std::string::npos) return p.substr(0, end);
+    return p.substr(slash + 1, end - slash - 1);
+}
+
+std::string base_root_for(const std::string& instance_path) {
+    const std::string parent = path_dirname(instance_path);
+    if (path_basename(parent) == "instances") {
+        return path_dirname(parent) + "/rootfs-base";
+    }
+    return parent + "/rootfs-base";
+}
+
+struct ScopedFileLock {
+    int fd = -1;
+    explicit ScopedFileLock(const std::string& path) {
+        fd = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            while (flock(fd, LOCK_EX) != 0 && errno == EINTR) {}
+        }
+    }
+    ~ScopedFileLock() {
+        if (fd >= 0) {
+            (void)flock(fd, LOCK_UN);
+            close(fd);
+        }
+    }
+    ScopedFileLock(const ScopedFileLock&) = delete;
+    ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+};
 
 bool fail(std::string* error, const std::string& what) {
     if (error) *error = what;
@@ -735,6 +928,8 @@ Layout layout_for(const std::string& instance_path) {
     Layout l;
     l.instance = instance_path;
     l.work = instance_path + "/rootless";
+    l.overlay = l.work + "/overlay";
+    l.base_root = base_root_for(instance_path);
     l.rootfs = l.work + "/rootfs";
     l.store = l.work + "/tawcroot";
     l.binderfs = l.work + "/binderfs";
@@ -744,6 +939,40 @@ Layout layout_for(const std::string& instance_path) {
     l.logs = l.work + "/logs";
     l.vinefb = instance_path + "/shared/vinefb";
     return l;
+}
+
+std::string compute_base_key(const Layout& l, const PrepOptions& o) {
+    Sha256 sha;
+    sha.update_str(kStampVersion);
+    for (const char* name : {"system.img", "vendor.img", "product.img", "system_ext.img", "odm.img"}) {
+        sha256_file_sample(sha, name, l.instance + "/" + name);
+    }
+    sha.update_str(o.host_has_32bit ? "32bit=1" : "32bit=0");
+    sha256_file_full(sha, "rom-profiles", o.rom_profiles_path);
+    sha256_file_full(sha, "debug-rom-profile", l.instance + "/debug/rom-profile.json");
+    sha.update_str(is_regular_file(l.instance + "/debug/experimental_hals") ? "exp=1" : "exp=0");
+    sha256_file_sample(sha, "debug-browser", l.instance + "/debug/FossBrowser.apk");
+    sha256_dir_meta(sha, "packs-bundled", o.patch_packs_bundled_path);
+    sha256_dir_meta(sha, "packs-user", o.patch_packs_user_path);
+    sha256_dir_meta(sha, "lib-vine", o.lib_dir, "libvine_");
+    sha256_dir_meta(sha, "lib-wd", o.lib_dir, "libwaydroid_");
+    sha256_file_sample(sha, "lib-cryptfs", o.lib_dir + "/libcryptfs_hw.so");
+    return sha.final_hex();
+}
+
+void set_base_rootfs(Layout& l, const std::string& key) {
+    l.base_key = key;
+    const std::string root = l.base_root.empty() ? base_root_for(l.instance) : l.base_root;
+    l.base_root = root;
+    l.rootfs = root + "/" + key + "/rootfs";
+}
+
+std::string base_dir_for(const Layout& l) {
+    if (!l.base_key.empty()) {
+        const std::string root = l.base_root.empty() ? base_root_for(l.instance) : l.base_root;
+        return root + "/" + l.base_key;
+    }
+    return path_dirname(l.rootfs);
 }
 
 std::string props_64bit_only(const std::string& build_prop) {
@@ -828,25 +1057,18 @@ bool relativize_rootfs_symlinks(const std::string& root, const std::string& rel_
     return ok;
 }
 
-bool extract_rootfs(const Layout& l, std::string* error) {
-    const std::string stamp_path = l.work + "/rootfs.stamp";
-    const std::string stamp = image_stamp(l);
-    if (is_directory(l.rootfs) && read_file(stamp_path).value_or("") == stamp) return true;
+static bool extract_rootfs_to(const Layout& l, const std::string& dest_rootfs, const std::string& owners, std::string* error) {
     if (!is_regular_file(l.instance + "/system.img")) return fail(error, "this instance has no system.img");
-
-    unlink(stamp_path.c_str());
-    // The rootfs is rebuilt from the image, but /data is the guest's own user data
-    // and must survive a re-extract (lazy rootfs reclaim, replaced images, ...).
-    if (!remove_if_exists(l.rootfs, error) || !remove_if_exists(l.store, error)) return false;
-    if (!mkdirs_or_fail(l.rootfs, error) || !mkdirs_or_fail(l.store, error)) return false;
-    const std::string owners = l.store + "/owners";
+    if (!remove_if_exists(dest_rootfs, error)) return false;
+    unlink(owners.c_str());
+    if (!mkdirs_or_fail(dest_rootfs, error) || !mkdirs_or_fail(path_dirname(owners), error)) return false;
     char err[512];
-    if (vine_ext4_extract((l.instance + "/system.img").c_str(), l.rootfs.c_str(), owners.c_str(), err, sizeof err) != 0) {
+    if (vine_ext4_extract((l.instance + "/system.img").c_str(), dest_rootfs.c_str(), owners.c_str(), err, sizeof err) != 0) {
         return fail(error, std::string("system.img: ") + err);
     }
     if (is_regular_file(l.instance + "/vendor.img")) {
-        if (!mkdirs_or_fail(l.rootfs + "/vendor", error)) return false;
-        if (vine_ext4_extract((l.instance + "/vendor.img").c_str(), (l.rootfs + "/vendor").c_str(), owners.c_str(), err, sizeof err) != 0) {
+        if (!mkdirs_or_fail(dest_rootfs + "/vendor", error)) return false;
+        if (vine_ext4_extract((l.instance + "/vendor.img").c_str(), (dest_rootfs + "/vendor").c_str(), owners.c_str(), err, sizeof err) != 0) {
             return fail(error, std::string("vendor.img: ") + err);
         }
     }
@@ -855,7 +1077,7 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     for (const auto& part : std::vector<std::pair<const char*, const char*>>{
              {"product.img", "product"}, {"system_ext.img", "system_ext"}, {"odm.img", "odm"}}) {
         if (!is_regular_file(l.instance + "/" + part.first)) continue;
-        const std::string dest = l.rootfs + "/" + part.second;
+        const std::string dest = dest_rootfs + "/" + part.second;
         struct stat st{};
         if (lstat(dest.c_str(), &st) == 0) {
             // A system.img that already ships the tree (symlink) does not need the image.
@@ -870,9 +1092,28 @@ bool extract_rootfs(const Layout& l, std::string* error) {
             return fail(error, std::string(part.first) + ": " + err);
         }
     }
-    if (!is_regular_file(l.rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
-    if (!relativize_rootfs_symlinks(l.rootfs, "", error)) return false;
-    if (!relativize_rootfs_symlinks(l.rootfs, "system", error)) return false;
+    if (!is_regular_file(dest_rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
+    if (!relativize_rootfs_symlinks(dest_rootfs, "", error)) return false;
+    if (!relativize_rootfs_symlinks(dest_rootfs, "system", error)) return false;
+    return true;
+}
+
+bool extract_rootfs(const Layout& l, std::string* error) {
+    Layout eff = l;
+    if (eff.base_key.empty()) {
+        set_base_rootfs(eff, compute_base_key(eff, PrepOptions{}));
+    }
+    const std::string base_dir = base_dir_for(eff);
+    const std::string base_rootfs = base_dir + "/rootfs";
+    const std::string base_owners = base_dir + "/owners";
+    const std::string stamp_path = base_dir + "/extract.stamp";
+    const std::string stamp = image_stamp(eff);
+    if (!mkdirs_or_fail(eff.base_root, error)) return false;
+    ScopedFileLock lock(base_dir + ".lock");
+    if (is_directory(base_rootfs) && read_file(stamp_path).value_or("") == stamp) return true;
+    unlink(stamp_path.c_str());
+    unlink((base_dir + "/rootfs.stamp").c_str());
+    if (!extract_rootfs_to(eff, base_rootfs, base_owners, error)) return false;
     return write_file_atomic(stamp_path, stamp) || fail(error, "could not write " + stamp_path);
 }
 
@@ -1393,10 +1634,10 @@ bool sanitize_audio_effects_config(const std::string& R, std::string* error) {
     return true;
 }
 
-bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
-    const std::string& R = l.rootfs;
-
-    if (!flatten_apex_files(R, l.store + "/owners", error)) return false;
+static bool prepare_base_rootfs(const Layout& l, const PrepOptions& o,
+                                const std::string& R, const std::string& base_owners,
+                                std::string* error) {
+    if (!flatten_apex_files(R, base_owners, error)) return false;
     if (is_regular_file(l.instance + "/debug/linkerconfig")) {
         if (!generate_linkerconfig(R, error)) return false;
     }
@@ -1421,50 +1662,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
 
     if (!strip_reboot_on_failure(R, error)) return false;
 
-    if (!remove_if_exists(l.binderfs, error)) return false;
-    const std::string battery_dir = l.work + "/battery";
-    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, battery_dir, l.instance + "/shared"}) {
-        if (!mkdirs_or_fail(dir, error)) return false;
-    }
-    if (!ensure_extra_bind(l, battery_dir + ":/sys/class/power_supply", error)) return false;
     if (!mkdirs_or_fail(R + "/system/etc/selinux/perms_shadow", error)) return false;
-    precreate_app_data_subdirs(l.data);
-
-    // The previous boot's runtime state: the guest's /dev, tawcroot's
-    // per-session store files (the ownership table stays), the boot signal
-    for (const char* n : {"null", "zero", "random", "urandom", "kmsg"}) {
-        const std::string p = R + "/dev/" + n;
-        if (is_regular_file(p)) unlink(p.c_str());
-    }
-    for (const char* n : {"__properties__", "cgroup_info", ".booting", "socket", "pts", "input"}) {
-        if (!remove_if_exists(R + "/dev/" + n, error)) return false;
-    }
-    for (const char* n : {"mounts", "mounts.event", "mnt", "cgroup", "cgroup.registry", "uts", "ids"}) {
-        if (!remove_if_exists(l.store + "/" + n, error)) return false;
-    }
-    unlink((l.run + "/boot_completed").c_str());
-    // Coherent User #0 credential invariant: if locksettings.db exists from an
-    // earlier boot without matching /data/system_de/0/spblob/, LockSettingsService
-    // fails to unwrap the synthetic password and leaves User #0 RUNNING_LOCKED
-    // (hiding the launcher and crash-looping FallbackHome). Reset locksettings
-    // and keystore2 together so Android regenerates a matching unsecured key set.
-    const std::string lockdb = l.data + "/system/locksettings.db";
-    const std::string spblob = l.data + "/system_de/0/spblob";
-    if (is_regular_file(lockdb) && !is_directory(spblob)) {
-        for (const char* f : {"/system/locksettings.db",
-                              "/system/locksettings.db-journal",
-                              "/system/locksettings.db-wal",
-                              "/system/locksettings.db-shm",
-                              "/misc/keystore/persistent.sqlite",
-                              "/misc/keystore/persistent.sqlite-wal",
-                              "/misc/keystore/persistent.sqlite-shm",
-                              "/misc/keystore/persistent.sqlite-journal"}) {
-            unlink((l.data + f).c_str());
-        }
-    }
-    if (const auto prev = read_file(R + "/dev/kmsg"); prev && !prev->empty())
-        (void)write_file(l.logs + "/last_kmsg.log", *prev);
-    if (!write_file(R + "/dev/kmsg", "")) return fail(error, "could not create /dev/kmsg");
 
     // A host without AArch32 can't run the ROM's 32-bit ABIs: present it
     // as 64-bit only, like the host
@@ -1828,8 +2026,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         const RomProfile profile = load_rom_profile(o.rom_profiles_path, build_prop,
                                                     l.instance + "/debug/rom-profile.json");
-        append_disabled_services(&rc, profile.init_disable_services);
-        if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rc, 0644, error)) return false;
+        (void)product_init;
+        (void)rc;
+        (void)wprop;
         auto starts_with_c = [](const std::string& s, const char* prefix) {
             const size_t n = std::strlen(prefix);
             return s.size() >= n && s.compare(0, n, prefix) == 0;
@@ -1873,84 +2072,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             if (!replaced) out += needle + v + "\n";
             *dst = std::move(out);
         };
-        auto parse_flat_json_object = [](const std::string& text) -> std::vector<std::pair<std::string, std::string>> {
-            std::vector<std::pair<std::string, std::string>> entries;
-            size_t i = 0;
-            auto skip_ws = [&]() {
-                while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
-            };
-            auto parse_str = [&](std::string* out) -> bool {
-                if (i >= text.size() || text[i] != '"') return false;
-                ++i;
-                out->clear();
-                while (i < text.size()) {
-                    char c = text[i++];
-                    if (c == '"') return true;
-                    if (c == '\\') {
-                        if (i >= text.size()) return false;
-                        char e = text[i++];
-                        switch (e) {
-                            case '"': case '\\': case '/': out->push_back(e); break;
-                            case 'b': out->push_back('\b'); break;
-                            case 'f': out->push_back('\f'); break;
-                            case 'n': out->push_back('\n'); break;
-                            case 'r': out->push_back('\r'); break;
-                            case 't': out->push_back('\t'); break;
-                            case 'u': {
-                                if (i + 4 > text.size()) return false;
-                                uint32_t cp = 0;
-                                for (int k = 0; k < 4; ++k) {
-                                    char h = text[i++];
-                                    cp <<= 4;
-                                    if (h >= '0' && h <= '9') cp |= uint32_t(h - '0');
-                                    else if (h >= 'a' && h <= 'f') cp |= uint32_t(h - 'a' + 10);
-                                    else if (h >= 'A' && h <= 'F') cp |= uint32_t(h - 'A' + 10);
-                                    else return false;
-                                }
-                                if (cp < 0x80) {
-                                    out->push_back(char(cp));
-                                } else if (cp < 0x800) {
-                                    out->push_back(char(0xC0 | (cp >> 6)));
-                                    out->push_back(char(0x80 | (cp & 0x3F)));
-                                } else {
-                                    out->push_back(char(0xE0 | (cp >> 12)));
-                                    out->push_back(char(0x80 | ((cp >> 6) & 0x3F)));
-                                    out->push_back(char(0x80 | (cp & 0x3F)));
-                                }
-                                break;
-                            }
-                            default: return false;
-                        }
-                    } else {
-                        out->push_back(c);
-                    }
-                }
-                return false;
-            };
-            skip_ws();
-            if (i >= text.size() || text[i] != '{') return entries;
-            ++i;
-            skip_ws();
-            if (i < text.size() && text[i] == '}') return entries;
-            while (i < text.size()) {
-                std::string k, v;
-                skip_ws();
-                if (!parse_str(&k)) return {};
-                skip_ws();
-                if (i >= text.size() || text[i] != ':') return {};
-                ++i;
-                skip_ws();
-                if (!parse_str(&v)) return {};
-                entries.emplace_back(std::move(k), std::move(v));
-                skip_ws();
-                if (i >= text.size()) return {};
-                if (text[i] == '}') return entries;
-                if (text[i] != ',') return {};
-                ++i;
-            }
-            return {};
-        };
-        auto json_escape = [](const std::string& s) {
+        [[maybe_unused]] auto json_escape = [](const std::string& s) {
             std::string out;
             out.reserve(s.size() + 2);
             for (unsigned char c : s) {
@@ -1974,43 +2096,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
             return out;
         };
-        std::vector<std::pair<std::string, std::string>> profile_props_kv;
-        for (const auto& prop : profile.init_props) {
-            if (prop.empty()) continue;
-            const size_t eq = prop.find('=');
-            if (eq != std::string::npos && eq > 0) {
-                const std::string k = prop.substr(0, eq);
-                const std::string v = prop.substr(eq + 1);
-                profile_props_kv.emplace_back(k, v);
-                set_prop_line(&wprop, k, v);
-            } else {
-                wprop += prop + "\n";
-            }
-        }
-        std::vector<std::pair<std::string, std::string>> user_props_kv;
-        if (auto user_json = read_file(l.instance + "/props.json")) {
-            for (const auto& [k, v] : parse_flat_json_object(*user_json)) {
-                if (!is_valid_user_prop(k, v)) continue;
-                user_props_kv.emplace_back(k, v);
-                set_prop_line(&wprop, k, v);
-            }
-        }
-        {
-            std::string report = "{\n  \"profileName\": \"" + json_escape(profile.name) + "\",\n  \"profile\": {";
-            for (size_t idx = 0; idx < profile_props_kv.size(); ++idx) {
-                if (idx > 0) report += ",";
-                report += "\n    \"" + json_escape(profile_props_kv[idx].first) + "\": \"" + json_escape(profile_props_kv[idx].second) + "\"";
-            }
-            report += profile_props_kv.empty() ? "},\n  \"user\": {" : "\n  },\n  \"user\": {";
-            for (size_t idx = 0; idx < user_props_kv.size(); ++idx) {
-                if (idx > 0) report += ",";
-                report += "\n    \"" + json_escape(user_props_kv[idx].first) + "\": \"" + json_escape(user_props_kv[idx].second) + "\"";
-            }
-            report += user_props_kv.empty() ? "}\n}\n" : "\n  }\n}\n";
-            if (mkdirs_or_fail(l.instance + "/debug", nullptr)) {
-                (void)write_file_atomic(l.instance + "/debug/applied-props.json", report, 0644);
-            }
-        }
+        (void)is_valid_user_prop;
+        (void)set_prop_line;
         if (!apply_init_wait_strips_rootfs(R, profile, error))
             return false;
         // ROM-specific tethering binaries are patched declaratively from
@@ -2025,47 +2112,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             (void)apply_patch_packs(packs, build_prop);
         }
     }
-    if (!write_mode(R + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
-    // OEM GSIs ship an init without Waydroid's system/core patch "Import
-    // waydroid.prop last", so /vendor/waydroid.prop is never loaded: zygote
-    // aborts in libEGL ("couldn't find an OpenGL ES implementation ...") and
-    // ro.hardware.egl/gralloc/vulkan stay unset. /vendor/build.prop is read
-    // by every init; carry the same properties there between markers (prep
-    // re-runs on each launch, so replace any previous block).
-    {
-        const std::string path = R + "/vendor/build.prop";
-        const char* kBegin = "# --- anYemu waydroid.prop begin";
-        const char* kEnd = "# --- anYemu waydroid.prop end";
-        std::string out;
-        mode_t mode = 0644;
-        if (struct stat st{}; stat(path.c_str(), &st) == 0) mode = st.st_mode & 0777;
-        if (const auto old = read_file(path)) {
-            bool in_block = false;
-            size_t pos = 0;
-            while (pos < old->size()) {
-                const size_t nl = old->find('\n', pos);
-                const std::string line = old->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
-                if (line == kBegin) {
-                    in_block = true;
-                } else if (in_block) {
-                    if (line == kEnd) in_block = false;
-                } else {
-                    out += line;
-                    if (nl != std::string::npos) out += '\n';
-                }
-                if (nl == std::string::npos) break;
-                pos = nl + 1;
-            }
-        }
-        if (!out.empty() && out.back() != '\n') out += '\n';
-        out += kBegin;
-        out += '\n';
-        out += wprop;
-        out += kEnd;
-        out += '\n';
-        if (!write_file_atomic(path, out, mode) || chmod(path.c_str(), mode) != 0)
-            return fail_errno(error, "write " + path);
-    }
+    // waydroid.prop and vendor/build.prop marker block are written per-instance into overlay.
     // Waydroid's patched libhidlbase calls isHostHalAllowed() which does
     // tinyxml2 doc.LoadFile("/system/etc/hosthals.xml") and dereferences
     // FirstChildElement("hosthals") without a null check: on OEM GSIs
@@ -2321,181 +2368,9 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
         }
     }
-    if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
-                  // Android 17's libvulkan loads the ICD by module name
-                  // ("vulkan.gfxstream.so") through android_load_sphal_library.
-                  // Without a generated /linkerconfig/ld.config.txt there is no
-                  // sphal namespace and it falls back to the default namespace,
-                  // whose search paths include /vendor/lib64 but not
-                  // /vendor/lib64/hw. Keep a copy next to the hw/ module so the
-                  // name resolves either way.
-                  !copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", R + "/vendor/lib64/vulkan.gfxstream.so", 0644, error) ||
-                  !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
-        return false;
+    // GPU Vulkan/gralloc shims are copied per-instance into overlay so CPU and GPU share one base.
 
-    // A first boot has no app ops recorded, and LineageOS 20's SystemUI
-    // then crashes on getPackagesForOps() returning null. Seed one that
-    // persists: SYSTEM_ALERT_WINDOW allowed for the system package.
-    const std::string appops = l.data + "/system/appops.xml";
-    if (!path_exists(appops)) {
-        if (!mkdirs_or_fail(l.data + "/system", error)) return false;
-        if (!write_file(appops,
-                        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<app-ops v=\"1\">\n<pkg n=\"android\">\n"
-                        "<uid n=\"1000\">\n<op n=\"24\" m=\"0\" />\n</uid>\n</pkg>\n</app-ops>\n")) {
-            return fail(error, "could not write " + appops);
-        }
-    }
 
-    // Read from the tethering apex's dir, migrated from the legacy one
-    for (const char* dir : {"/misc/ethernet", "/misc/apexdata/com.android.tethering/misc/ethernet"}) {
-        const std::string d = l.data + dir;
-        if (!mkdirs_or_fail(d, error) || !write_mode(d + "/ipconfig.txt", ethernet_ipconfig(), 0644, error)) return false;
-    }
-
-    // libbinder access()es the driver before opening it.
-    //
-    // Vivo's FileDescriptorAllowlist::IsAllowed (OriginOS libandroid_runtime)
-    // admits an fd only if its /proc/self/fd path is on the stock allowlist
-    // or starts with /vendor/zygote_whitelist/. Vivo's zygote (libbinder
-    // BBinder_init) opens /dev/binder while preloading, so on a real device
-    // the device node resolves under that directory; without it
-    // forkSystemServer aborts ("Not allowlisted"). Keep a node path there
-    // and point /dev/<name> at it, so the guest-visible readlink path (which
-    // tawcroot synthesizes) satisfies the allowlist.
-    if (!mkdirs_or_fail(R + "/vendor/zygote_whitelist", error)) return false;
-    for (const char* b : {"binder", "hwbinder", "vndbinder"}) {
-        const std::string node = R + "/vendor/zygote_whitelist/" + b;
-        if (!path_exists(node) && !write_mode(node, "", 0666, error)) return false;
-        if (!symlink_over(std::string("/vendor/zygote_whitelist/") + b, R + "/dev/" + b, error)) return false;
-    }
-    // Vivo's framework looks up VivoCommonService during zygote preload, which
-    // initializes libbinder's ProcessState before fork. Stock childPostFork
-    // then marks mForked and closes the driver fd, and the forked system_server
-    // aborts in ProcessState::init ("libbinder ProcessState can not be used
-    // after fork"). Under tawcroot every fork child rebuilds its fd table via
-    // zygote's FileDescriptorTable::ReopenOrDetach, which reopens the binder
-    // device at the same fd number with a fresh connection — so the inherited
-    // ProcessState fd is already private to the child. Keep it open and don't
-    // mark it forked. Guarded: skips silently on any other libbinder build.
-    {
-        const std::string libbinder = R + "/system/lib64/libbinder.so";
-        static const unsigned char strb_forked[4] = {0x09, 0xe1, 0x03, 0x39};
-        static const unsigned char bl_close[4]    = {0xba, 0x9a, 0x00, 0x94};
-        static const unsigned char str_fd_m1[4]   = {0x09, 0x11, 0x00, 0xb9};
-        static const unsigned char nop[4]         = {0x1f, 0x20, 0x03, 0xd5};
-        static const unsigned char bl_shutdown[4] = {0x0f, 0xea, 0xff, 0x97};
-        static const unsigned char tbnz_gshut[4]  = {0xe8, 0x03, 0x00, 0x37};
-        (void)patch_at(libbinder, 0x96254, strb_forked, nop, 4);
-        /* Drop the parent's IPCThreadState TLS (created in zygote at uid 0)
-         * so the child builds a fresh one with clearCaller() = getuid()
-         * (== the post-setresuid uid) instead of inheriting mCallingUid 0
-         * into local same-process binder calls. */
-        (void)patch_at(libbinder, 0x96258, bl_close, bl_shutdown, 4);
-        (void)patch_at(libbinder, 0x96258, nop, bl_shutdown, 4);  /* already-NOP'd rootfs */
-        (void)patch_at(libbinder, 0x96264, str_fd_m1, nop, 4);
-        /* IPCThreadState::shutdown() sets gShutdown; let self() still
-         * rebuild the TLS key/state in this (forked) process. */
-        (void)patch_at(libbinder, 0x51d1c, tbnz_gshut, nop, 4);
-    }
-    // Vivo's vibration JNI natives (SetTriggerVibrateIntensity,
-    // getVibrationInfo) call android::getExtensionVibService(), which blocks
-    // forever in AServiceManager_waitForService for the vibrator AIDL HAL
-    // (android.hardware.vibrator.IVibrator/default) — absent in the matched
-    // Waydroid vendor. system_server's main thread hangs in
-    // VibratorManagerService.<init> and the Watchdog kills it ("Blocked in
-    // handler on main thread"). Replace that BL with `mov x0, #0` so the
-    // function takes its existing null-service path: it logs and returns an
-    // empty shared_ptr, which halCall null-checks and reports as a failed
-    // status. Guarded on the BL word; skips on any other libvivo_servers build.
-    {
-        static const unsigned char bl_wait[4] = {0x63, 0x2d, 0x00, 0x94};
-        static const unsigned char mov_x0_zero[4] = {0x00, 0x00, 0x80, 0xd2};
-        (void)patch_at(R + "/system/lib64/libvivo_servers.so", 0x1299c,
-                       bl_wait, mov_x0_zero, 4);
-    }
-    // OriginOS libservice-connectivity JNI_OnLoad: Vivo's added ownership /
-    // mode checks in register_com_android_server_connectivity_ClatCoordinator
-    // set a failure flag that then branches to abort() (system_server dies
-    // SIGABRT while loading the tethering JNI). Skip the abort branch.
-    // Guarded on the b.eq encoding; skips on any other build.
-    {
-        static const unsigned char b_eq_abort[4] = {0x00, 0x0a, 0x00, 0x54};
-        static const unsigned char nop[4]        = {0x1f, 0x20, 0x03, 0xd5};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so",
-                       0xb1b8, b_eq_abort, nop, 4);
-    }
-    // What first-stage init would have created; /dev/input empty for the
-    // hwcomposer's FIFOs
-    for (const char* d : {"/dev/socket", "/dev/pts", "/dev/input", "/mnt/vendor", "/mnt/product", "/run/user/1000"}) {
-        if (!mkdirs_or_fail(R + d, error)) return false;
-    }
-    // apexd-bootstrap polls for /dev/loop-control for 20s before sighing
-    // "Failed to pre-allocate loop devices" (APEXes are flattened here,
-    // 0 packages activated). A placeholder ends the wait immediately.
-    if (!path_exists(R + "/dev/loop-control") &&
-        !write_mode(R + "/dev/loop-control", "", 0600, error))
-        return false;
-
-    // netd has no netfilter (iptables) / eBPF privileges in the app sandbox.
-    // Without these it dies before registering its service, leaving
-    // system_server stuck in NetdService.get() until the watchdog kills it.
-    {
-        // libnetd_updatable_init: return 0 instead of aborting when the BPF
-        // programs pinned by bpfloader cannot be fetched (bpf(2) denied).
-        static const unsigned char ud_from[8] = {0xff, 0xc3, 0x02, 0xd1, 0xfd, 0x7b, 0x08, 0xa9};
-        static const unsigned char ud_to[8] = {0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0xb5a4,
-                       ud_from, ud_to, sizeof ud_to);
-        // netd Controllers::init(): skip the exit(1)/(2)/(3) branches when
-        // BandwidthController / RouteController / XfrmController init fails.
-        const std::string netd = R + "/system/bin/netd";
-        static const unsigned char cbnz_bw[4] = {0xc0, 0x07, 0x00, 0x35};
-        static const unsigned char cbnz_rt[4] = {0xc0, 0x06, 0x00, 0x35};
-        static const unsigned char cbnz_xf[4] = {0xe8, 0x05, 0x00, 0x35};
-        static const unsigned char nop[4] = {0x1f, 0x20, 0x03, 0xd5};
-        (void)patch_at(netd, 0x57a2c, cbnz_bw, nop, sizeof nop);
-        (void)patch_at(netd, 0x57a74, cbnz_rt, nop, sizeof nop);
-        (void)patch_at(netd, 0x57ab8, cbnz_xf, nop, sizeof nop);
-        // netd RouteController::sendNetlinkRequest: return 0 instead of -errno (-ENOTCONN)
-        // so ConnectivityService networkAdd/RemoveUidRangesParcel succeeds without CAP_NET_ADMIN.
-        static const unsigned char neg_w21_w0[4] = {0xf5, 0x03, 0x00, 0x4b};
-        static const unsigned char mov_w21_0[4]  = {0xf5, 0x03, 0x1f, 0x2a};
-        (void)patch_at(netd, 0x64bd0, neg_w21_w0, mov_w21_0, sizeof mov_w21_0);
-        // libnetd_resolv DnsProxyListener: skip abort() if DnsBpfHelper::init fails.
-        static const unsigned char cbnz_dns[4] = {0x60, 0x04, 0x00, 0x35};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_resolv.so", 0x1a1cdc,
-                       cbnz_dns, nop, sizeof nop);
-        // libservice-connectivity ClatCoordinator JNI_OnLoad: skip abort() on /sys/fs/bpf check.
-        static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
-                       beq_clat, nop, sizeof nop);
-        // libnetworkstats.so: bypass BpfMap::abortOnMismatch() on stub BPF maps.
-        const std::string netstats = R + "/apex/com.android.tethering/lib64/libnetworkstats.so";
-        static const unsigned char sub_sp_160[4] = {0xff, 0x83, 0x05, 0xd1};
-        static const unsigned char ret_insn[4]   = {0xc0, 0x03, 0x5f, 0xd6};
-        for (off_t off : {off_t(0x1d3dc), off_t(0x1d74c), off_t(0x2504c),
-                          off_t(0x25284), off_t(0x2ed3c)}) {
-            (void)patch_at(netstats, off, sub_sp_160, ret_insn, sizeof ret_insn);
-        }
-        // libandroid_net_connectivity_com_android_net_module_util_jni.so:
-        // skip KeySize/ValueSize checks and F_OFD_SETLK on stub BPF memfds.
-        const std::string bpfjni = R + "/apex/com.android.tethering/lib64/libandroid_net_connectivity_com_android_net_module_util_jni.so";
-        static const unsigned char bne_key[4] = {0x21, 0x0a, 0x00, 0x54};
-        static const unsigned char bne_val[4] = {0xa1, 0x05, 0x00, 0x54};
-        static const unsigned char bl_fcntl[4] = {0xe1, 0x0a, 0x00, 0x94};
-        static const unsigned char mov_w0_0[4] = {0x00, 0x00, 0x80, 0x52};
-        (void)patch_at(bpfjni, 0x4a08, bne_key, nop, sizeof nop);
-        (void)patch_at(bpfjni, 0x4aa4, bne_val, nop, sizeof nop);
-        (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
-        // ColorOS 17 and OneUI 9.5 tethering APEX patches are declarative
-        // manifests in strategies/patch-packs/*.json (applied above).
-    }
-    // Minimal WebView guest browser (FOSS Browser, de.baumann.browser) for OEM
-    // GSIs that ship without Chrome. Fetched in CI by
-    // scripts/rootless/fetch-browser.sh (see docs/browser.md).
-    // Installed into app/ rather than priv-app/ because WebView browsing needs
-    // no privileged permissions and avoids ro.control_privapp_permissions=enforce
-    // boot aborts on Android 16/17.
     {
         std::vector<std::string> candidates = {
             l.instance + "/debug/FossBrowser.apk",
@@ -2535,7 +2410,343 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // waste space alongside the /data/app/ install). Accepts either a single
     // <name>.apk file or a subfolder <name>/ containing split *.apk files.
     // See docs/factory-apps.md.
+    return true;
+}
+
+static bool splice_waydroid_prop_into_build_prop(const std::string& base_build_prop,
+                                                 const std::string& dst_build_prop,
+                                                 const std::string& wprop,
+                                                 std::string* error) {
+    const char* kBegin = "# --- anYemu waydroid.prop begin";
+    const char* kEnd = "# --- anYemu waydroid.prop end";
+    std::string out;
+    mode_t mode = 0644;
+    if (struct stat st{}; stat(base_build_prop.c_str(), &st) == 0) mode = st.st_mode & 0777;
+    if (const auto old = read_file(base_build_prop)) {
+        bool in_block = false;
+        size_t pos = 0;
+        while (pos < old->size()) {
+            const size_t nl = old->find('\n', pos);
+            const std::string line = old->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            if (line == kBegin) {
+                in_block = true;
+            } else if (in_block) {
+                if (line == kEnd) in_block = false;
+            } else {
+                out += line;
+                if (nl != std::string::npos) out += '\n';
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+    }
+    if (!out.empty() && out.back() != '\n') out += '\n';
+    out += kBegin;
+    out += '\n';
+    out += wprop;
+    out += kEnd;
+    out += '\n';
+    if (!mkdirs_or_fail(path_dirname(dst_build_prop), error)) return false;
+    if (!write_file_atomic(dst_build_prop, out, mode) || chmod(dst_build_prop.c_str(), mode) != 0)
+        return fail_errno(error, "write " + dst_build_prop);
+    return true;
+}
+
+static bool prepare_instance_overlay(const Layout& l, const PrepOptions& o,
+                                     const std::string& base_rootfs,
+                                     const std::string& base_owners,
+                                     const std::string& base_key,
+                                     std::string* error) {
+    // Migration: the old per-instance extracted rootfs is rebuildable and
+    // replaced by the shared base + overlay. Leave l.data untouched.
+    const std::string legacy_rootfs = l.work + "/rootfs";
+    if (is_directory(legacy_rootfs)) (void)remove_if_exists(legacy_rootfs, nullptr);
+
+    // Per tawcroot's overlay contract, a rebuilt base requires starting with
+    // an empty overlay and a fresh store (seeded with the base's owners table).
+    const std::string inst_stamp = l.work + "/rootfs.stamp";
+    const bool need_fresh_overlay = !is_directory(l.overlay) ||
+                                    read_file(inst_stamp).value_or("") != base_key;
+    if (need_fresh_overlay) {
+        if (!remove_if_exists(l.overlay, error) || !remove_if_exists(l.store, error)) return false;
+        if (!mkdirs_or_fail(l.overlay, error) || !mkdirs_or_fail(l.store, error)) return false;
+        if (is_regular_file(base_owners)) {
+            if (!copy_mode(base_owners, l.store + "/owners", 0644, error)) return false;
+        }
+        if (!write_file_atomic(inst_stamp, base_key))
+            return fail(error, "could not write " + inst_stamp);
+    }
+
+    if (!remove_if_exists(l.binderfs, error)) return false;
+    const std::string battery_dir = l.work + "/battery";
+    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, battery_dir, l.instance + "/shared"}) {
+        if (!mkdirs_or_fail(dir, error)) return false;
+    }
+    if (!ensure_extra_bind(l, battery_dir + ":/sys/class/power_supply", error)) return false;
+    precreate_app_data_subdirs(l.data);
+
+    // Clear previous boot's runtime state inside the instance overlay and store.
+    for (const char* n : {"null", "zero", "random", "urandom", "kmsg"}) {
+        const std::string p = l.overlay + "/dev/" + n;
+        if (is_regular_file(p)) unlink(p.c_str());
+    }
+    for (const char* n : {"__properties__", "cgroup_info", ".booting", "socket", "pts", "input"}) {
+        if (!remove_if_exists(l.overlay + "/dev/" + n, error)) return false;
+    }
+    for (const char* n : {"mounts", "mounts.event", "mnt", "cgroup", "cgroup.registry", "uts", "ids"}) {
+        if (!remove_if_exists(l.store + "/" + n, error)) return false;
+    }
+    unlink((l.run + "/boot_completed").c_str());
+
+    // Coherent User #0 credential invariant: reset locksettings.db and keystore2 together.
+    const std::string lockdb = l.data + "/system/locksettings.db";
+    const std::string spblob = l.data + "/system_de/0/spblob";
+    if (is_regular_file(lockdb) && !is_directory(spblob)) {
+        for (const char* f : {"/system/locksettings.db",
+                              "/system/locksettings.db-journal",
+                              "/system/locksettings.db-wal",
+                              "/system/locksettings.db-shm",
+                              "/misc/keystore/persistent.sqlite",
+                              "/misc/keystore/persistent.sqlite-wal",
+                              "/misc/keystore/persistent.sqlite-shm",
+                              "/misc/keystore/persistent.sqlite-journal"}) {
+            unlink((l.data + f).c_str());
+        }
+    }
+
+    if (const auto prev = read_file(l.overlay + "/dev/kmsg"); prev && !prev->empty())
+        (void)write_file(l.logs + "/last_kmsg.log", *prev);
+    if (!mkdirs_or_fail(l.overlay + "/dev", error)) return false;
+    if (!write_file(l.overlay + "/dev/kmsg", "")) return fail(error, "could not create /dev/kmsg");
+    if (!path_exists(l.overlay + "/dev/loop-control") &&
+        !write_mode(l.overlay + "/dev/loop-control", "", 0600, error))
+        return false;
+
+    // Per-instance init rc & props into overlay (never modifying the shared base).
+    const std::string hal_service = o.lib_dir + "/libvine_hal_service.so";
+    const bool modern_vendor = is_regular_file(base_rootfs + "/vendor/lib64/hw/android.hardware.audio@7.1-impl.so");
+    const bool own_audio_hal = is_regular_file(hal_service) &&
+                               (modern_vendor || (!o.host_has_32bit &&
+                                is_elf32(base_rootfs + "/vendor/bin/hw/android.hardware.audio.service")));
+
+    struct stat product_st{};
+    const std::string product_init_rel =
+        (lstat((base_rootfs + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode))
+            ? "/product/etc/init"
+            : "/system/product/etc/init";
+
+    std::string build_prop;
+    for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
+        if (auto t = read_file(base_rootfs + f)) build_prop += *t;
+    }
+    const RomProfile profile = load_rom_profile(o.rom_profiles_path, build_prop,
+                                                l.instance + "/debug/rom-profile.json");
+
+    std::string rc = rootless_rc(own_audio_hal, o.gpu, o.ram_mb, modern_vendor);
+    append_disabled_services(&rc, profile.init_disable_services);
+    const std::string overlay_product_init = l.overlay + product_init_rel;
+    if (!mkdirs_or_fail(overlay_product_init, error) ||
+        !write_mode(overlay_product_init + "/vine-rootless.rc", rc, 0644, error))
+        return false;
+
+    std::string wprop = waydroid_prop(o.dpi, o.gpu);
+    auto set_prop_line = [](std::string* text, const std::string& key, const std::string& value) {
+        const std::string prefix = key + "=";
+        std::string out;
+        bool replaced = false;
+        size_t pos = 0;
+        while (pos < text->size()) {
+            const size_t nl = text->find('\n', pos);
+            const std::string line = text->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+            if (line.compare(0, prefix.size(), prefix) == 0) {
+                if (!replaced) {
+                    out += prefix + value + "\n";
+                    replaced = true;
+                }
+            } else {
+                out += line + "\n";
+            }
+            if (nl == std::string::npos) break;
+            pos = nl + 1;
+        }
+        if (!replaced) out += prefix + value + "\n";
+        *text = std::move(out);
+    };
+    auto is_valid_user_prop = [](const std::string& k, const std::string& v) {
+        if (k.empty()) return false;
+        for (unsigned char c : k) {
+            if (c <= 0x20 || c == 0x7F || c == '=') return false;
+        }
+        for (unsigned char c : v) {
+            if (c == '\r' || c == '\n' || c == '\0') return false;
+        }
+        return true;
+    };
+    auto json_escape = [](const std::string& s) {
+        std::string out;
+        out.reserve(s.size());
+        for (char c : s) {
+            switch (c) {
+                case '\\': out += "\\\\"; break;
+                case '"': out += "\\\""; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default: out += c; break;
+            }
+        }
+        return out;
+    };
+
+    auto parse_flat_json_object = [](const std::string& text) -> std::vector<std::pair<std::string, std::string>> {
+            std::vector<std::pair<std::string, std::string>> entries;
+            size_t i = 0;
+            auto skip_ws = [&]() {
+                while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            };
+            auto parse_str = [&](std::string* out) -> bool {
+                if (i >= text.size() || text[i] != '"') return false;
+                ++i;
+                out->clear();
+                while (i < text.size()) {
+                    char c = text[i++];
+                    if (c == '"') return true;
+                    if (c == '\\') {
+                        if (i >= text.size()) return false;
+                        char e = text[i++];
+                        switch (e) {
+                            case '"': case '\\': case '/': out->push_back(e); break;
+                            case 'b': out->push_back('\b'); break;
+                            case 'f': out->push_back('\f'); break;
+                            case 'n': out->push_back('\n'); break;
+                            case 'r': out->push_back('\r'); break;
+                            case 't': out->push_back('\t'); break;
+                            case 'u': {
+                                if (i + 4 > text.size()) return false;
+                                uint32_t cp = 0;
+                                for (int k = 0; k < 4; ++k) {
+                                    char h = text[i++];
+                                    cp <<= 4;
+                                    if (h >= '0' && h <= '9') cp |= uint32_t(h - '0');
+                                    else if (h >= 'a' && h <= 'f') cp |= uint32_t(h - 'a' + 10);
+                                    else if (h >= 'A' && h <= 'F') cp |= uint32_t(h - 'A' + 10);
+                                    else return false;
+                                }
+                                if (cp < 0x80) {
+                                    out->push_back(char(cp));
+                                } else if (cp < 0x800) {
+                                    out->push_back(char(0xC0 | (cp >> 6)));
+                                    out->push_back(char(0x80 | (cp & 0x3F)));
+                                } else {
+                                    out->push_back(char(0xE0 | (cp >> 12)));
+                                    out->push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                                    out->push_back(char(0x80 | (cp & 0x3F)));
+                                }
+                                break;
+                            }
+                            default: return false;
+                        }
+                    } else {
+                        out->push_back(c);
+                    }
+                }
+                return false;
+            };
+            skip_ws();
+            if (i >= text.size() || text[i] != '{') return entries;
+            ++i;
+            skip_ws();
+            if (i < text.size() && text[i] == '}') return entries;
+            while (i < text.size()) {
+                std::string k, v;
+                skip_ws();
+                if (!parse_str(&k)) return {};
+                skip_ws();
+                if (i >= text.size() || text[i] != ':') return {};
+                ++i;
+                skip_ws();
+                if (!parse_str(&v)) return {};
+                entries.emplace_back(std::move(k), std::move(v));
+                skip_ws();
+                if (i >= text.size()) return {};
+                if (text[i] == '}') return entries;
+                if (text[i] != ',') return {};
+                ++i;
+            }
+            return {};
+        };
+
+    std::vector<std::pair<std::string, std::string>> profile_props_kv;
+    for (const auto& prop : profile.init_props) {
+        if (prop.empty()) continue;
+        const size_t eq = prop.find('=');
+        if (eq != std::string::npos && eq > 0) {
+            const std::string k = prop.substr(0, eq);
+            const std::string v = prop.substr(eq + 1);
+            profile_props_kv.emplace_back(k, v);
+            set_prop_line(&wprop, k, v);
+        } else {
+            wprop += prop + "\n";
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> user_props_kv;
+    if (auto user_json = read_file(l.instance + "/props.json")) {
+        for (const auto& [k, v] : parse_flat_json_object(*user_json)) {
+            if (!is_valid_user_prop(k, v)) continue;
+            user_props_kv.emplace_back(k, v);
+            set_prop_line(&wprop, k, v);
+        }
+    }
     {
+        std::string report = "{\n  \"profileName\": \"" + json_escape(profile.name) + "\",\n  \"profile\": {";
+        for (size_t idx = 0; idx < profile_props_kv.size(); ++idx) {
+            if (idx > 0) report += ",";
+            report += "\n    \"" + json_escape(profile_props_kv[idx].first) + "\": \"" + json_escape(profile_props_kv[idx].second) + "\"";
+        }
+        report += profile_props_kv.empty() ? "},\n  \"user\": {" : "\n  },\n  \"user\": {";
+        for (size_t idx = 0; idx < user_props_kv.size(); ++idx) {
+            if (idx > 0) report += ",";
+            report += "\n    \"" + json_escape(user_props_kv[idx].first) + "\": \"" + json_escape(user_props_kv[idx].second) + "\"";
+        }
+        report += user_props_kv.empty() ? "}\n}\n" : "\n  }\n}\n";
+        if (mkdirs_or_fail(l.instance + "/debug", nullptr)) {
+            (void)write_file_atomic(l.instance + "/debug/applied-props.json", report, 0644);
+        }
+    }
+
+    if (!mkdirs_or_fail(l.overlay + "/vendor", error)) return false;
+    if (!write_mode(l.overlay + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
+    if (!splice_waydroid_prop_into_build_prop(base_rootfs + "/vendor/build.prop",
+                                              l.overlay + "/vendor/build.prop",
+                                              wprop, error))
+        return false;
+
+    if (o.gpu) {
+        const std::string overlay_hw = l.overlay + "/vendor/lib64/hw";
+        if (!mkdirs_or_fail(overlay_hw, error)) return false;
+        if (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", overlay_hw + "/vulkan.gfxstream.so", 0644, error) ||
+            !copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", l.overlay + "/vendor/lib64/vulkan.gfxstream.so", 0644, error) ||
+            !copy_mode(o.lib_dir + "/libvine_gralloc.so", overlay_hw + "/gralloc.vine.so", 0644, error))
+            return false;
+    }
+
+    // Seed appops.xml so SystemUI doesn't crash on first boot.
+    const std::string appops = l.data + "/system/appops.xml";
+    if (!path_exists(appops)) {
+        if (!mkdirs_or_fail(l.data + "/system", error)) return false;
+        if (!write_file(appops,
+                        "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n<app-ops v=\"1\">\n<pkg n=\"android\">\n"
+                        "<uid n=\"1000\">\n<op n=\"24\" m=\"0\" />\n</uid>\n</pkg>\n</app-ops>\n")) {
+            return fail(error, "could not write " + appops);
+        }
+    }
+
+    for (const char* dir : {"/misc/apexdata/com.android.tethering", "/misc/net"}) {
+        const std::string d = l.data + dir;
+        if (!mkdirs_or_fail(d, error)) return false;
+    }
+
+        {
         auto has_apk_ext = [](const std::string& n) {
             return n.size() >= 5 && n.compare(n.size() - 4, 4, ".apk") == 0;
         };
@@ -2556,7 +2767,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         };
 
         // Clean up legacy /system/app/VineFactory_* copies left by older prep runs.
-        const std::string sys_app_dir = R + "/system/app";
+        const std::string sys_app_dir = base_rootfs + "/system/app";
         if (DIR* sd = opendir(sys_app_dir.c_str())) {
             std::vector<std::string> legacy;
             while (dirent* e = readdir(sd)) {
@@ -2683,4 +2894,27 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     return mkdirs_or_fail(l.run + "/pulse", error);
 }
 
+bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
+    Layout eff = l;
+    const std::string key = eff.base_key.empty() ? compute_base_key(eff, o) : eff.base_key;
+    set_base_rootfs(eff, key);
+    const std::string base_dir = base_dir_for(eff);
+    const std::string base_rootfs = base_dir + "/rootfs";
+    const std::string base_owners = base_dir + "/owners";
+    const std::string base_stamp = base_dir + "/rootfs.stamp";
+
+    if (!mkdirs_or_fail(eff.base_root, error)) return false;
+    {
+        ScopedFileLock lock(base_dir + ".lock");
+        if (!is_directory(base_rootfs) || read_file(base_stamp).value_or("") != key) {
+            unlink(base_stamp.c_str());
+            unlink((base_dir + "/extract.stamp").c_str());
+            if (!extract_rootfs_to(eff, base_rootfs, base_owners, error)) return false;
+            if (!prepare_base_rootfs(eff, o, base_rootfs, base_owners, error)) return false;
+            if (!write_file_atomic(base_stamp, key))
+                return fail(error, "could not write " + base_stamp);
+        }
+    }
+    return prepare_instance_overlay(eff, o, base_rootfs, base_owners, key, error);
+}
 } // namespace vine::rootless
