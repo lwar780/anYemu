@@ -635,10 +635,17 @@ bool VineCameraClient::list_cameras(std::vector<CameraInfo>& out_cameras,
 }
 
 bool VineCameraClient::open_camera(const std::string& camera_id, std::string* err) {
-    std::string resp;
-    return transact(VINE_SUBSYS_CAMERA, VINE_CAM_OPEN,
-                    camera_id.data(), static_cast<uint32_t>(camera_id.size()),
-                    resp, nullptr, 0, nullptr, err);
+    const auto open_once = [&] {
+        std::string resp;
+        return transact(VINE_SUBSYS_CAMERA, VINE_CAM_OPEN,
+                        camera_id.data(), static_cast<uint32_t>(camera_id.size()),
+                        resp, nullptr, 0, nullptr, err);
+    };
+    if (open_once()) return true;
+    // The host daemon may have restarted since the last request. Opening is the
+    // first step of a session, so repeating it on a new connection is safe.
+    if (is_connected() || !connect(err)) return false;
+    return open_once();
 }
 
 bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* out_actual,

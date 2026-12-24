@@ -1266,10 +1266,13 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
             req_cfg.width = primary->width > 0 ? primary->width : 1280;
             req_cfg.height = primary->height > 0 ? primary->height : 720;
             req_cfg.format = hal_fmt_to_bridge_name(primary->format);
-            req_cfg.fps = 30;
-            if (ctx->info.fps_ranges.size() >= 2) {
-                req_cfg.fps = ctx->info.fps_ranges[1];
+            // Fastest advertised rate up to 30; the first range is often the slowest.
+            req_cfg.fps = 0;
+            for (size_t r = 1; r < ctx->info.fps_ranges.size(); r += 2) {
+                const int32_t top = ctx->info.fps_ranges[r];
+                if (top <= 30 && top > req_cfg.fps) req_cfg.fps = top;
             }
+            if (req_cfg.fps == 0) req_cfg.fps = 30;
 
             vine::camera::StreamConfig actual_cfg;
             std::string cfg_err;

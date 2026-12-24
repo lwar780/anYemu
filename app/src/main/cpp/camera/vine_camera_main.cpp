@@ -68,6 +68,7 @@
 #include <thread>
 #include <vector>
 
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -1259,29 +1260,20 @@ struct CameraBridge {
             return map_camera_status(sst, "ACameraDevice_createCaptureSession", out_err);
         }
 
+        // The session is usable as soon as create returns. onReady only fires when
+        // a running session goes idle, so waiting for it here just times out.
         bool lost = false;
-        bool ready = false;
         {
-            std::unique_lock<std::mutex> lk(mu);
-            cv.wait_for(lk, std::chrono::seconds(3), [this] {
-                return session_ready || device_disconnected || device_error != 0;
-            });
+            std::lock_guard<std::mutex> lk(mu);
             if (device_disconnected || device_error != 0) {
                 note_camera_lost_locked();
                 lost = true;
-            } else {
-                ready = session_ready;
             }
         }
         if (lost) {
             int32_t code = 0;
             handle_lost_camera(out_err, code);
             return code != 0 ? code : -ENODEV;
-        }
-        if (!ready) {
-            out_err = "capture session not ready";
-            close_stream();
-            return -ETIMEDOUT;
         }
 
         {
@@ -1714,7 +1706,25 @@ void print_usage(const char* prog) {
 
 }  // namespace
 
+// cameraserver calls back into this process (session state, image buffers).
+// Apps get binder threads from the runtime; a plain executable has to start
+// them, or no callback ever arrives and no frame is delivered.
+static void start_binder_threads() {
+    void* lib = dlopen("libbinder_ndk.so", RTLD_NOW);
+    auto set_max = lib ? reinterpret_cast<bool (*)(uint32_t)>(
+                             dlsym(lib, "ABinderProcess_setThreadPoolMaxThreadCount")) : nullptr;
+    auto start = lib ? reinterpret_cast<void (*)()>(
+                           dlsym(lib, "ABinderProcess_startThreadPool")) : nullptr;
+    if (!start) {
+        LOGE("no binder thread pool: camera frames will not arrive");
+        return;
+    }
+    if (set_max) set_max(4);
+    start();
+}
+
 int main(int argc, char** argv) {
+    start_binder_threads();
     const char* sock_path = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--socket") == 0 && i + 1 < argc) {

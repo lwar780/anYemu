@@ -1,0 +1,30 @@
+{
+  "tag": "golden-oneui95-215",
+  "build": "build-215",
+  "title": "Golden: One UI 9.5 (build 215)",
+  "sha256": "1066849631881f1f25d723e931de46d413cbebd276a963560aa585464989b039",
+  "notes": [
+    "One UI 9.5 golden build. Same APK as build-215 (commit 886e5c0), tested on a Xiaomi 15 with `tools/golden_gate.sh`.",
+    "",
+    "SHA-256: `1066849631881f1f25d723e931de46d413cbebd276a963560aa585464989b039`",
+    "",
+    "**Passed on device**",
+    "- Boots to the launcher; no process crashed and system_server never restarted during a 5-minute soak",
+    "- Sound plays and audioserver stays up",
+    "- Settings, My Files, Chrome, Phone and Contacts open",
+    "- Location from the phone reaches the guest",
+    "",
+    "**Fixed since build-209**",
+    "- system_server crash loop: the location bridge added its providers too early in boot",
+    "- No sound: Samsung's audio_effects_sec.xml was missing",
+    "- Wrong screen density, \"writable dex file\" crashes for installed apps",
+    "- Cameras are now detected (2 of 2)",
+    "",
+    "**Not working or not verified**",
+    "- Camera capture has not been verified. The camera bridge is off unless `debug/experimental_hals` exists in the instance folder",
+    "- Google Play services, Bluetooth and Qualcomm location are disabled because they crash",
+    "- The image has no Samsung Camera, Gallery, Weather or Galaxy Store",
+    "- Tested on an existing One UI instance, not on a fresh import",
+    "- OriginOS 16 does not reach its home screen; ColorOS 17 was not retested on this build"
+  ]
+}
