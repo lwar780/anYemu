@@ -245,18 +245,23 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384)
     # Copied into the guest as vendor.vine.sensors-service: AIDL
     # android.hardware.sensors.ISensors/default reading host
-    # /run/user/1000/sensors.json.
+    # /run/user/1000/sensors.json. Links without ignore-all: libbinder_ndk
+    # symbols the NDK stubs lack are looked up with dlsym.
     add_executable(vine_sensors_hal
         sensors_hal/sensors_hal_main.cpp
-        sensors_hal/sensors_json_parser.cpp)
+        sensors_hal/sensor_engine.cpp
+        sensors_hal/sensors_json_parser.cpp
+        power_hal/aidl_gen/android/hardware/common/NativeHandle.cpp
+        power_hal/aidl_gen/android/hardware/common/fmq/GrantorDescriptor.cpp)
     target_include_directories(vine_sensors_hal PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
         ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen
         ${CMAKE_CURRENT_SOURCE_DIR}/sensors_hal)
     target_compile_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30)
-    target_link_libraries(vine_sensors_hal PRIVATE binder_ndk log)
+    target_link_libraries(vine_sensors_hal PRIVATE binder_ndk log dl)
     target_link_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30
-        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384)
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables vine_host_bridge)

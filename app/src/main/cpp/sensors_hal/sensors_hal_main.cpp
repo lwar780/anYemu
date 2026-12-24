@@ -1,49 +1,53 @@
 /*
- * sensors_hal_main.cpp — Guest-side AIDL sensors HAL skeleton for anYemu.
+ * sensors_hal_main.cpp — Guest-side AIDL sensors HAL for anYemu.
  *
- * Registers android.hardware.sensors.ISensors/default with servicemanager
- * using binder_ndk (same zero-aidl-gen pattern as vine_camera_provider and
- * vine_apex_service). Reads host sensor snapshots from
- * /run/user/1000/sensors.json (overridable via VINE_SENSORS_JSON).
+ * Registers android.hardware.sensors.ISensors/default (v2) with servicemanager
+ * using binder_ndk, and turns the host sensor snapshots in
+ * /run/user/1000/sensors.json (VINE_SENSORS_JSON) into events on the event FMQ
+ * that SensorService passes to initialize().
  *
- * Implemented subset:
- *   ISensors (v2):
- *     - activate(sensorHandle, enabled) — tracks per-sensor enable mask
- *     - batch(sensorHandle, samplingPeriodNs, maxReportLatencyNs)
- *     - flush(sensorHandle)
- *     - getSensorsList() — builds SensorInfo list dynamically from
- *       sensors.json for accelerometer, gyroscope, magnetic_field, light,
- *       and proximity
- *     - initialize(eventQueueDesc, wakeLockDesc, callback) — stores callback
- *     - INTERFACE_VERSION (2) / INTERFACE_HASH
- *     - dump() — prints live snapshot & active sensor state
+ *   sensors_json_parser  snapshot file written by HostHardwareBridge.kt
+ *   sensor_engine        which events are due (rates, on-change, flush)
+ *   fmq_ring             shared-memory queue, compatible with libfmq
+ *   sensor_layout.h      Event layout
+ *
+ * The host writes a snapshot once per second. Continuous sensors repeat the
+ * latest one at the requested rate (sample and hold), so motion between two
+ * snapshots is not visible to the guest.
+ *
+ * Not supported: direct channels, data injection, dynamic sensors (none exist,
+ * so the callback is never invoked) and a kernel wake lock for wake-up events:
+ * the guest has no access to /sys/power/wake_lock.
  *
  * CLI diagnostic mode:
  *   vendor.vine.sensors-service --dump [path]
- *
- * Remaining gaps (documented explicitly):
- *   1. Writing SensorEvent frames into the Android FMQ EventMessageQueue ring
- *      buffer (requires libfmq or exact AOSP MQDescriptor/grantor layout
- *      verification on the target Android 16/17 guest).
- *   2. Wiring ISensorsCallback::onDynamicSensorsConnected / wake-lock posting
- *      on the wake-lock FMQ.
- *   3. Replacing/disabling Waydroid's HIDL android.hardware.sensors@1.0-service
- *      when validated on a live guest (`dumpsys sensorservice`).
  */
+#include "fmq_ring.h"
+#include "sensor_engine.h"
+#include "sensor_layout.h"
 #include "sensors_json_parser.h"
 
+#include <aidl/android/hardware/common/fmq/MQDescriptor.h>
+#include <aidl/android/hardware/common/fmq/SynchronizedReadWrite.h>
+#include <android/binder_auto_utils.h>
 #include <android/binder_ibinder.h>
-#include <android/binder_manager.h>
 #include <android/binder_parcel.h>
-#include <android/binder_process.h>
+#include <android/binder_parcel_utils.h>
 #include <android/log.h>
 
+#include <dlfcn.h>
+#include <sys/stat.h>
+#include <time.h>
+
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
-#include <unordered_map>
+#include <thread>
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vine_sensors_hal", __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "vine_sensors_hal", __VA_ARGS__)
@@ -51,96 +55,269 @@
 
 namespace {
 
+using vine::sensors::EventFrame;
+using vine::sensors::FmqRing;
+using vine::sensors::QueueDescriptor;
+using vine::sensors::SensorsSnapshot;
+using vine::sensors::SensorTraits;
+// The payload type is only a compile-time tag; both queues parcel identically.
+using MQDescriptor = ::aidl::android::hardware::common::fmq::MQDescriptor<
+    int32_t, ::aidl::android::hardware::common::fmq::SynchronizedReadWrite>;
+
 constexpr const char* kSensorsDescriptor = "android.hardware.sensors.ISensors";
 constexpr const char* kSensorsInstance = "android.hardware.sensors.ISensors/default";
 constexpr const char* kDefaultSensorsJson = "/run/user/1000/sensors.json";
 constexpr int32_t kInterfaceVersion = 2;
+// hardware/interfaces/sensors/aidl/aidl_api/android.hardware.sensors/2/.hash
+constexpr const char* kInterfaceHash = "8cdc9f2ea08fd57e6c60a600fea28a51a2ff12f9";
 
-// Standard AIDL ISensors transaction codes (FirstCallTransaction = 1).
+// The file changes once per second; checking its mtime more often keeps the
+// added latency below that.
+constexpr int64_t kFilePollNs = 250'000'000;
+constexpr int64_t kQueueFullRetryNs = 20'000'000;
+constexpr auto kStartupWait = std::chrono::seconds(5);
+
+// ISensors.aidl declaration order.
 enum : transaction_code_t {
-    TX_ACTIVATE = 1,
-    TX_BATCH = 2,
-    TX_CONFIG_DIRECT_REPORT = 3,
-    TX_FLUSH = 4,
-    TX_GET_SENSORS_LIST = 5,
-    TX_INITIALIZE = 6,
-    TX_INJECT_SENSOR_DATA = 7,
-    TX_REGISTER_DIRECT_CHANNEL = 8,
-    TX_SET_OPERATION_MODE = 9,
-    TX_UNREGISTER_DIRECT_CHANNEL = 10,
-    TX_GET_INTERFACE_VERSION = 0x00fffffe,
-    TX_GET_INTERFACE_HASH = 0x00fffffd,
+    TX_ACTIVATE = FIRST_CALL_TRANSACTION,
+    TX_BATCH,
+    TX_CONFIG_DIRECT_REPORT,
+    TX_FLUSH,
+    TX_GET_SENSORS_LIST,
+    TX_INITIALIZE,
+    TX_INJECT_SENSOR_DATA,
+    TX_REGISTER_DIRECT_CHANNEL,
+    TX_SET_OPERATION_MODE,
+    TX_UNREGISTER_DIRECT_CHANNEL,
+    TX_GET_INTERFACE_VERSION = FIRST_CALL_TRANSACTION + 16777214,
+    TX_GET_INTERFACE_HASH = FIRST_CALL_TRANSACTION + 16777213,
 };
 
-struct SensorState {
-    std::string json_path = kDefaultSensorsJson;
-    std::mutex mu;
-    std::unordered_map<int32_t, bool> active;
-    std::unordered_map<int32_t, int64_t> sampling_period_ns;
-    int32_t operation_mode = 0;
-    AIBinder* callback = nullptr;
+// Exported by the guest's libbinder_ndk.so but missing from the NDK stubs.
+struct PlatformBinder {
+    binder_exception_t (*add_service)(AIBinder*, const char*) = nullptr;
+    void (*mark_vintf_stability)(AIBinder*) = nullptr;
+    bool (*set_max_threads)(uint32_t) = nullptr;
+    void (*start_thread_pool)() = nullptr;
+    void (*join_thread_pool)() = nullptr;
+
+    bool load() {
+        return resolve(add_service, "AServiceManager_addService") &&
+               resolve(mark_vintf_stability, "AIBinder_markVintfStability") &&
+               resolve(set_max_threads, "ABinderProcess_setThreadPoolMaxThreadCount") &&
+               resolve(start_thread_pool, "ABinderProcess_startThreadPool") &&
+               resolve(join_thread_pool, "ABinderProcess_joinThreadPool");
+    }
+
+private:
+    template <typename Fn>
+    static bool resolve(Fn& fn, const char* name) {
+        fn = reinterpret_cast<Fn>(dlsym(RTLD_DEFAULT, name));
+        if (!fn) LOGE("libbinder_ndk has no %s", name);
+        return fn != nullptr;
+    }
 };
 
-const char* sensor_type_as_string(int32_t type) {
-    switch (type) {
-        case vine::sensors::kSensorTypeAccelerometer:
-            return "android.sensor.accelerometer";
-        case vine::sensors::kSensorTypeMagneticField:
-            return "android.sensor.magnetic_field";
-        case vine::sensors::kSensorTypeGyroscope:
-            return "android.sensor.gyroscope";
-        case vine::sensors::kSensorTypeLight:
-            return "android.sensor.light";
-        case vine::sensors::kSensorTypeProximity:
-            return "android.sensor.proximity";
-        default:
-            return "";
-    }
+int64_t boottime_ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_BOOTTIME, &ts);
+    return ts.tv_sec * 1'000'000'000LL + ts.tv_nsec;
 }
 
-void sensor_ranges(int32_t type, float& max_range, float& resolution, float& power, int32_t& min_delay) {
-    switch (type) {
-        case vine::sensors::kSensorTypeAccelerometer:
-            max_range = 78.4532f;
-            resolution = 0.0012f;
-            power = 0.25f;
-            min_delay = 10000;
-            return;
-        case vine::sensors::kSensorTypeGyroscope:
-            max_range = 34.9066f;
-            resolution = 0.001f;
-            power = 0.5f;
-            min_delay = 10000;
-            return;
-        case vine::sensors::kSensorTypeMagneticField:
-            max_range = 4912.0f;
-            resolution = 0.15f;
-            power = 0.5f;
-            min_delay = 20000;
-            return;
-        case vine::sensors::kSensorTypeLight:
-            max_range = 40000.0f;
-            resolution = 1.0f;
-            power = 0.1f;
-            min_delay = 0;
-            return;
-        case vine::sensors::kSensorTypeProximity:
-            max_range = 5.0f;
-            resolution = 1.0f;
-            power = 0.1f;
-            min_delay = 0;
-            return;
-        default:
-            max_range = 1.0f;
-            resolution = 1.0f;
-            power = 0.0f;
-            min_delay = 0;
-            return;
+class SensorsHal {
+public:
+    explicit SensorsHal(std::string json_path) : json_path_(std::move(json_path)) {}
+
+    const std::string& json_path() const { return json_path_; }
+
+    void start() { std::thread([this] { run(); }).detach(); }
+
+    // SensorService reads the list once at startup, so give the host bridge a
+    // moment to publish its first snapshot.
+    void wait_for_sensors() const {
+        const auto give_up = std::chrono::steady_clock::now() + kStartupWait;
+        while (std::chrono::steady_clock::now() < give_up) {
+            SensorsSnapshot snap;
+            if (vine::sensors::read_sensors_json_file(json_path_, snap)) {
+                if (!snap.available) break;
+                for (const auto& s : snap.sensors) {
+                    if (s.present) return;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        LOGW("no host sensors in %s", json_path_.c_str());
     }
+
+    std::vector<vine::sensors::SensorSample> list_sensors() {
+        SensorsSnapshot snap;
+        const bool ok = vine::sensors::read_sensors_json_file(json_path_, snap);
+        std::lock_guard<std::mutex> lock(mu_);
+        if (ok) {
+            std::vector<vine::sensors::SensorSample> listed;
+            for (auto& s : snap.sensors) {
+                if (s.present && vine::sensors::sensor_traits(s.type)) {
+                    listed.push_back(std::move(s));
+                }
+            }
+            listed_ = std::move(listed);
+            engine_.set_sensors(listed_);
+        }
+        return listed_;
+    }
+
+    bool activate(int32_t handle, bool enabled) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool ok = engine_.activate(handle, enabled, boottime_ns());
+        cv_.notify_one();
+        return ok;
+    }
+
+    bool batch(int32_t handle, int64_t period_ns) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool ok = engine_.batch(handle, period_ns);
+        cv_.notify_one();
+        return ok;
+    }
+
+    bool flush(int32_t handle) {
+        std::lock_guard<std::mutex> lock(mu_);
+        const bool ok = engine_.flush(handle);
+        cv_.notify_one();
+        return ok;
+    }
+
+    // Also used when system_server restarts: sensors stop, old queues go away.
+    bool initialize(const QueueDescriptor& events, const QueueDescriptor& wake_locks,
+                    ndk::SpAIBinder callback) {
+        std::lock_guard<std::mutex> lock(mu_);
+        engine_.reset();
+        events_.unmap();
+        wake_locks_.unmap();
+        callback_ = std::move(callback);
+        unacked_wake_events_ = 0;
+        written_ = 0;
+        refused_ = 0;
+
+        std::string error;
+        if (!callback_.get()) {
+            LOGE("initialize: null callback");
+            return false;
+        }
+        if (!events_.map(events, error)) {
+            LOGE("initialize: event queue: %s", error.c_str());
+            return false;
+        }
+        if (!wake_locks_.map(wake_locks, error)) {
+            LOGE("initialize: wake lock queue: %s", error.c_str());
+            events_.unmap();
+            return false;
+        }
+        LOGI("initialize: event queue holds %zu events, wake lock queue %zu entries",
+             events_.capacity(), wake_locks_.capacity());
+        return true;
+    }
+
+    void dump(int fd) {
+        std::lock_guard<std::mutex> lock(mu_);
+        dprintf(fd, "vine_sensors_hal json=%s queue=%zu unread=%zu written=%llu refused=%llu "
+                    "unacked_wake=%lld\n",
+                json_path_.c_str(), events_.capacity(), events_.available_to_read(),
+                static_cast<unsigned long long>(written_),
+                static_cast<unsigned long long>(refused_),
+                static_cast<long long>(unacked_wake_events_));
+        for (const auto& [handle, s] : engine_.states()) {
+            dprintf(fd, "  handle=%d type=%s active=%d period_ns=%lld last_ts=%lld acc=%d values=",
+                    handle, s.traits->type_string, s.active ? 1 : 0,
+                    static_cast<long long>(s.period_ns),
+                    static_cast<long long>(s.last_timestamp_ns), s.sample.accuracy);
+            for (float v : s.sample.values) dprintf(fd, "%.6g ", v);
+            dprintf(fd, "\n");
+        }
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mu_);
+        int64_t next_poll = 0;
+        for (;;) {
+            if (!events_.mapped() || !engine_.any_active()) {
+                cv_.wait(lock);
+                continue;
+            }
+            int64_t now = boottime_ns();
+            if (now >= next_poll) {
+                read_if_changed(now);
+                next_poll = now + kFilePollNs;
+            }
+            drain_wake_locks();
+
+            const uint64_t before = written_;
+            const bool all_queued =
+                engine_.collect(now, [this](const EventFrame& f, bool wake_up) {
+                    if (!events_.write(f)) {
+                        if (refused_++ == 0) LOGW("event queue full, reader stalled");
+                        return false;
+                    }
+                    ++written_;
+                    if (wake_up) ++unacked_wake_events_;
+                    return true;
+                });
+            if (written_ != before) events_.wake(vine::sensors::kEventQueueReadAndProcess);
+
+            now = boottime_ns();
+            const int64_t due = all_queued ? engine_.next_deadline(now) : now + kQueueFullRetryNs;
+            const int64_t wait_ns = std::min(due, next_poll) - now;
+            if (wait_ns > 0) cv_.wait_for(lock, std::chrono::nanoseconds(wait_ns));
+        }
+    }
+
+    void read_if_changed(int64_t now) {
+        struct stat st{};
+        if (stat(json_path_.c_str(), &st) != 0) return;
+        if (st.st_ino == file_ino_ && st.st_mtim.tv_sec == file_mtime_.tv_sec &&
+            st.st_mtim.tv_nsec == file_mtime_.tv_nsec) {
+            return;
+        }
+        SensorsSnapshot snap;
+        if (!vine::sensors::read_sensors_json_file(json_path_, snap)) return;
+        file_ino_ = st.st_ino;
+        file_mtime_ = st.st_mtim;
+        engine_.update(snap, now);
+    }
+
+    // SensorService acknowledges wake-up events here. The count is only
+    // informational, but the queue must be emptied or its writes start failing.
+    void drain_wake_locks() {
+        int32_t handled = 0;
+        while (wake_locks_.read(handled)) {
+            unacked_wake_events_ = std::max<int64_t>(0, unacked_wake_events_ - handled);
+        }
+    }
+
+    const std::string json_path_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    vine::sensors::SensorEngine engine_;
+    std::vector<vine::sensors::SensorSample> listed_;
+    FmqRing<EventFrame> events_;
+    FmqRing<int32_t> wake_locks_;
+    ndk::SpAIBinder callback_;
+    int64_t unacked_wake_events_ = 0;
+    uint64_t written_ = 0;
+    uint64_t refused_ = 0;
+    ino_t file_ino_ = 0;
+    timespec file_mtime_{};
+};
+
+binder_status_t reply_status(AParcel* out, binder_exception_t exception) {
+    ndk::ScopedAStatus status(exception == EX_NONE ? AStatus_newOk()
+                                                   : AStatus_fromExceptionCode(exception));
+    return AParcel_writeStatusHeader(out, status.get());
 }
 
-void write_no_exception(AParcel* out) {
-    AParcel_writeInt32(out, 0);
+binder_status_t reply_known_handle(AParcel* out, bool ok) {
+    return reply_status(out, ok ? EX_NONE : EX_ILLEGAL_ARGUMENT);
 }
 
 void write_string(AParcel* out, const std::string& s) {
@@ -148,11 +325,7 @@ void write_string(AParcel* out, const std::string& s) {
 }
 
 void write_sensor_info(AParcel* out, const vine::sensors::SensorSample& s) {
-    float max_range = 0.0f;
-    float resolution = 0.0f;
-    float power = 0.0f;
-    int32_t min_delay = 0;
-    sensor_ranges(s.type, max_range, resolution, power, min_delay);
+    const SensorTraits& t = *vine::sensors::sensor_traits(s.type);
 
     // AIDL android.hardware.sensors.SensorInfo parcelable layout.
     AParcel_writeInt32(out, 1);  // non-null parcelable marker
@@ -164,16 +337,16 @@ void write_sensor_info(AParcel* out, const vine::sensors::SensorSample& s) {
     write_string(out, "anYemu");
     AParcel_writeInt32(out, 1);  // version
     AParcel_writeInt32(out, s.type);
-    write_string(out, sensor_type_as_string(s.type));
-    AParcel_writeFloat(out, max_range);
-    AParcel_writeFloat(out, resolution);
-    AParcel_writeFloat(out, power);
-    AParcel_writeInt32(out, min_delay);
-    AParcel_writeInt32(out, 0);        // fifoReservedEventCount
-    AParcel_writeInt32(out, 0);        // fifoMaxEventCount
-    write_string(out, "");             // requiredPermission
-    AParcel_writeInt32(out, 1000000);  // maxDelay (us)
-    AParcel_writeInt32(out, s.type == vine::sensors::kSensorTypeProximity ? 1 : 0);  // flags (WAKE_UP for prox)
+    write_string(out, t.type_string);
+    AParcel_writeFloat(out, t.max_range);
+    AParcel_writeFloat(out, t.resolution);
+    AParcel_writeFloat(out, t.power_ma);
+    AParcel_writeInt32(out, t.min_delay_us);
+    AParcel_writeInt32(out, 0);  // fifoReservedEventCount
+    AParcel_writeInt32(out, 0);  // fifoMaxEventCount
+    write_string(out, "");       // requiredPermission
+    AParcel_writeInt32(out, t.max_delay_us);
+    AParcel_writeInt32(out, t.flags);
 
     int32_t end_pos = AParcel_getDataPosition(out);
     AParcel_setDataPosition(out, size_pos);
@@ -181,126 +354,99 @@ void write_sensor_info(AParcel* out, const vine::sensors::SensorSample& s) {
     AParcel_setDataPosition(out, end_pos);
 }
 
+QueueDescriptor borrow(const MQDescriptor& d) {
+    QueueDescriptor q;
+    q.quantum = d.quantum;
+    for (const auto& g : d.grantors) q.grantors.push_back({g.fdIndex, g.offset, g.extent});
+    for (const auto& fd : d.handle.fds) q.fds.push_back(fd.get());
+    return q;
+}
+
+binder_status_t on_initialize(SensorsHal& hal, const AParcel* in, AParcel* out) {
+    MQDescriptor events;
+    MQDescriptor wake_locks;
+    ndk::SpAIBinder callback;
+    binder_status_t st = ndk::AParcel_readData(in, &events);
+    if (st == STATUS_OK) st = ndk::AParcel_readData(in, &wake_locks);
+    if (st == STATUS_OK) st = AParcel_readStrongBinder(in, callback.getR());
+    if (st != STATUS_OK) {
+        LOGE("initialize: cannot read arguments: %d", st);
+        return st;
+    }
+    return reply_known_handle(
+        out, hal.initialize(borrow(events), borrow(wake_locks), std::move(callback)));
+}
+
 void* on_create(void* args) {
     return args;
 }
 
 void on_destroy(void* /*userData*/) {
-    // State is owned by main().
+    // The HAL object is owned by main().
 }
 
 binder_status_t on_transact(AIBinder* binder, transaction_code_t code,
                             const AParcel* in, AParcel* out) {
-    auto* st = static_cast<SensorState*>(AIBinder_getUserData(binder));
-    if (!st) return STATUS_UNEXPECTED_NULL;
+    auto* hal = static_cast<SensorsHal*>(AIBinder_getUserData(binder));
+    if (!hal) return STATUS_UNEXPECTED_NULL;
 
+    binder_status_t st = STATUS_OK;
+    int32_t handle = 0;
     switch (code) {
         case TX_ACTIVATE: {
-            int32_t handle = 0;
             bool enabled = false;
-            AParcel_readInt32(in, &handle);
-            AParcel_readBool(in, &enabled);
-            {
-                std::lock_guard<std::mutex> lock(st->mu);
-                st->active[handle] = enabled;
-            }
+            if ((st = AParcel_readInt32(in, &handle)) != STATUS_OK) return st;
+            if ((st = AParcel_readBool(in, &enabled)) != STATUS_OK) return st;
             LOGI("activate(handle=%d, enabled=%d)", handle, enabled ? 1 : 0);
-            write_no_exception(out);
-            return STATUS_OK;
+            return reply_known_handle(out, hal->activate(handle, enabled));
         }
         case TX_BATCH: {
-            int32_t handle = 0;
             int64_t period_ns = 0;
-            int64_t latency_ns = 0;
-            AParcel_readInt32(in, &handle);
-            AParcel_readInt64(in, &period_ns);
-            AParcel_readInt64(in, &latency_ns);
-            {
-                std::lock_guard<std::mutex> lock(st->mu);
-                st->sampling_period_ns[handle] = period_ns;
-            }
-            write_no_exception(out);
-            return STATUS_OK;
+            if ((st = AParcel_readInt32(in, &handle)) != STATUS_OK) return st;
+            if ((st = AParcel_readInt64(in, &period_ns)) != STATUS_OK) return st;
+            // maxReportLatencyNs is irrelevant: the advertised FIFO size is 0.
+            return reply_known_handle(out, hal->batch(handle, period_ns));
         }
         case TX_FLUSH: {
-            int32_t handle = 0;
-            AParcel_readInt32(in, &handle);
-            LOGI("flush(handle=%d)", handle);
-            write_no_exception(out);
-            return STATUS_OK;
+            if ((st = AParcel_readInt32(in, &handle)) != STATUS_OK) return st;
+            return reply_known_handle(out, hal->flush(handle));
         }
         case TX_GET_SENSORS_LIST: {
-            vine::sensors::SensorsSnapshot snap;
-            vine::sensors::read_sensors_json_file(st->json_path, snap);
-            write_no_exception(out);
-            int32_t count = 0;
-            for (const auto& s : snap.sensors) {
-                if (s.present && s.type > 0) ++count;
-            }
-            AParcel_writeInt32(out, count);
-            for (const auto& s : snap.sensors) {
-                if (s.present && s.type > 0) write_sensor_info(out, s);
-            }
+            const auto sensors = hal->list_sensors();
+            reply_status(out, EX_NONE);
+            AParcel_writeInt32(out, static_cast<int32_t>(sensors.size()));
+            for (const auto& s : sensors) write_sensor_info(out, s);
             return STATUS_OK;
         }
-        case TX_INITIALIZE: {
-            // Event/wake-lock FMQ ring-buffer bridge is a documented follow-up gap.
-            // Accept initialization cleanly so SensorService does not retry-loop.
-            LOGW("initialize() accepted (FMQ event delivery pending libfmq integration)");
-            write_no_exception(out);
-            return STATUS_OK;
-        }
+        case TX_INITIALIZE:
+            return on_initialize(*hal, in, out);
         case TX_SET_OPERATION_MODE: {
             int32_t mode = 0;
-            AParcel_readInt32(in, &mode);
-            {
-                std::lock_guard<std::mutex> lock(st->mu);
-                st->operation_mode = mode;
-            }
-            write_no_exception(out);
-            return STATUS_OK;
+            if ((st = AParcel_readInt32(in, &mode)) != STATUS_OK) return st;
+            // NORMAL only; no sensor advertises DATA_INJECTION.
+            return reply_status(out, mode == 0 ? EX_NONE : EX_UNSUPPORTED_OPERATION);
         }
         case TX_CONFIG_DIRECT_REPORT:
         case TX_REGISTER_DIRECT_CHANNEL:
         case TX_UNREGISTER_DIRECT_CHANNEL:
-        case TX_INJECT_SENSOR_DATA: {
-            write_no_exception(out);
-            if (code == TX_CONFIG_DIRECT_REPORT || code == TX_REGISTER_DIRECT_CHANNEL) {
-                AParcel_writeInt32(out, -1);  // unsupported direct channel
-            }
+        case TX_INJECT_SENSOR_DATA:
+            return reply_status(out, EX_UNSUPPORTED_OPERATION);
+        case TX_GET_INTERFACE_VERSION:
+            reply_status(out, EX_NONE);
+            return AParcel_writeInt32(out, kInterfaceVersion);
+        case TX_GET_INTERFACE_HASH:
+            reply_status(out, EX_NONE);
+            write_string(out, kInterfaceHash);
             return STATUS_OK;
-        }
-        case TX_GET_INTERFACE_VERSION: {
-            write_no_exception(out);
-            AParcel_writeInt32(out, kInterfaceVersion);
-            return STATUS_OK;
-        }
-        case TX_GET_INTERFACE_HASH: {
-            write_no_exception(out);
-            write_string(out, "c4734d7091f972f8f8f7c9e64e2e9a4f8b92a1e0");
-            return STATUS_OK;
-        }
         default:
             return STATUS_UNKNOWN_TRANSACTION;
     }
 }
 
 binder_status_t on_dump(AIBinder* binder, int fd, const char** /*args*/, uint32_t /*numArgs*/) {
-    auto* st = static_cast<SensorState*>(AIBinder_getUserData(binder));
-    if (!st) return STATUS_UNEXPECTED_NULL;
-    vine::sensors::SensorsSnapshot snap;
-    bool ok = vine::sensors::read_sensors_json_file(st->json_path, snap);
-    dprintf(fd, "vine_sensors_hal json=%s loaded=%d available=%d count=%zu\n",
-            st->json_path.c_str(), ok ? 1 : 0, snap.available ? 1 : 0, snap.sensors.size());
-    std::lock_guard<std::mutex> lock(st->mu);
-    for (const auto& s : snap.sensors) {
-        bool en = false;
-        auto it = st->active.find(s.handle);
-        if (it != st->active.end()) en = it->second;
-        dprintf(fd, "  handle=%d type=%d key=%s present=%d active=%d values=%zu acc=%d\n",
-                s.handle, s.type, s.key.c_str(), s.present ? 1 : 0, en ? 1 : 0,
-                s.values.size(), s.accuracy);
-    }
+    auto* hal = static_cast<SensorsHal*>(AIBinder_getUserData(binder));
+    if (!hal) return STATUS_UNEXPECTED_NULL;
+    hal->dump(fd);
     return STATUS_OK;
 }
 
@@ -337,8 +483,10 @@ int main(int argc, char** argv) {
         return dump_file_stdout(json_path);
     }
 
-    SensorState state;
-    state.json_path = json_path;
+    PlatformBinder platform;
+    if (!platform.load()) return 1;
+
+    SensorsHal hal(json_path);
 
     AIBinder_Class* cls = AIBinder_Class_define(kSensorsDescriptor, on_create, on_destroy, on_transact);
     if (!cls) {
@@ -347,22 +495,25 @@ int main(int argc, char** argv) {
     }
     AIBinder_Class_setOnDump(cls, on_dump);
 
-    AIBinder* binder = AIBinder_new(cls, &state);
+    AIBinder* binder = AIBinder_new(cls, &hal);
     if (!binder) {
         LOGE("AIBinder_new failed");
         return 1;
     }
+    platform.mark_vintf_stability(binder);  // ISensors is @VintfStability
 
-    binder_exception_t ex = AServiceManager_addService(binder, kSensorsInstance);
+    hal.wait_for_sensors();
+    hal.start();
+
+    binder_exception_t ex = platform.add_service(binder, kSensorsInstance);
     if (ex != EX_NONE) {
         LOGE("AServiceManager_addService(%s) failed: %d", kSensorsInstance, static_cast<int>(ex));
-        AIBinder_decStrong(binder);
         return 1;
     }
 
-    LOGI("Registered %s (json=%s)", kSensorsInstance, state.json_path.c_str());
-    ABinderProcess_setThreadPoolMaxThreadCount(2);
-    ABinderProcess_startThreadPool();
-    ABinderProcess_joinThreadPool();
+    LOGI("Registered %s (json=%s)", kSensorsInstance, hal.json_path().c_str());
+    platform.set_max_threads(2);
+    platform.start_thread_pool();
+    platform.join_thread_pool();
     return 0;
 }
