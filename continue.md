@@ -160,3 +160,23 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
   old helper, restart helper WITHOUT --libdir (so installed libs incl. new libvine_kumquat are used), start
   ColorOS ram_mb=4096 boot_timeout=1800; expect boot_completed=1 to persist; verify SystemUI/launcher and
   live wallpaper; then OneUI per notes/oneui95-bringup.md.
+
+## MILESTONE (15:18 IST, build-148 + local tawcroot hot-swap 691bd73)
+- ColorOS 17 reached boot_completed=1 and a real UI: dumpsys window shows
+  mFocusedApp=com.google.android.setupwizard/.SetupWizardActivity and
+  mCurrentFocus=QsCenterModeSelectDialog, bootanim stopped, no system_server crash/watchdog.
+- Root cause of the Athena SQLiteCantOpen / exsystemservice crash: NOT just missing dirs. Android 17 app
+  data isolation calls unshare(CLONE_NEWNS) per app process and mounts tmpfs over /data/user, /data/user_de
+  and /data/data with only that app's data bound back. tawcroot kept "one view" for every process in the
+  init session, so those mounts leaked into the global session table (confirmed via work/tawcroot/mounts
+  entries: tmpfs at data/user, data/user_de, data/data + per-app binds) and hid every other app's data
+  from system_server after the first few apps started. Fix 691bd73 in tawcroot/src/namespace.c: only the
+  root init process itself keeps the old one-view behavior; every other unshare(CLONE_NEWNS) creates a
+  private mount table (tawcroot_mounts_unshare). Verified after restart: mntns/ has ~36 private tables and
+  the global mounts table has zero leaked tmpfs/per-app entries.
+- Kept precreate_app_data_subdirs (a4a75fa) as belt-and-braces; it is harmless.
+- Getting to boot_completed earlier on build-148 also included: GPU YV12 reject libs (gpu-libs-30e9a2c6dceb),
+  bpf batch ENOENT revert, boot_monitor mode reset, patch packs, tawcroot writev/netlink/bpf/xfrm fixes,
+  composer 2.4 disable + hwcomposer threadpool patch. Build-149 CI is building 691bd73.
+- Next: verify UI on screen (user was on Slack during check), fine-tune smoothness (GMS/SetupWizard crashes,
+  SystemUI restarts), then OneUI 9.5 box per notes/oneui95-bringup.md.
