@@ -14,8 +14,8 @@ long tawcroot_netemu_setup(void);
  * fd. TAWC_ENOSYS for every other socket. */
 long tawcroot_netemu_socket(long domain, long type, long proto);
 
-/* bind/connect/sendto/sendmsg/recvfrom/recvmsg/read/write/getsockname/
- * getpeername/getsockopt on a netlink stub (and bind to the fake
+/* bind/connect/sendto/sendmsg/recvfrom/recvmsg/read/write/writev/
+ * getsockname/getpeername/getsockopt on a netlink stub (and bind to the fake
  * address), else TAWC_ENOSYS. */
 long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc);
 
@@ -25,3 +25,4 @@ long tawcroot_netemu_ioctl(int fd, unsigned cmd, long arg);
 /* Lazy handlers (trapped from setup on). */
 long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc);
 long tawcroot_netemu_read(const tawcroot_syscall_args *a, ucontext_t *uc);
+long tawcroot_netemu_writev(const tawcroot_syscall_args *a, ucontext_t *uc);

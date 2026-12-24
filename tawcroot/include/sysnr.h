@@ -11,6 +11,8 @@
 #if defined(__aarch64__)
 # define TAWC_SYS_read           63
 # define TAWC_SYS_write          64
+# define TAWC_SYS_readv          65
+# define TAWC_SYS_writev         66
 # define TAWC_SYS_close          57
 # define TAWC_SYS_getpid        172
 # define TAWC_SYS_waitid         95
@@ -152,6 +154,8 @@
 # define TAWC_SYS_waitid        247
 # define TAWC_SYS_read            0
 # define TAWC_SYS_write           1
+# define TAWC_SYS_readv          19
+# define TAWC_SYS_writev         20
 # define TAWC_SYS_close           3
 # define TAWC_SYS_getpid         39
 # define TAWC_SYS_clone          56

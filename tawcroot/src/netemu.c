@@ -864,6 +864,12 @@ long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc)
 		iov[0].base = (uint64_t)a->b;
 		iov[0].len = (uint64_t)a->c;
 		return nl_write(a->a, port, iov, 1);
+	case TAWC_SYS_writev:
+		/* netd sends rtnetlink requests via writev() on netlink stubs. */
+		if (a->c < 0) return TAWC_EINVAL;
+		n = gather(iov, (uint64_t)a->b, (uint64_t)a->c);
+		if (n < 0) return n;
+		return nl_write(a->a, port, iov, (int)n);
 	case TAWC_SYS_sendmsg:
 		if (!a->b || tawc_copy_from_guest(&mh, sizeof mh, (const void *)(uintptr_t)a->b) < 0)
 			return TAWC_EFAULT;
@@ -898,6 +904,14 @@ long tawcroot_netemu_read(const tawcroot_syscall_args *a, ucontext_t *uc)
 	if (r != TAWC_ENOSYS) return r;
 	if ((r = tawcroot_wait_fd((int)a->a, 1 /*POLLIN*/, uc))) return r;
 	return TAWC_RAW(TAWC_SYS_read, a->a, a->b, a->c, 0, 0, 0);
+}
+
+long tawcroot_netemu_writev(const tawcroot_syscall_args *a, ucontext_t *uc)
+{
+	/* Intercept rtnetlink writev() on netlink stubs; pass other fds through. */
+	long r = tawcroot_netemu_call(a, uc);
+	if (r != TAWC_ENOSYS) return r;
+	return TAWC_RAW(TAWC_SYS_writev, a->a, a->b, a->c, 0, 0, 0);
 }
 
 long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc)
@@ -1246,6 +1260,7 @@ long tawcroot_netemu_setup(void)
 		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_write, 0)) < 0) return e;
 		ns->session |= TAWC_NS_CG_WRITE_TRAP;
 	}
+	if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_writev, 0)) < 0) return e;
 	if (!(ns->session & TAWC_NS_RECV_TRAP)) {
 		if ((e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvfrom, 0)) < 0 ||
 		    (e = tawcroot_install_fd_floor_filter(TAWC_SYS_recvmsg, 0)) < 0 ||
