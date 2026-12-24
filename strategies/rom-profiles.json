@@ -248,7 +248,9 @@
           "keymint"
         ],
         "props": [
-          "ro.apex.updatable=false"
+          "ro.apex.updatable=false",
+          "dalvik.vm.heapsize=512m",
+          "ro.casefolding.adjusted=1"
         ]
       },
       "display": {
@@ -263,7 +265,11 @@
           "bpf.progs_loaded",
           "odsign.key.done",
           "odsign.verification.done",
-          "keystore.module_hash.sent"
+          "keystore.module_hash.sent",
+          "ro.casefolding.adjusted",
+          "kcmdline.loaded",
+          "arm64.memtag.bootctl_loaded",
+          "init.svc.kcmdlinemodprobe"
         ],
         "keyguard_dismiss_attempts": 6,
         "keyguard_dismiss_interval_ms": 3000
@@ -276,7 +282,17 @@
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
-        "com.android.phone"
+        "com.android.phone",
+        "com.samsung.android.lool",
+        "com.samsung.android.kgclient",
+        "com.samsung.android.knox.sc",
+        "com.sec.enterprise.knox.cloudmdm.smdms",
+        "com.samsung.android.spay",
+        "com.samsung.android.spayfw",
+        "com.samsung.android.samsungpass",
+        "com.samsung.android.samsungpassautofill",
+        "com.samsung.android.mdm",
+        "com.samsung.android.voc"
       ],
       "notes": "Samsung One UI 9.5 (m3q Android 17): wants wm density 480 and 1080x2340 logical size.",
       "init_strip_waits": [
@@ -284,10 +300,16 @@
         "bpf.progs_loaded",
         "odsign.key.done",
         "odsign.verification.done",
-        "keystore.module_hash.sent"
+        "keystore.module_hash.sent",
+        "ro.casefolding.adjusted",
+        "kcmdline.loaded",
+        "arm64.memtag.bootctl_loaded",
+        "init.svc.kcmdlinemodprobe"
       ],
       "init_props": [
-        "ro.apex.updatable=false"
+        "ro.apex.updatable=false",
+        "dalvik.vm.heapsize=512m",
+        "ro.casefolding.adjusted=1"
       ]
     },
     "originos": {

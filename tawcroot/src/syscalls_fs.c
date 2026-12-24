@@ -1268,7 +1268,15 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		      * WebView APK on /my_product) and odm/oem. */
 		     (memcmp(p, "/my_", 4) == 0) ||
 		     (memcmp(p, "/odm/", 5) == 0) ||
-		     (memcmp(p, "/oem/", 5) == 0))))
+		     (memcmp(p, "/oem/", 5) == 0) ||
+		     /* Samsung/OneUI partitions and *_dlkm modules. */
+		     (memcmp(p, "/prism/", 7) == 0) ||
+		     (memcmp(p, "/optics/", 8) == 0) ||
+		     (memcmp(p, "/omr/", 5) == 0) ||
+		     (memcmp(p, "/efs/", 5) == 0) ||
+		     (memcmp(p, "/vendor_dlkm/", 13) == 0) ||
+		     (memcmp(p, "/odm_dlkm/", 10) == 0) ||
+		     (memcmp(p, "/system_dlkm/", 13) == 0))))
 			return TAWC_EROFS;
 	}
 	/* W_OK probes declare write intent: the kernel answers EROFS for
