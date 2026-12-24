@@ -22,6 +22,7 @@ object SensorDemand {
     const val MIN_PERIOD_US = 20_000
     const val MAX_PERIOD_US = 1_000_000
     const val LEGACY_FALLBACK_PERIOD_US = 200_000
+    const val DEFAULT_MAX_AGE_NS = 10_000_000_000L
 
     data class Demand(
         val timestampNs: Long,
@@ -31,6 +32,7 @@ object SensorDemand {
     data class RegistrationPlan(
         val shmModeActive: Boolean,
         val periodsUs: Map<Int, Int>,
+        val instanceShmModes: List<Boolean> = emptyList(),
     )
 
     fun parse(text: String): Demand? {
@@ -64,6 +66,28 @@ object SensorDemand {
         return runCatching { parse(file.readText(Charsets.UTF_8)) }.getOrNull()
     }
 
+    fun clearFile(runDir: File): Boolean {
+        val file = File(runDir, FILE_NAME)
+        if (!file.exists()) return false
+        return runCatching { file.delete() }.getOrDefault(false)
+    }
+
+    /**
+     * Returns true if [demand]'s CLOCK_BOOTTIME heartbeat is within [maxAgeNs] of [nowBootNs]
+     * and not in the future (which would indicate a previous boot or corrupt timestamp).
+     */
+    fun isFresh(
+        demand: Demand,
+        nowBootNs: Long,
+        maxAgeNs: Long = DEFAULT_MAX_AGE_NS,
+    ): Boolean {
+        if (demand.timestampNs <= 0L) return false
+        val ageNs = nowBootNs - demand.timestampNs
+        return ageNs in 0L..maxAgeNs
+    }
+
+    fun usesShmMode(demand: Demand?): Boolean = demand != null
+
     fun normalizePeriodUs(
         periodUs: Int,
         minPeriodUs: Int = MIN_PERIOD_US,
@@ -80,19 +104,28 @@ object SensorDemand {
      *   When no guest app is listening, returns an empty map so all listeners are released.
      * - If mixed (some updated, some legacy), ensures every tracked sensor is at least
      *   registered at [legacyPeriodUs] and upgrades any demanded sensor to its faster rate.
+     * - If [nowBootNs] is provided, any demand whose heartbeat is expired or from another boot
+     *   is ignored for sensor registration (treated as zero active listeners, NOT as legacy).
      */
     fun resolveRegistration(
         demands: List<Demand?>,
         trackedTypes: IntArray,
         legacyPeriodUs: Int = LEGACY_FALLBACK_PERIOD_US,
+        nowBootNs: Long? = null,
+        maxAgeNs: Long = DEFAULT_MAX_AGE_NS,
     ): RegistrationPlan {
         if (demands.isEmpty()) {
-            return RegistrationPlan(shmModeActive = false, periodsUs = emptyMap())
+            return RegistrationPlan(
+                shmModeActive = false,
+                periodsUs = emptyMap(),
+                instanceShmModes = emptyList(),
+            )
         }
 
         val trackedSet = trackedTypes.toHashSet()
         val anyValidDemand = demands.any { it != null }
         val anyLegacyInstance = demands.any { it == null }
+        val instanceShmModes = demands.map { usesShmMode(it) }
 
         val merged = LinkedHashMap<Int, Int>()
         if (anyLegacyInstance) {
@@ -102,6 +135,7 @@ object SensorDemand {
         }
         for (demand in demands) {
             if (demand == null) continue
+            if (nowBootNs != null && !isFresh(demand, nowBootNs, maxAgeNs)) continue
             for ((type, periodUs) in demand.activePeriodsUs) {
                 if (!trackedSet.contains(type)) continue
                 val normalized = normalizePeriodUs(periodUs)
@@ -113,6 +147,7 @@ object SensorDemand {
         return RegistrationPlan(
             shmModeActive = anyValidDemand,
             periodsUs = merged,
+            instanceShmModes = instanceShmModes,
         )
     }
 

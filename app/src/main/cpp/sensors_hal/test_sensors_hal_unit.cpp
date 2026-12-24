@@ -316,6 +316,15 @@ void test_rotation_vector_and_vec4() {
            e.value.vec4.z == 0.3f && e.value.vec4.w == 0.9f);
 }
 
+void fill_shm_checksums(ShmHeader* hdr, ShmSlot* slots, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        slots[i].checksum = compute_slot_checksum(slots[i]);
+        slots[i].reserved = 0;
+    }
+    hdr->checksum = compute_header_checksum(*hdr, slots, count);
+    hdr->reserved = 0;
+}
+
 void test_shm_decode_and_mmap() {
     uint8_t buf[kShmTotalSize]{};
     auto* hdr = reinterpret_cast<ShmHeader*>(buf);
@@ -349,6 +358,8 @@ void test_shm_decode_and_mmap() {
     slots[1].values[3] = 0.707f;
     slots[1].sample_seq = 1;
 
+    fill_shm_checksums(hdr, slots, kShmSlotCount);
+
     SensorsSnapshot snap;
     uint32_t seq = 0;
     assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
@@ -363,6 +374,36 @@ void test_shm_decode_and_mmap() {
     hdr->seq = 3;
     assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq, 2));
     hdr->seq = 4;
+    assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    assert(seq == 4);
+
+    // Torn write case 1: slot payload mutated while seq stays even and unchanged.
+    const float orig_x = slots[0].values[0];
+    slots[0].values[0] = 99.0f;
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    slots[0].values[0] = orig_x;
+    assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
+
+    // Torn write case 2: slot updated with valid slot checksum, but header checksum is stale
+    // (simulates cross-slot / header-vs-slot tear with matching even seq1 == seq2).
+    slots[0].values[0] = 12.34f;
+    slots[0].checksum = compute_slot_checksum(slots[0]);
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    slots[0].values[0] = orig_x;
+    slots[0].checksum = compute_slot_checksum(slots[0]);
+    assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
+
+    // Torn write case 3: header timestamp mutated while seq stays even and unchanged.
+    const int64_t orig_ts = hdr->timestamp_ns;
+    hdr->timestamp_ns = 9999 * kMs;
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    hdr->timestamp_ns = orig_ts;
+    assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
+
+    // Old v1 header version must be rejected.
+    hdr->version = 1u;
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    hdr->version = kShmVersion;
 
     // Bad magic or truncated buffer must be rejected.
     hdr->magic = 0x12345678u;

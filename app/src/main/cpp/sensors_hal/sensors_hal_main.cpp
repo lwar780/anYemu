@@ -77,6 +77,7 @@ constexpr const char* kInterfaceHash = "8cdc9f2ea08fd57e6c60a600fea28a51a2ff12f9
 constexpr int64_t kFilePollNs = 250'000'000;
 constexpr int64_t kShmPollNs = 10'000'000;
 constexpr int64_t kShmReopenNs = 1'000'000'000;
+constexpr int64_t kDemandHeartbeatNs = 2'000'000'000;
 constexpr int64_t kQueueFullRetryNs = 20'000'000;
 constexpr auto kStartupWait = std::chrono::seconds(5);
 
@@ -258,13 +259,19 @@ private:
         std::unique_lock<std::mutex> lock(mu_);
         int64_t next_poll = 0;
         int64_t next_shm_reopen = 0;
+        int64_t next_demand_heartbeat = 0;
         for (;;) {
             if (!events_.mapped() || !engine_.any_active()) {
                 cv_.wait(lock);
                 next_poll = 0;
+                next_demand_heartbeat = 0;
                 continue;
             }
             int64_t now = boottime_ns();
+            if (now >= next_demand_heartbeat) {
+                write_demand_locked(now);
+                next_demand_heartbeat = now + kDemandHeartbeatNs;
+            }
             if (now >= next_shm_reopen) {
                 shm_.refresh_if_replaced(shm_path_);
                 next_shm_reopen = now + kShmReopenNs;
@@ -293,7 +300,7 @@ private:
 
             now = boottime_ns();
             const int64_t due = all_queued ? engine_.next_deadline(now) : now + kQueueFullRetryNs;
-            const int64_t wait_ns = std::min(due, next_poll) - now;
+            const int64_t wait_ns = std::min({due, next_poll, next_demand_heartbeat}) - now;
             if (wait_ns > 0) cv_.wait_for(lock, std::chrono::nanoseconds(wait_ns));
         }
     }

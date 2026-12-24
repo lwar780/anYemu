@@ -131,14 +131,14 @@ class HostHardwareBridge(
     private val availableSensorNames = ConcurrentHashMap<Int, String>()
     private val sensorSampleSeqs = ConcurrentHashMap<Int, AtomicInteger>()
     private val sensorShmWriters = ConcurrentHashMap<String, SensorsShmWriter>()
-    private val demandObservers = HashMap<String, FileObserver>()
+    private val demandObservers = ConcurrentHashMap<String, FileObserver>()
+    private val tickLock = Any()
     @Volatile
     private var registeredSensorPeriods: Map<Int, Int> = emptyMap()
     @Volatile
     private var sensorAvailabilityDirty = true
     @Volatile
-    private var shmModeActive = false
-
+    private var instanceShmModes: Map<String, Boolean> = emptyMap()
     @Volatile
     private var lastBtAction: String = ""
 
@@ -337,25 +337,46 @@ class HostHardwareBridge(
         handlerThread = null
 
         handler?.removeCallbacksAndMessages(null)
-        unregisterSensors()
-        releaseSensorResources()
-        unregisterLocation()
-        foregroundActivityRef?.get()?.let { activity ->
-            if (nfcReaderActive) {
-                disableNfcReaderMode(activity)
+        // Wait for any in-flight tick() or observer callback to finish, and prevent
+        // new ones from mutating resources during teardown.
+        synchronized(tickLock) {
+            unregisterSensors()
+            releaseSensorResources()
+            unregisterLocation()
+            foregroundActivityRef?.get()?.let { activity ->
+                if (nfcReaderActive) {
+                    disableNfcReaderMode(activity)
+                }
             }
+            batteryBridge.clearCache()
+            stateChangeTracker.clear()
+            statsNotifier.clear()
+            pendingNfcScan = false
+            // Never leave the flashlight burning after the guest that lit it is gone.
+            releaseTorchIfOn("bridge_stop")
         }
-        batteryBridge.clearCache()
-        stateChangeTracker.clear()
-        statsNotifier.clear()
-        pendingNfcScan = false
-        // Never leave the flashlight burning after the guest that lit it is gone.
-        releaseTorchIfOn("bridge_stop")
         runCatching { thread?.quitSafely() }
         Log.i(TAG, "HostHardwareBridge stopped")
     }
 
+    /**
+     * Clears any leftover `sensors.demand` file for an instance being stopped so a subsequent
+     * restart cannot keep host sensor listeners registered for a stopped guest.
+     */
+    fun clearSensorDemand(rootlessDir: File) {
+        SensorDemand.clearFile(File(rootlessDir, "run"))
+    }
+
     private fun tick(): Long {
+        synchronized(tickLock) {
+            if (!running) {
+                return pollScheduler.nextDelayMs(
+                    hasActiveInstances = false,
+                    hadRequest = false,
+                    stateChanged = false,
+                    uiInForeground = uiInForeground,
+                )
+            }
         val rootlessDirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
         if (rootlessDirs.isEmpty()) {
             // Release listeners and any stale torch when no instance is active to conserve battery.
@@ -376,10 +397,9 @@ class HostHardwareBridge(
         val nowBootNs = SystemClock.elapsedRealtimeNanos()
         ensureSensorAvailabilityLoaded()
         reconcileSensorObservers(rootlessDirs)
-        reconcileSensorRegistration(rootlessDirs)
+        reconcileSensorRegistration(rootlessDirs, nowBootNs)
         syncSensorShmWriters(rootlessDirs, nowBootNs)
         ensureLocationRegistered()
-
         val nowMs = System.currentTimeMillis()
         runCatching { statsNotifier.update(rootlessDirs, nowMs) }
         val batterySnapshot = batteryBridge.readSnapshot(nowMs)
@@ -412,8 +432,9 @@ class HostHardwareBridge(
             if (writeJsonIfChanged("$keyPrefix:location.json", File(runDir, "location.json"), locationJson, locationFingerprint, nowMs)) {
                 anyStateChanged = true
             }
+            val isInstanceShm = instanceShmModes[runDir.absolutePath] == true
             val effectiveSensorsFingerprint =
-                if (shmModeActive) {
+                if (isInstanceShm) {
                     "shm:${availableSensorNames.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
                 } else {
                     sensorsFingerprint
@@ -434,14 +455,14 @@ class HostHardwareBridge(
             totalRequestsProcessed += processRequests(runDir)
         }
 
-        return pollScheduler.nextDelayMs(
-            hasActiveInstances = true,
-            hadRequest = totalRequestsProcessed > 0,
-            stateChanged = anyStateChanged,
-            uiInForeground = uiInForeground,
-        )
+            return pollScheduler.nextDelayMs(
+                hasActiveInstances = true,
+                hadRequest = totalRequestsProcessed > 0,
+                stateChanged = anyStateChanged,
+                uiInForeground = uiInForeground,
+            )
+        }
     }
-
     private fun writeJsonIfChanged(
         cacheKey: String,
         target: File,
@@ -506,9 +527,11 @@ class HostHardwareBridge(
                     ) {
                         if (relativePath == SensorDemand.FILE_NAME) {
                             workerHandler?.post {
-                                if (!running) return@post
-                                val dirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
-                                reconcileSensorRegistration(dirs)
+                                synchronized(tickLock) {
+                                    if (!running) return@post
+                                    val dirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
+                                    reconcileSensorRegistration(dirs, SystemClock.elapsedRealtimeNanos())
+                                }
                             }
                         }
                     }
@@ -519,10 +542,14 @@ class HostHardwareBridge(
         val stale = demandObservers.keys.filter { !activeRunPaths.contains(it) }
         for (path in stale) {
             runCatching { demandObservers.remove(path)?.stopWatching() }
+            SensorDemand.clearFile(File(path))
         }
     }
 
-    private fun reconcileSensorRegistration(rootlessDirs: List<File>) {
+    private fun reconcileSensorRegistration(
+        rootlessDirs: List<File>,
+        nowBootNs: Long,
+    ) {
         val manager = sensorManager ?: return
         val handler = workerHandler ?: return
         val demands =
@@ -534,8 +561,14 @@ class HostHardwareBridge(
                 demands = demands,
                 trackedTypes = TRACKED_SENSOR_TYPES,
                 legacyPeriodUs = SensorDemand.LEGACY_FALLBACK_PERIOD_US,
+                nowBootNs = nowBootNs,
             )
-        shmModeActive = plan.shmModeActive
+        val modes = LinkedHashMap<String, Boolean>(rootlessDirs.size)
+        for (i in rootlessDirs.indices) {
+            val runPath = File(rootlessDirs[i], "run").absolutePath
+            modes[runPath] = plan.instanceShmModes.getOrElse(i) { false }
+        }
+        instanceShmModes = modes
         if (!SensorDemand.shouldReregister(registeredSensorPeriods, plan.periodsUs)) {
             return
         }
@@ -630,7 +663,7 @@ class HostHardwareBridge(
             runCatching { writer.close() }
         }
         sensorShmWriters.clear()
-        shmModeActive = false
+        instanceShmModes = emptyMap()
         sensorAvailabilityDirty = true
     }
 

@@ -8,17 +8,18 @@ import java.nio.ByteOrder
 import java.nio.channels.FileChannel
 
 /**
- * Fixed-size shared-memory layout and seqlock writer for high-rate host->guest sensor updates
- * (`sensors.shm`).
+ * Fixed-size shared-memory layout and checksum-protected seqlock writer for high-rate
+ * host->guest sensor updates (`sensors.shm`).
  *
- * Every field offset matches `app/src/main/cpp/sensors_hal/sensors_shm.h`.
+ * Every field offset and checksum formula matches `app/src/main/cpp/sensors_hal/sensors_shm.h`.
  */
 object SensorsShmProtocol {
     const val FILE_NAME = "sensors.shm"
     const val MAGIC = 0x534E5356 // "VSNS" little-endian
-    const val VERSION = 1
-    const val HEADER_SIZE = 32
-    const val SLOT_STRIDE = 48
+    const val VERSION = 2
+    const val HEADER_SIZE = 40
+    const val SLOT_STRIDE = 56
+    const val SLOT_PAYLOAD_SIZE = 48
     const val SLOT_COUNT = 6
     const val TOTAL_SIZE = HEADER_SIZE + SLOT_COUNT * SLOT_STRIDE
     const val MAX_VALUES = 5
@@ -30,10 +31,18 @@ object SensorsShmProtocol {
     const val OFFSET_TIMESTAMP_NS = 16
     const val OFFSET_SLOT_STRIDE = 24
     const val OFFSET_FLAGS = 28
+    const val OFFSET_HEADER_CHECKSUM = 32
+    const val OFFSET_HEADER_RESERVED = 36
+
+    const val SLOT_OFFSET_CHECKSUM = 48
+    const val SLOT_OFFSET_RESERVED = 52
 
     const val HEADER_FLAG_AVAILABLE = 1
     const val SLOT_FLAG_PRESENT = 1
     const val SLOT_FLAG_HAS_SAMPLE = 2
+
+    private const val FNV_OFFSET_BASIS = 0x811C9DC5.toInt()
+    private const val FNV_PRIME = 16777619
 
     data class SlotState(
         val type: Int = 0,
@@ -46,6 +55,47 @@ object SensorsShmProtocol {
     )
 
     fun slotOffset(slotIndex: Int): Int = HEADER_SIZE + slotIndex * SLOT_STRIDE
+
+    fun fnv1aUpdate(
+        hash: Int,
+        buf: ByteBuffer,
+        offset: Int,
+        length: Int,
+    ): Int {
+        var h = hash
+        for (i in offset until offset + length) {
+            h = (h xor (buf.get(i).toInt() and 0xFF)) * FNV_PRIME
+        }
+        return h
+    }
+
+    /**
+     * Computes FNV-1a 32-bit checksum over a slot's payload bytes `[slotOffset..slotOffset+47]`.
+     */
+    fun computeSlotChecksum(
+        buf: ByteBuffer,
+        slotOffset: Int,
+    ): Int = fnv1aUpdate(FNV_OFFSET_BASIS, buf, slotOffset, SLOT_PAYLOAD_SIZE)
+
+    /**
+     * Computes FNV-1a 32-bit checksum over the header metadata (excluding `seq`, `checksum`,
+     * and `reserved`) followed by every slot's payload bytes `[0..47]`.
+     */
+    fun computeHeaderChecksum(
+        buf: ByteBuffer,
+        slotCount: Int = SLOT_COUNT,
+    ): Int {
+        var h = FNV_OFFSET_BASIS
+        // magic + version: [0..7]
+        h = fnv1aUpdate(h, buf, OFFSET_MAGIC, 8)
+        // slot_count + timestamp_ns + slot_stride + flags: [12..31]
+        h = fnv1aUpdate(h, buf, OFFSET_SLOT_COUNT, 20)
+        val count = minOf(slotCount, SLOT_COUNT)
+        for (i in 0 until count) {
+            h = fnv1aUpdate(h, buf, slotOffset(i), SLOT_PAYLOAD_SIZE)
+        }
+        return h
+    }
 
     fun encodeFull(
         target: ByteBuffer,
@@ -67,11 +117,19 @@ object SensorsShmProtocol {
         target.putLong(OFFSET_TIMESTAMP_NS, timestampNs)
         target.putInt(OFFSET_SLOT_STRIDE, SLOT_STRIDE)
         target.putInt(OFFSET_FLAGS, if (available) HEADER_FLAG_AVAILABLE else 0)
+        target.putInt(OFFSET_HEADER_RESERVED, 0)
 
         val count = minOf(slots.size, SLOT_COUNT)
         for (i in 0 until count) {
             encodeSlot(target, i, slots[i])
         }
+        // Compute checksums for any unused zeroed slots so every slot in [0..SLOT_COUNT) verifies.
+        for (i in count until SLOT_COUNT) {
+            val base = slotOffset(i)
+            target.putInt(base + SLOT_OFFSET_CHECKSUM, computeSlotChecksum(target, base))
+            target.putInt(base + SLOT_OFFSET_RESERVED, 0)
+        }
+        target.putInt(OFFSET_HEADER_CHECKSUM, computeHeaderChecksum(target, SLOT_COUNT))
         target.position(0)
         target.limit(TOTAL_SIZE)
     }
@@ -99,14 +157,17 @@ object SensorsShmProtocol {
             target.putFloat(base + 24 + i * 4, v)
         }
         target.putInt(base + 44, slot.sampleSeq)
+        target.putInt(base + SLOT_OFFSET_CHECKSUM, computeSlotChecksum(target, base))
+        target.putInt(base + SLOT_OFFSET_RESERVED, 0)
     }
 }
 
 /**
- * Writes fixed-size seqlock-protected updates to `<runDir>/sensors.shm`.
+ * Writes fixed-size checksum-protected seqlock updates to `<runDir>/sensors.shm`.
  *
- * Uses positioned [FileChannel.write] calls so the odd->payload->even sequence transitions are
- * strictly ordered in the kernel page cache without requiring `VarHandle`, `Unsafe`, or JNI.
+ * Uses positioned [FileChannel.write] calls together with per-slot and whole-snapshot FNV-1a
+ * checksums so a guest mmap reader can never accept a torn snapshot even when host page-cache
+ * stores are reordered relative to the sequence counter.
  */
 class SensorsShmWriter(
     val file: File,
@@ -118,7 +179,7 @@ class SensorsShmWriter(
 
     private val fullBuf: ByteBuffer = ByteBuffer.allocate(SensorsShmProtocol.TOTAL_SIZE).order(ByteOrder.LITTLE_ENDIAN)
     private val seqBuf: ByteBuffer = ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN)
-    private val tsBuf: ByteBuffer = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+    private val hdrMetaBuf: ByteBuffer = ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN)
     private val slotBuf: ByteBuffer = ByteBuffer.allocate(SensorsShmProtocol.SLOT_STRIDE).order(ByteOrder.LITTLE_ENDIAN)
 
     @Synchronized
@@ -136,6 +197,7 @@ class SensorsShmWriter(
             writeFully(ch, fullBuf, 0L)
 
             writeSeq(ch, evenSeq)
+            fullBuf.putInt(SensorsShmProtocol.OFFSET_SEQ, evenSeq)
             seq = evenSeq
             initialized = true
             true
@@ -159,16 +221,34 @@ class SensorsShmWriter(
 
             writeSeq(ch, oddSeq)
 
-            tsBuf.clear()
-            tsBuf.putLong(0, timestampNs)
-            tsBuf.position(0)
-            tsBuf.limit(8)
-            writeFully(ch, tsBuf, SensorsShmProtocol.OFFSET_TIMESTAMP_NS.toLong())
+            // Update shadow buffer so header checksum reflects the new timestamp + slot.
+            fullBuf.putInt(SensorsShmProtocol.OFFSET_SEQ, oddSeq)
+            fullBuf.putLong(SensorsShmProtocol.OFFSET_TIMESTAMP_NS, timestampNs)
+            SensorsShmProtocol.encodeSlot(fullBuf, slotIndex, slot)
+            val headerChecksum = SensorsShmProtocol.computeHeaderChecksum(fullBuf, SensorsShmProtocol.SLOT_COUNT)
+            fullBuf.putInt(SensorsShmProtocol.OFFSET_HEADER_CHECKSUM, headerChecksum)
 
-            encodeSingleSlot(slotBuf, slot)
-            writeFully(ch, slotBuf, SensorsShmProtocol.slotOffset(slotIndex).toLong())
+            // Write updated slot bytes [0..SLOT_STRIDE)
+            val base = SensorsShmProtocol.slotOffset(slotIndex)
+            slotBuf.clear()
+            for (i in 0 until SensorsShmProtocol.SLOT_STRIDE) {
+                slotBuf.put(i, fullBuf.get(base + i))
+            }
+            slotBuf.position(0)
+            slotBuf.limit(SensorsShmProtocol.SLOT_STRIDE)
+            writeFully(ch, slotBuf, base.toLong())
+
+            // Write header timestamp_ns..checksum [16..35]
+            hdrMetaBuf.clear()
+            for (i in 0 until 20) {
+                hdrMetaBuf.put(i, fullBuf.get(SensorsShmProtocol.OFFSET_TIMESTAMP_NS + i))
+            }
+            hdrMetaBuf.position(0)
+            hdrMetaBuf.limit(20)
+            writeFully(ch, hdrMetaBuf, SensorsShmProtocol.OFFSET_TIMESTAMP_NS.toLong())
 
             writeSeq(ch, evenSeq)
+            fullBuf.putInt(SensorsShmProtocol.OFFSET_SEQ, evenSeq)
             seq = evenSeq
             true
         } catch (_: Throwable) {
@@ -182,10 +262,7 @@ class SensorsShmWriter(
         resetLocked()
     }
 
-    private fun nextOddSeq(): Int {
-        val next = if ((seq and 1) == 0) seq + 1 else seq + 2
-        return next
-    }
+    private fun nextOddSeq(): Int = if ((seq and 1) == 0) seq + 1 else seq + 2
 
     private fun ensureOpen(): FileChannel? {
         val existing = channel
@@ -214,30 +291,6 @@ class SensorsShmWriter(
         seqBuf.position(0)
         seqBuf.limit(4)
         writeFully(ch, seqBuf, SensorsShmProtocol.OFFSET_SEQ.toLong())
-    }
-
-    private fun encodeSingleSlot(
-        target: ByteBuffer,
-        slot: SensorsShmProtocol.SlotState,
-    ) {
-        var flags = 0
-        if (slot.present) flags = flags or SensorsShmProtocol.SLOT_FLAG_PRESENT
-        if (slot.hasSample && slot.values.isNotEmpty()) flags = flags or SensorsShmProtocol.SLOT_FLAG_HAS_SAMPLE
-        val valueCount = if (slot.hasSample) minOf(slot.values.size, SensorsShmProtocol.MAX_VALUES) else 0
-
-        target.clear()
-        target.putInt(0, slot.type)
-        target.putInt(4, slot.accuracy)
-        target.putInt(8, flags)
-        target.putInt(12, valueCount)
-        target.putLong(16, slot.timestampNs)
-        for (i in 0 until SensorsShmProtocol.MAX_VALUES) {
-            val v = if (i < valueCount && slot.values[i].isFinite()) slot.values[i] else 0f
-            target.putFloat(24 + i * 4, v)
-        }
-        target.putInt(44, slot.sampleSeq)
-        target.position(0)
-        target.limit(SensorsShmProtocol.SLOT_STRIDE)
     }
 
     private fun writeFully(
