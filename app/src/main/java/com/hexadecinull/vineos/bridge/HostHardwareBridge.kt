@@ -77,6 +77,9 @@ class HostHardwareBridge(
     private val telephonyManager: TelephonyManager? = appContext.getSystemService(TelephonyManager::class.java)
     private val bluetoothManager: BluetoothManager? = appContext.getSystemService(BluetoothManager::class.java)
     private val notificationManager: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
+    private val stateStore = BridgeStateStore(appContext.filesDir)
+    private val pollScheduler = AdaptivePollScheduler()
+    private val stateChangeTracker = StateChangeTracker(STATE_HEARTBEAT_MS)
     private val statsNotifier = HostStatsNotifier(appContext, notificationManager)
     private val nfcAdapter: NfcAdapter? = runCatching { NfcAdapter.getDefaultAdapter(appContext) }.getOrNull()
 
@@ -93,6 +96,14 @@ class HostHardwareBridge(
 
     @Volatile
     private var foregroundActivityRef: WeakReference<Activity>? = null
+    @Volatile
+    private var uiInForeground = false
+
+    @Volatile
+    private var instanceRunningHint = false
+
+    @Volatile
+    private var pendingNfcScan = false
 
     @Volatile
     private var sensorsRegistered = false
@@ -192,11 +203,14 @@ class HostHardwareBridge(
         object : Runnable {
             override fun run() {
                 if (!running) return
-                runCatching { tick() }
-                    .onFailure { Log.w(TAG, "Hardware bridge tick failed", it) }
+                val nextDelayMs =
+                    runCatching { tick() }
+                        .onFailure { Log.w(TAG, "Hardware bridge tick failed", it) }
+                        .getOrDefault(AdaptivePollScheduler.DEFAULT_ACTIVE_NORMAL_MS)
                 val handler = workerHandler
                 if (running && handler != null) {
-                    handler.postDelayed(this, POLL_INTERVAL_MS)
+                    handler.removeCallbacks(this)
+                    handler.postDelayed(this, nextDelayMs)
                 }
             }
         }
@@ -208,13 +222,55 @@ class HostHardwareBridge(
     fun setForegroundActivity(activity: Activity?) {
         val prev = foregroundActivityRef?.get()
         if (activity == null) {
+            uiInForeground = false
             if (prev != null && nfcReaderActive) {
                 disableNfcReaderMode(prev)
             }
             foregroundActivityRef = null
         } else {
+            uiInForeground = true
             foregroundActivityRef = WeakReference(activity)
+            // If an NFC scan request arrived while paused/backgrounded, fulfill it on resume.
+            if (pendingNfcScan && !activity.isFinishing && !activity.isDestroyed) {
+                val enabled = runCatching { nfcAdapter?.isEnabled == true }.getOrDefault(false)
+                if (enabled) {
+                    pendingNfcScan = false
+                    enableNfcReaderMode(activity)
+                }
+            }
+            // Drain any *.req files that arrived while paused and return to fast polling.
+            pollScheduler.reset()
+            requestImmediateTick()
         }
+    }
+
+    /**
+     * Hints whether a VM instance is currently running (typically driven by [com.hexadecinull.vineos.service.VineService]).
+     * Ensures the bridge is started while running and releases any stale torch when stopped.
+     */
+    fun setInstanceRunning(isRunning: Boolean) {
+        instanceRunningHint = isRunning
+        if (isRunning) {
+            start()
+            pollScheduler.reset()
+            requestImmediateTick()
+        } else {
+            releaseTorchIfOn("instance_stopped")
+            statsNotifier.clear()
+            pollScheduler.reset()
+            requestImmediateTick()
+        }
+    }
+
+    /**
+     * Schedules an immediate tick on the worker thread without waiting for the current backoff delay.
+     */
+    fun requestImmediateTick() {
+        val handler = workerHandler ?: return
+        if (!running) return
+        pollScheduler.reset()
+        handler.removeCallbacks(pollRunnable)
+        handler.post(pollRunnable)
     }
 
     /**
@@ -223,10 +279,16 @@ class HostHardwareBridge(
     @Synchronized
     fun start() {
         if (running) return
+        val persisted = stateStore.load()
+        torchOn = persisted.torchOwnedOn
+        if (persisted.torchOwnedOn && StateWriters.findActiveRootlessDirs(appContext.filesDir).isEmpty()) {
+            releaseTorchIfOn("stale_on_start")
+        }
         val thread = HandlerThread("HostHardwareBridge").apply { start() }
         val handler = Handler(thread.looper)
         handlerThread = thread
         workerHandler = handler
+        pollScheduler.reset()
         running = true
         handler.post(pollRunnable)
         Log.i(TAG, "HostHardwareBridge started")
@@ -254,22 +316,30 @@ class HostHardwareBridge(
             }
         }
         batteryBridge.clearCache()
+        stateChangeTracker.clear()
         statsNotifier.clear()
+        pendingNfcScan = false
         // Never leave the flashlight burning after the guest that lit it is gone.
-        if (torchOn) runCatching { handleTorchRequest("off") }
-
+        releaseTorchIfOn("bridge_stop")
         runCatching { thread?.quitSafely() }
         Log.i(TAG, "HostHardwareBridge stopped")
     }
 
-    private fun tick() {
+    private fun tick(): Long {
         val rootlessDirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
         if (rootlessDirs.isEmpty()) {
-            // Release listeners when no instance is active to conserve battery.
+            // Release listeners and any stale torch when no instance is active to conserve battery.
             if (sensorsRegistered) unregisterSensors()
             if (locationRegistered) unregisterLocation()
+            stateChangeTracker.clear()
             statsNotifier.clear()
-            return
+            releaseTorchIfOn("no_active_instance")
+            return pollScheduler.nextDelayMs(
+                hasActiveInstances = false,
+                hadRequest = false,
+                stateChanged = false,
+                uiInForeground = uiInForeground,
+            )
         }
 
         ensureSensorsRegistered()
@@ -285,20 +355,73 @@ class HostHardwareBridge(
         val bluetoothJson = buildBluetoothJson(nowMs)
         val nfcJson = buildNfcJson(nowMs)
 
+        val healthFingerprint = fingerprintWithoutTimestamp(healthJson)
+        val locationFingerprint = fingerprintWithoutTimestamp(locationJson)
+        val sensorsFingerprint = fingerprintWithoutTimestamp(sensorsJson)
+        val telephonyFingerprint = fingerprintWithoutTimestamp(telephonyJson)
+        val bluetoothFingerprint = fingerprintWithoutTimestamp(bluetoothJson)
+        val nfcFingerprint = fingerprintWithoutTimestamp(nfcJson)
+
+        var anyStateChanged = false
+        var totalRequestsProcessed = 0
+
         for (rootlessDir in rootlessDirs) {
             val runDir = File(rootlessDir, "run")
             if (!runDir.exists() && !runDir.mkdirs()) continue
+            val keyPrefix = rootlessDir.absolutePath
 
-            StateWriters.writeAtomicJson(File(runDir, "health.json"), healthJson)
+            if (writeJsonIfChanged("$keyPrefix:health.json", File(runDir, "health.json"), healthJson, healthFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
             batteryBridge.writeSysfs(rootlessDir, batterySnapshot)
-            StateWriters.writeAtomicJson(File(runDir, "location.json"), locationJson)
-            StateWriters.writeAtomicJson(File(runDir, "sensors.json"), sensorsJson)
-            StateWriters.writeAtomicJson(File(runDir, "telephony.json"), telephonyJson)
-            StateWriters.writeAtomicJson(File(runDir, "bluetooth.json"), bluetoothJson)
-            StateWriters.writeAtomicJson(File(runDir, "nfc.json"), nfcJson)
+            if (writeJsonIfChanged("$keyPrefix:location.json", File(runDir, "location.json"), locationJson, locationFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
+            if (writeJsonIfChanged("$keyPrefix:sensors.json", File(runDir, "sensors.json"), sensorsJson, sensorsFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
+            if (writeJsonIfChanged("$keyPrefix:telephony.json", File(runDir, "telephony.json"), telephonyJson, telephonyFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
+            if (writeJsonIfChanged("$keyPrefix:bluetooth.json", File(runDir, "bluetooth.json"), bluetoothJson, bluetoothFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
+            if (writeJsonIfChanged("$keyPrefix:nfc.json", File(runDir, "nfc.json"), nfcJson, nfcFingerprint, nowMs)) {
+                anyStateChanged = true
+            }
 
-            processRequests(runDir)
+            totalRequestsProcessed += processRequests(runDir)
         }
+
+        return pollScheduler.nextDelayMs(
+            hasActiveInstances = true,
+            hadRequest = totalRequestsProcessed > 0,
+            stateChanged = anyStateChanged,
+            uiInForeground = uiInForeground,
+        )
+    }
+
+    private fun writeJsonIfChanged(
+        cacheKey: String,
+        target: File,
+        json: JSONObject,
+        fingerprint: String,
+        nowMs: Long,
+    ): Boolean {
+        if (!stateChangeTracker.shouldWrite(cacheKey, fingerprint, nowMs)) {
+            return false
+        }
+        val wrote = StateWriters.writeAtomicJson(target, json)
+        if (wrote) {
+            stateChangeTracker.markWritten(cacheKey, fingerprint, nowMs)
+        }
+        return wrote
+    }
+
+    private fun fingerprintWithoutTimestamp(json: JSONObject): String {
+        val copy = JSONObject(json.toString())
+        copy.remove("timestamp_ms")
+        return copy.toString()
     }
 
     // -------------------------------------------------------------------------
@@ -789,27 +912,39 @@ class HostHardwareBridge(
     // Request polling & atomic consumption
     // -------------------------------------------------------------------------
 
-    private fun processRequests(runDir: File) {
-        StateWriters.consumeRequestFile(File(runDir, "vibrate.req"))?.let { payload ->
-            runCatching { handleVibrateRequest(payload) }
-                .onFailure { Log.w(TAG, "vibrate.req handling failed", it) }
+    private fun processRequests(runDir: File): Int {
+        val consumed = StateWriters.consumeAllRequestFiles(runDir)
+        for ((fileName, payload) in consumed) {
+            when (fileName) {
+                "vibrate.req" ->
+                    runCatching { handleVibrateRequest(payload) }
+                        .onFailure { Log.w(TAG, "vibrate.req handling failed", it) }
+                "dial.req" ->
+                    runCatching { handleDialRequest(payload) }
+                        .onFailure { Log.w(TAG, "dial.req handling failed", it) }
+                "bluetooth.req" ->
+                    runCatching { handleBluetoothRequest(payload) }
+                        .onFailure { Log.w(TAG, "bluetooth.req handling failed", it) }
+                "nfc.req" ->
+                    runCatching { handleNfcRequest(payload) }
+                        .onFailure { Log.w(TAG, "nfc.req handling failed", it) }
+                "torch.req" ->
+                    runCatching { handleTorchRequest(payload) }
+                        .onFailure { Log.w(TAG, "torch.req handling failed", it) }
+                else -> Log.i(TAG, "Consumed unhandled request file: $fileName")
+            }
         }
-        StateWriters.consumeRequestFile(File(runDir, "dial.req"))?.let { payload ->
-            runCatching { handleDialRequest(payload) }
-                .onFailure { Log.w(TAG, "dial.req handling failed", it) }
-        }
-        StateWriters.consumeRequestFile(File(runDir, "bluetooth.req"))?.let { payload ->
-            runCatching { handleBluetoothRequest(payload) }
-                .onFailure { Log.w(TAG, "bluetooth.req handling failed", it) }
-        }
-        StateWriters.consumeRequestFile(File(runDir, "nfc.req"))?.let { payload ->
-            runCatching { handleNfcRequest(payload) }
-                .onFailure { Log.w(TAG, "nfc.req handling failed", it) }
-        }
-        StateWriters.consumeRequestFile(File(runDir, "torch.req"))?.let { payload ->
-            runCatching { handleTorchRequest(payload) }
-                .onFailure { Log.w(TAG, "torch.req handling failed", it) }
-        }
+        return consumed.size
+    }
+
+    private fun releaseTorchIfOn(reason: String) {
+        val shouldRelease = torchOn || stateStore.load().torchOwnedOn
+        if (!shouldRelease) return
+        Log.i(TAG, "Releasing torch ($reason)")
+        runCatching { handleTorchRequest("off") }
+            .onFailure { Log.w(TAG, "Failed to release torch ($reason)", it) }
+        torchOn = false
+        stateStore.setTorchOwnedOn(false)
     }
 
     private fun handleTorchRequest(payload: String) {
@@ -841,6 +976,7 @@ class HostHardwareBridge(
             manager.setTorchMode(id, on)
         }
         torchOn = on
+        stateStore.setTorchOwnedOn(on)
     }
 
     private fun getVibrator(): Vibrator? =
@@ -1049,13 +1185,17 @@ class HostHardwareBridge(
                 }
                 val activity = foregroundActivityRef?.get()
                 if (activity != null && !activity.isFinishing && !activity.isDestroyed) {
+                    pendingNfcScan = false
                     enableNfcReaderMode(activity)
                 } else {
+                    // Defer until an Activity resumes so requests arriving while paused still fire.
+                    pendingNfcScan = true
                     nfcReaderMode = "needs_foreground"
                     lastNfcActionStatus = "needs_foreground_activity"
                 }
             }
             "stop" -> {
+                pendingNfcScan = false
                 val activity = foregroundActivityRef?.get()
                 if (activity != null && nfcReaderActive) {
                     disableNfcReaderMode(activity)
@@ -1089,7 +1229,7 @@ class HostHardwareBridge(
 
     companion object {
         private const val TAG = "HostHardwareBridge"
-        private const val POLL_INTERVAL_MS = 1000L
+        private const val STATE_HEARTBEAT_MS = StateChangeTracker.DEFAULT_HEARTBEAT_MS
         private const val LOCATION_MIN_TIME_MS = 1000L
         private const val LOCATION_MIN_DISTANCE_M = 0f
         private const val DEFAULT_VIBRATE_MS = 100L
