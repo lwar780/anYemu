@@ -743,6 +743,36 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
     return ok;
 }
 
+// Android's ContextImpl.ensurePrivateDirExists() only creates one level at a
+// time and surfaces ENOENT when a package's standard subdir is missing; on
+// rootless images the framework creates /data/user_de/0/<pkg> and
+// /data/data/<pkg> but not always databases/shared_prefs/etc. Pre-create the
+// standard set for every existing package so system services (e.g. ColorOS
+// Athena / exsystemservice) don't crash with SQLITE_CANTOPEN during boot.
+void precreate_app_data_subdirs(const std::string& data_root) {
+    static const char* const subs[] = {"cache", "code_cache", "databases",
+                                        "shared_prefs", "files", "no_backup"};
+    for (const char* rel : {"/user_de/0", "/data"}) {
+        const std::string root = data_root + rel;
+        DIR* d = opendir(root.c_str());
+        if (!d) continue;
+        while (dirent* e = readdir(d)) {
+            if (e->d_name[0] == '.') continue;
+            const std::string base = root + "/" + e->d_name;
+            struct stat st{};
+            if (lstat(base.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+            for (const char* sub : subs) {
+                const std::string p = base + "/" + sub;
+                if (mkdir(p.c_str(), 0770) == 0 || errno == EEXIST) {
+                    (void)chmod(p.c_str(), 0770);
+                    (void)lchown(p.c_str(), st.st_uid, st.st_gid);
+                }
+            }
+        }
+        closedir(d);
+    }
+}
+
 bool strip_reboot_on_failure(const std::string& R, std::string* error) {
     for (const char* d : {"/system/etc/init", "/system_ext/etc/init", "/product/etc/init",
                           "/vendor/etc/init", "/odm/etc/init"}) {
@@ -1067,6 +1097,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         if (!mkdirs_or_fail(dir, error)) return false;
     }
     if (!mkdirs_or_fail(R + "/system/etc/selinux/perms_shadow", error)) return false;
+    precreate_app_data_subdirs(l.data);
 
     // The previous boot's runtime state: the guest's /dev, tawcroot's
     // per-session store files (the ownership table stays), the boot signal
