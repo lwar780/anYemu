@@ -384,6 +384,12 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
 std::string waydroid_prop(int dpi, bool gpu) {
     return std::string(gpu ? "ro.hardware.gralloc=vine\n" : "ro.hardware.gralloc=default\n") +
            "ro.hardware.egl=angle\n" +
+           // Android 17 ANGLE asks for VK_KHR_line_rasterization when the driver
+           // advertises it; the Mesa gfxstream driver advertises the KHR alias
+           // but rejects it at vkCreateDevice (VK_ERROR_EXTENSION_NOT_PRESENT),
+           // which takes SurfaceFlinger down before it can draw. Disable that
+           // single ANGLE feature so eglInitialize/chooseConfig succeed.
+           "debug.angle.feature_overrides_disabled=bresenhamLineRasterization\n" +
            (gpu ? "ro.hardware.vulkan=gfxstream\nro.vendor.vine.gpu=1\nro.zygote.disable_gl_preload=true\n" : "ro.hardware.vulkan=lvp\n") +
            "sys.use_memfd=true\n"
            // Codec2 takes linear buffers from DMA-BUF heaps, which apps
@@ -696,8 +702,8 @@ std::string props_64bit_only(const std::string& build_prop) {
         size_t p = 3;
         while (key.rfind("ro.", 0) == 0 && p < key.size() && key[p] >= 'a' && key[p] <= 'z') ++p;
         const std::string rest = key.rfind("ro.", 0) == 0 ? key.substr(p) : "";
-        if (rest == ".product.cpu.abilist") line = key + "=arm64-v8a";
-        else if (rest == ".product.cpu.abilist32") line = key + "=";
+        if (rest == ".product.cpu.abilist" || rest == ".cpu.abilist") line = key + "=arm64-v8a";
+        else if (rest == ".product.cpu.abilist32" || rest == ".cpu.abilist32") line = key + "=";
         else if (key == "ro.zygote") line = "ro.zygote=zygote64";
         out += line;
         if (has_nl) out += "\n";
@@ -1294,6 +1300,47 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
+    // Android 17's ZygoteInit.forkSystemServer asks hasSecondZygote(--abi-list),
+    // which compares the argument to ro.product.cpu.abilist. Without an
+    // --abi-list argument the comparison gets null, returns true, and
+    // system_server spins forever connecting to /dev/socket/zygote_secondary
+    // (ENOENT) on a 64-bit-only image that never starts that zygote (Samsung
+    // OneUI 9.5 loops ~50k connects/s and never boots). Pass the abilist on
+    // the primary zygote command line whenever no secondary zygote exists.
+    {
+        std::string abilist = "arm64-v8a";
+        if (const auto sb = read_file(R + "/system/build.prop")) {
+            for (const auto& line : split_lines(*sb))
+                if (line.rfind("ro.product.cpu.abilist=", 0) == 0)
+                    abilist = line.substr(std::string("ro.product.cpu.abilist=").size());
+        }
+        bool has_secondary = false;
+        for (const char* f : {"/system/build.prop", "/vendor/build.prop",
+                              "/vendor/odm/etc/build.prop", "/odm/etc/build.prop"}) {
+            const auto t = read_file(R + f);
+            if (t && t->find("ro.zygote=zygote64_32") != std::string::npos) {
+                has_secondary = true;
+                break;
+            }
+        }
+        const std::string zrc = R + "/system/etc/init/hw/init.zygote64.rc";
+        if (!has_secondary && is_regular_file(zrc)) {
+            if (const auto rc = read_file(zrc)) {
+                std::string out;
+                bool changed = false;
+                for (const auto& line : split_lines(*rc)) {
+                    if (line.rfind("service zygote ", 0) == 0 &&
+                        line.find("--abi-list=") == std::string::npos) {
+                        out += line + " --abi-list=" + abilist + "\n";
+                        changed = true;
+                    } else {
+                        out += line + "\n";
+                    }
+                }
+                if (changed && !write_mode(zrc, out, 0644, error)) return false;
+            }
+        }
+    }
     // waydroid_arm64_only declares the omx HAL but has no service for it:
     // mediaserver then waits for IOmx forever, and with it everything that
     // lists codecs (MediaProvider never comes up, ringtones hang Settings)
@@ -1785,6 +1832,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
     }
     if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
+                  // Android 17's libvulkan loads the ICD by module name
+                  // ("vulkan.gfxstream.so") through android_load_sphal_library.
+                  // Without a generated /linkerconfig/ld.config.txt there is no
+                  // sphal namespace and it falls back to the default namespace,
+                  // whose search paths include /vendor/lib64 but not
+                  // /vendor/lib64/hw. Keep a copy next to the hw/ module so the
+                  // name resolves either way.
+                  !copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", R + "/vendor/lib64/vulkan.gfxstream.so", 0644, error) ||
                   !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
         return false;
 
