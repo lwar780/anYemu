@@ -706,6 +706,91 @@ void wait_acquire_fence(const hidl_handle& fence) {
     } while (ret < 0 && errno == EINTR);
 }
 
+/* StandardMetadataType values from android.hardware.graphics.common, and
+ * libgralloctypes' encoding for IMapper@4.0 metadata blobs:
+ *   string metadataType.name (int64 length + bytes), int64 metadataType.value,
+ *   then the value as little-endian integers (validated by
+ *   Gralloc4Mapper::get()'s decode*() helpers). */
+constexpr const char kStandardMetadataName[] =
+    "android.hardware.graphics.common.StandardMetadataType";
+constexpr size_t kStandardMetadataNameLen = sizeof(kStandardMetadataName) - 1;
+
+enum StandardMetadataValue : int64_t {
+    kMetadataWidth = 3,
+    kMetadataHeight = 4,
+    kMetadataLayerCount = 5,
+    kMetadataPixelFormatRequested = 6,
+    kMetadataPixelFormatFourcc = 7,
+    kMetadataPixelFormatModifier = 8,
+    kMetadataUsage = 9,
+    kMetadataAllocationSize = 10,
+    kMetadataProtectedContent = 11,
+    kMetadataDataspace = 17,
+};
+
+/* gralloc_gpu.c's gfxstream cb_handle_t (ro.vendor.vine.gpu=1). Read only
+ * after validating the same version/numFds/numInts/magic as gralloc_gpu.c. */
+struct CbHandle {
+    int32_t version, numFds, numInts;
+    int32_t bufferFd, refcountFd;
+    uint32_t pad;
+    uint64_t usage;
+    uint64_t dimensions; /* width | height << 32 */
+    uint64_t bufferPtr64;
+    uint32_t magic;
+    uint32_t hostHandle;
+    uint32_t format;
+    uint32_t drmformat;
+    uint32_t mmapedSize;
+    uint32_t bufferSize;
+    uint32_t externalMetadataOffset;
+    uint32_t stride;
+    uint32_t lockState;
+    uint32_t pad2;
+};
+static_assert(sizeof(CbHandle) == 88, "cb_handle_t ABI size mismatch");
+static_assert(offsetof(CbHandle, magic) == 48, "cb_handle_t magic offset mismatch");
+constexpr uint32_t kCbMagic = 0xABFABF05u;
+
+const CbHandle* as_cb_handle(const void* buffer) {
+    if (!buffer) return nullptr;
+    const auto* cb = reinterpret_cast<const CbHandle*>(buffer);
+    if (cb->version != 12 || cb->numFds != 2 || cb->numInts != 17 ||
+        cb->magic != kCbMagic) {
+        return nullptr;
+    }
+    return cb;
+}
+
+struct MetadataPayload {
+    uint8_t bytes[128];
+    size_t size = 0;
+
+    bool append(const void* data, size_t n) {
+        if (n > sizeof(bytes) - size) return false;
+        memcpy(bytes + size, data, n);
+        size += n;
+        return true;
+    }
+    bool append_i32(int32_t v) { return append(&v, sizeof(v)); }
+    bool append_i64(int64_t v) { return append(&v, sizeof(v)); }
+    bool append_u32(uint32_t v) { return append(&v, sizeof(v)); }
+    bool append_u64(uint64_t v) { return append(&v, sizeof(v)); }
+};
+
+bool begin_metadata(const IMapper::MetadataType& metadataType, MetadataPayload* out) {
+    if (!metadataType.name.mBuffer ||
+        metadataType.name.mSize != kStandardMetadataNameLen ||
+        memcmp(metadataType.name.mBuffer, kStandardMetadataName,
+               kStandardMetadataNameLen) != 0) {
+        return false;
+    }
+    const int64_t nameSize = static_cast<int64_t>(metadataType.name.mSize);
+    return out->append_i64(nameSize) &&
+           out->append(metadataType.name.mBuffer, metadataType.name.mSize) &&
+           out->append_i64(metadataType.value);
+}
+
 class VineMapper4 final : public IMapper {
   public:
     explicit VineMapper4(const gralloc_module_t* mod, EncodeDescFn encode_desc)
@@ -900,14 +985,66 @@ class VineMapper4 final : public IMapper {
         return {};
     }
 
-    Return<void> get(void* buffer, const MetadataType& /*metadataType*/,
+    Return<void> get(void* buffer, const MetadataType& metadataType,
                        get_cb _hidl_cb) override {
-        hidl_vec<uint8_t> empty{};
+        hidl_vec<uint8_t> out{};
         if (!buffer) {
-            _hidl_cb(Error::BAD_BUFFER, empty);
+            _hidl_cb(Error::BAD_BUFFER, out);
             return {};
         }
-        _hidl_cb(Error::UNSUPPORTED, empty);
+
+        MetadataPayload payload;
+        if (!begin_metadata(metadataType, &payload)) {
+            _hidl_cb(Error::UNSUPPORTED, out);
+            return {};
+        }
+
+        const CbHandle* cb = as_cb_handle(buffer);
+        bool ok = false;
+        switch (metadataType.value) {
+            case kMetadataDataspace:
+                /* Dataspace is not stored in gralloc0/cb_handle; UNKNOWN is
+                 * the required post-allocation value per Dataspace.aidl. */
+                ok = payload.append_i32(0);
+                break;
+            case kMetadataWidth:
+                ok = cb && payload.append_u64(static_cast<uint32_t>(cb->dimensions));
+                break;
+            case kMetadataHeight:
+                ok = cb && payload.append_u64(static_cast<uint32_t>(cb->dimensions >> 32));
+                break;
+            case kMetadataLayerCount:
+                ok = cb && payload.append_u64(1);
+                break;
+            case kMetadataPixelFormatRequested:
+                ok = cb && payload.append_i32(static_cast<int32_t>(cb->format));
+                break;
+            case kMetadataPixelFormatFourcc:
+                ok = cb && payload.append_u32(cb->drmformat);
+                break;
+            case kMetadataPixelFormatModifier:
+                ok = cb && payload.append_u64(0);
+                break;
+            case kMetadataUsage:
+                ok = cb && payload.append_u64(cb->usage);
+                break;
+            case kMetadataAllocationSize:
+                ok = cb && payload.append_u64(cb->bufferSize);
+                break;
+            case kMetadataProtectedContent:
+                ok = cb && payload.append_u64(0);
+                break;
+            default:
+                break;
+        }
+        if (!ok) {
+            _hidl_cb(Error::UNSUPPORTED, out);
+            return {};
+        }
+        out.mBuffer = payload.bytes;
+        out.mSize = static_cast<uint32_t>(payload.size);
+        out.mOwnsBuffer = false;
+        _hidl_cb(Error::NONE, out);
         return {};
     }
 
@@ -918,11 +1055,49 @@ class VineMapper4 final : public IMapper {
     }
 
     Return<void> getFromBufferDescriptorInfo(
-        const BufferDescriptorInfo& /*description*/,
-        const MetadataType& /*metadataType*/,
+        const BufferDescriptorInfo& description,
+        const MetadataType& metadataType,
         getFromBufferDescriptorInfo_cb _hidl_cb) override {
-        hidl_vec<uint8_t> empty{};
-        _hidl_cb(Error::UNSUPPORTED, empty);
+        hidl_vec<uint8_t> out{};
+        MetadataPayload payload;
+        if (!begin_metadata(metadataType, &payload)) {
+            _hidl_cb(Error::UNSUPPORTED, out);
+            return {};
+        }
+        bool ok = false;
+        switch (metadataType.value) {
+            case kMetadataDataspace:
+                ok = payload.append_i32(0);
+                break;
+            case kMetadataWidth:
+                ok = payload.append_u64(description.width);
+                break;
+            case kMetadataHeight:
+                ok = payload.append_u64(description.height);
+                break;
+            case kMetadataLayerCount:
+                ok = payload.append_u64(description.layerCount);
+                break;
+            case kMetadataPixelFormatRequested:
+                ok = payload.append_i32(static_cast<int32_t>(description.format));
+                break;
+            case kMetadataPixelFormatModifier:
+                ok = payload.append_u64(0);
+                break;
+            case kMetadataUsage:
+                ok = payload.append_u64(description.usage);
+                break;
+            default:
+                break;
+        }
+        if (!ok) {
+            _hidl_cb(Error::UNSUPPORTED, out);
+            return {};
+        }
+        out.mBuffer = payload.bytes;
+        out.mSize = static_cast<uint32_t>(payload.size);
+        out.mOwnsBuffer = false;
+        _hidl_cb(Error::NONE, out);
         return {};
     }
 
