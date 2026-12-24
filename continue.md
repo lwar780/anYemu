@@ -187,3 +187,35 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
   load; profile post-boot pm disable-user now stops it automatically on fresh boots.
 - Next: user can open the app and interact with ColorOS launcher; then OneUI 9.5 box per
   notes/oneui95-bringup.md (same mount-namespace fix applies to OneUI).
+
+## OneUI 9.5 (2026-12-24 evening, on-device, build-169)
+
+State: instance 11111111-2222-4333-8444-555555555555; helper via app shortcut intent
+(`am start -a com.hexadecinull.vineos.action.LAUNCH_APP -n pkg/.MainActivity --es ...INSTANCE_ID <id> --es ...PACKAGE com.android.settings`).
+
+Progress + on-device fixes (NOT yet in rootless_prep):
+1. zygote `--abi-list=` mismatch: OneUI rc already had `--abi-list=arm64-v8a,armeabi-v7a,armeabi`
+   while prep rewrites `ro.product.cpu.abilist=arm64-v8a` → hasSecondZygote() true → system_server
+   crashed "Failed to connect to Zygote through socket zygote_secondary".
+   Fix: replace existing `--abi-list=` value (not only append when missing). Verified on-device:
+   system_server now boots and runs.
+2. `interface aidl SurfaceFlingerAIDL` missing in `/system/etc/init/surfaceflinger.rc` (SF binary
+   registers that AIDL name). Added the option line.
+3. `hwcomposer.waydroid.so` (vendor image) predates upstream null-handle guard (waydroid
+   android_hardware_waydroid commit b5f7e35): `create_android_wl_buffer` SIGSEGVs on null handle.
+   Binary-patched copy: at `create_android_wl_buffer` (0x39418 in build) replace `ldrsw x8,[x21,#8]`
+   with `cbz x21, cave`; cave at 0x38084 (3 NOPs): `str xzr, [x23]` (sret=null) + `b 0x3955c`
+   (restore epilogue). Works when SF starts with env.
+4. SF needs `/system_ext/lib64/libdisplayconfig.system.qti.so`; without /linkerconfig/ld.config.txt
+   linker doesn't search /system_ext/lib64 → launch needs LD_LIBRARY_PATH=/system_ext/lib64:... (or
+   generate ld.config.txt). Also SF needs env from vine-rootless.rc: XDG_RUNTIME_DIR=/run/user/1000,
+   WAYLAND_DISPLAY=wayland-0, VIRTGPU_KUMQUAT=1, VIRTGPU_KUMQUAT_GPU_SOCKET=/run/user/1000/kumquat-gpu-0
+   (else ANGLE Vulkan error -3).
+
+Remaining blocker: init is stuck after `class_start hal` — `class_start core` never completes (kmsg:
+only "Command 'class_start hal' ... succeeded"; no class_start core log; pending control-message queue
+full of ctl.interface_start aidl/SurfaceFlingerAIDL from servicemanager → "Too many pending control
+messages"). So SF is never started by init; system_server loops "Waited one second for
+SurfaceFlingerAIDL". Manual SF with env runs and lives ~10 s then disappears (no tombstone/log).
+System_server (14507) healthy, 56 threads, waiting for SF AIDL. Vold spin-loop (netlink socket EACCES,
+193% CPU, log flood) still open.
