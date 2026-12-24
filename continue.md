@@ -177,6 +177,13 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
 - Kept precreate_app_data_subdirs (a4a75fa) as belt-and-braces; it is harmless.
 - Getting to boot_completed earlier on build-148 also included: GPU YV12 reject libs (gpu-libs-30e9a2c6dceb),
   bpf batch ENOENT revert, boot_monitor mode reset, patch packs, tawcroot writev/netlink/bpf/xfrm fixes,
-  composer 2.4 disable + hwcomposer threadpool patch. Build-149 CI is building 691bd73.
-- Next: verify UI on screen (user was on Slack during check), fine-tune smoothness (GMS/SetupWizard crashes,
-  SystemUI restarts), then OneUI 9.5 box per notes/oneui95-bringup.md.
+  composer 2.4 disable + hwcomposer threadpool patch. Build-151 CI succeeded and was installed cleanly.
+- VERIFIED on build-151 (installed libs, no libtest hot-swap): fresh ColorOS boot -> boot_completed=1,
+  bootanim stopped, mCurrentFocus=com.android.launcher/com.android.launcher.Launcher, global mount table 27
+  entries with 0 leaked tmpfs/per-app mounts, mntns=67 private tables, no new system_app_crash/GMS churn.
+- Added com.google.android.gms to ColorOS profile disable_packages (profile commit 6f34fd7): its
+  com.google.android.gms.persistent crash-looped 800+ times (NoClassDefFoundError
+  j$.util.concurrent.ConcurrentHashMap from its 217MB APEX APK despite the class being present), pegging
+  load; profile post-boot pm disable-user now stops it automatically on fresh boots.
+- Next: user can open the app and interact with ColorOS launcher; then OneUI 9.5 box per
+  notes/oneui95-bringup.md (same mount-namespace fix applies to OneUI).
