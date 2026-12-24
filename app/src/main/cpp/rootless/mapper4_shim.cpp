@@ -726,7 +726,50 @@ enum StandardMetadataValue : int64_t {
     kMetadataAllocationSize = 10,
     kMetadataProtectedContent = 11,
     kMetadataDataspace = 17,
+    kMetadataCompression = 18,
+    kMetadataInterlaced = 19,
+    kMetadataChromaSiting = 20,
+    kMetadataPlaneLayouts = 21,
+    kMetadataStride = 23,
 };
+
+constexpr uint32_t fourcc(char a, char b, char c, char d) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
+}
+
+constexpr uint32_t kFourccYU12 = fourcc('Y', 'U', '1', '2');
+constexpr uint32_t kFourccYV12 = fourcc('Y', 'V', '1', '2');
+constexpr uint32_t kFourccNV12 = fourcc('N', 'V', '1', '2');
+
+constexpr const char kCompressionName[] = "android.hardware.graphics.common.Compression";
+constexpr const char kInterlacedName[] = "android.hardware.graphics.common.Interlaced";
+constexpr const char kChromaSitingName[] = "android.hardware.graphics.common.ChromaSiting";
+constexpr const char kPlaneComponentName[] =
+    "android.hardware.graphics.common.PlaneLayoutComponentType";
+
+/* PlaneLayoutComponentType bit values from android.hardware.graphics.common */
+constexpr int64_t kComponentY = 1LL << 0;
+constexpr int64_t kComponentCb = 1LL << 1;
+constexpr int64_t kComponentCr = 1LL << 2;
+constexpr int64_t kComponentR = 1LL << 10;
+constexpr int64_t kComponentG = 1LL << 11;
+constexpr int64_t kComponentB = 1LL << 12;
+constexpr int64_t kComponentA = 1LL << 30;
+constexpr int64_t kComponentRaw = 1LL << 31;
+
+constexpr int64_t kChromaSitingNone = 0;
+constexpr int64_t kChromaSitingSitedInterstitial = 2;
+
+inline uint32_t align_up_u32(uint32_t v, uint32_t a) {
+    return (v + (a - 1u)) & ~(a - 1u);
+}
+
+inline bool is_yuv_fourcc(uint32_t drm) {
+    return drm == kFourccYU12 || drm == kFourccYV12 || drm == kFourccNV12;
+}
 
 /* gralloc_gpu.c's gfxstream cb_handle_t (ro.vendor.vine.gpu=1). Read only
  * after validating the same version/numFds/numInts/magic as gralloc_gpu.c. */
@@ -763,7 +806,8 @@ const CbHandle* as_cb_handle(const void* buffer) {
 }
 
 struct MetadataPayload {
-    uint8_t bytes[128];
+    /* 3-plane YUV PLANE_LAYOUTS is ~560 bytes with header and component names. */
+    uint8_t bytes[1024];
     size_t size = 0;
 
     bool append(const void* data, size_t n) {
@@ -776,7 +820,157 @@ struct MetadataPayload {
     bool append_i64(int64_t v) { return append(&v, sizeof(v)); }
     bool append_u32(uint32_t v) { return append(&v, sizeof(v)); }
     bool append_u64(uint64_t v) { return append(&v, sizeof(v)); }
+    bool append_extendable(const char* name, int64_t value) {
+        size_t len = strlen(name);
+        return append_i64(static_cast<int64_t>(len)) &&
+               append(name, len) &&
+               append_i64(value);
+    }
 };
+
+struct PlaneCompSpec {
+    int64_t type;
+    int64_t offset_bits;
+    int64_t size_bits;
+};
+
+bool append_plane(MetadataPayload* out,
+                  const PlaneCompSpec* comps, size_t num_comps,
+                  int64_t offset_bytes, int64_t sample_inc_bits,
+                  int64_t stride_bytes, int64_t width_samples,
+                  int64_t height_samples, int64_t total_size_bytes,
+                  int64_t h_sub, int64_t v_sub) {
+    if (!out->append_i64(static_cast<int64_t>(num_comps))) return false;
+    for (size_t i = 0; i < num_comps; ++i) {
+        if (!out->append_extendable(kPlaneComponentName, comps[i].type) ||
+            !out->append_i64(comps[i].offset_bits) ||
+            !out->append_i64(comps[i].size_bits)) {
+            return false;
+        }
+    }
+    return out->append_i64(offset_bytes) &&
+           out->append_i64(sample_inc_bits) &&
+           out->append_i64(stride_bytes) &&
+           out->append_i64(width_samples) &&
+           out->append_i64(height_samples) &&
+           out->append_i64(total_size_bytes) &&
+           out->append_i64(h_sub) &&
+           out->append_i64(v_sub);
+}
+
+/* Matches gralloc_gpu.c's vine_yuv_layout_calc() byte-for-byte. */
+bool append_plane_layouts(const CbHandle* cb, MetadataPayload* out) {
+    if (!cb) return false;
+    const uint32_t w = static_cast<uint32_t>(cb->dimensions);
+    const uint32_t h = static_cast<uint32_t>(cb->dimensions >> 32);
+    if (w == 0 || h == 0) return false;
+    const int64_t cw = static_cast<int64_t>((w + 1u) / 2u);
+    const int64_t ch = static_cast<int64_t>((h + 1u) / 2u);
+
+    if (cb->drmformat == kFourccYU12) {
+        /* Tightly packed I420 (CPU/camera-only FMT_YCBCR_420_888): Y, Cb, Cr */
+        const int64_t ys = w;
+        const int64_t cs = cw;
+        const int64_t y_size = ys * h;
+        const int64_t c_size = cs * ch;
+        const PlaneCompSpec cy = {kComponentY, 0, 8};
+        const PlaneCompSpec ccb = {kComponentCb, 0, 8};
+        const PlaneCompSpec ccr = {kComponentCr, 0, 8};
+        return out->append_i64(3) &&
+               append_plane(out, &cy, 1, 0, 8, ys, w, h, y_size, 1, 1) &&
+               append_plane(out, &ccb, 1, y_size, 8, cs, cw, ch, c_size, 2, 2) &&
+               append_plane(out, &ccr, 1, y_size + c_size, 8, cs, cw, ch, c_size, 2, 2);
+    }
+    if (cb->drmformat == kFourccYV12) {
+        /* Android YV12: Y, Cr, Cb with 16-byte aligned strides */
+        const int64_t ys = align_up_u32(w, 16u);
+        const int64_t cs = align_up_u32(static_cast<uint32_t>(ys) / 2u, 16u);
+        const int64_t y_size = ys * h;
+        const int64_t c_size = cs * ch;
+        const PlaneCompSpec cy = {kComponentY, 0, 8};
+        const PlaneCompSpec ccr = {kComponentCr, 0, 8};
+        const PlaneCompSpec ccb = {kComponentCb, 0, 8};
+        return out->append_i64(3) &&
+               append_plane(out, &cy, 1, 0, 8, ys, w, h, y_size, 1, 1) &&
+               append_plane(out, &ccr, 1, y_size, 8, cs, cw, ch, c_size, 2, 2) &&
+               append_plane(out, &ccb, 1, y_size + c_size, 8, cs, cw, ch, c_size, 2, 2);
+    }
+    if (cb->drmformat == kFourccNV12) {
+        /* GPU NV12: Y plane + interleaved CbCr plane (chroma_step = 2) */
+        const int64_t ys = align_up_u32(w, 16u);
+        const int64_t y_size = ys * h;
+        const int64_t c_size = ys * ch;
+        const PlaneCompSpec cy = {kComponentY, 0, 8};
+        const PlaneCompSpec ccbcr[2] = {{kComponentCb, 0, 8}, {kComponentCr, 8, 8}};
+        return out->append_i64(2) &&
+               append_plane(out, &cy, 1, 0, 8, ys, w, h, y_size, 1, 1) &&
+               append_plane(out, ccbcr, 2, y_size, 16, ys, cw, ch, c_size, 2, 2);
+    }
+    if (cb->format == static_cast<uint32_t>(PixelFormat::BLOB)) {
+        const int64_t n = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+        const PlaneCompSpec craw = {kComponentRaw, 0, 8};
+        return out->append_i64(1) &&
+               append_plane(out, &craw, 1, 0, 8, n, n, 1, n, 1, 1);
+    }
+    /* Packed RGB / R8 formats */
+    int64_t bpp = 0;
+    PlaneCompSpec comps[4];
+    size_t ncomps = 0;
+    switch (static_cast<PixelFormat>(cb->format)) {
+        case PixelFormat::RGBA_8888:
+            bpp = 4;
+            comps[0] = {kComponentR, 0, 8};
+            comps[1] = {kComponentG, 8, 8};
+            comps[2] = {kComponentB, 16, 8};
+            comps[3] = {kComponentA, 24, 8};
+            ncomps = 4;
+            break;
+        case PixelFormat::RGBX_8888:
+            bpp = 4;
+            comps[0] = {kComponentR, 0, 8};
+            comps[1] = {kComponentG, 8, 8};
+            comps[2] = {kComponentB, 16, 8};
+            ncomps = 3;
+            break;
+        case PixelFormat::BGRA_8888:
+            bpp = 4;
+            comps[0] = {kComponentB, 0, 8};
+            comps[1] = {kComponentG, 8, 8};
+            comps[2] = {kComponentR, 16, 8};
+            comps[3] = {kComponentA, 24, 8};
+            ncomps = 4;
+            break;
+        case PixelFormat::RGB_565:
+            bpp = 2;
+            comps[0] = {kComponentB, 0, 5};
+            comps[1] = {kComponentG, 5, 6};
+            comps[2] = {kComponentR, 11, 5};
+            ncomps = 3;
+            break;
+        case PixelFormat::RGBA_FP16:
+            bpp = 8;
+            comps[0] = {kComponentR, 0, 16};
+            comps[1] = {kComponentG, 16, 16};
+            comps[2] = {kComponentB, 32, 16};
+            comps[3] = {kComponentA, 48, 16};
+            ncomps = 4;
+            break;
+        case PixelFormat::RGBA_1010102:
+            bpp = 4;
+            comps[0] = {kComponentR, 0, 10};
+            comps[1] = {kComponentG, 10, 10};
+            comps[2] = {kComponentB, 20, 10};
+            comps[3] = {kComponentA, 30, 2};
+            ncomps = 4;
+            break;
+        default:
+            return false;
+    }
+    const int64_t row_bytes = static_cast<int64_t>(cb->stride) * bpp;
+    return out->append_i64(1) &&
+           append_plane(out, comps, ncomps, 0, bpp * 8, row_bytes, w, h,
+                        row_bytes * h, 1, 1);
+}
 
 bool begin_metadata(const IMapper::MetadataType& metadataType, MetadataPayload* out) {
     if (!metadataType.name.mBuffer ||
@@ -1034,6 +1228,25 @@ class VineMapper4 final : public IMapper {
             case kMetadataProtectedContent:
                 ok = cb && payload.append_u64(0);
                 break;
+            case kMetadataCompression:
+                ok = cb && payload.append_extendable(kCompressionName, 0);
+                break;
+            case kMetadataInterlaced:
+                ok = cb && payload.append_extendable(kInterlacedName, 0);
+                break;
+            case kMetadataChromaSiting:
+                ok = cb && payload.append_extendable(
+                               kChromaSitingName,
+                               is_yuv_fourcc(cb->drmformat) ? kChromaSitingSitedInterstitial
+                                                            : kChromaSitingNone);
+                break;
+            case kMetadataPlaneLayouts:
+                ok = append_plane_layouts(cb, &payload);
+                break;
+            case kMetadataStride:
+                /* StandardMetadataType::STRIDE (pixel stride, added after V1). */
+                ok = cb && payload.append_u32(cb->stride);
+                break;
             default:
                 break;
         }
@@ -1087,6 +1300,21 @@ class VineMapper4 final : public IMapper {
             case kMetadataUsage:
                 ok = payload.append_u64(description.usage);
                 break;
+            case kMetadataCompression:
+                ok = payload.append_extendable(kCompressionName, 0);
+                break;
+            case kMetadataInterlaced:
+                ok = payload.append_extendable(kInterlacedName, 0);
+                break;
+            case kMetadataChromaSiting: {
+                const bool is_yuv =
+                    description.format == PixelFormat::YCBCR_420_888 ||
+                    description.format == PixelFormat::YV12;
+                ok = payload.append_extendable(
+                    kChromaSitingName,
+                    is_yuv ? kChromaSitingSitedInterstitial : kChromaSitingNone);
+                break;
+            }
             default:
                 break;
         }

@@ -10,17 +10,27 @@
  * it when every process has closed its copy. */
 #include "gralloc_gpu.h"
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 #include <sys/un.h>
 #include <unistd.h>
 
 #define SOCKET_PATH "/run/user/1000/vine-gralloc"
+
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
 
 /* hardware/graphics.h */
 #define FMT_RGBA_8888 1
@@ -41,8 +51,13 @@
 #define USAGE_SW_WRITE_MASK 0xf0u
 #define USAGE_HW_COMPOSER 0x800u
 #define USAGE_HW_FB 0x1000u
+#define USAGE_CAMERA_OUTPUT 0x20000u
+#define USAGE_CAMERA_INPUT 0x40000u
 /* texture, render, 2d, composer, fb, video encoder, GPU data buffer */
 #define USAGE_GPU_ANY (0xf00u | USAGE_HW_FB | 0x10000u | 0x1000000u)
+/* CPU and/or camera only usage: YUV buffers may be backed by plain shared memory */
+#define USAGE_CPU_CAMERA_ONLY_MASK \
+    (USAGE_SW_READ_MASK | USAGE_SW_WRITE_MASK | USAGE_CAMERA_OUTPUT | USAGE_CAMERA_INPUT)
 
 /* virgl formats and binds, as gfxstream reads them */
 #define VIRGL_B8G8R8A8 1
@@ -62,6 +77,150 @@
 #define PIPE_TEXTURE_2D 2
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
+
+/* Planar/semi-planar YUV420 layout shared by vine_gpu_alloc,
+ * vine_gpu_lock_ycbcr, and mapper4_shim.cpp (PLANE_LAYOUTS / ALLOCATION_SIZE).
+ *
+ * Format choices:
+ *   - FMT_YCBCR_420_888 (0x23) with CPU/camera-only usage -> tightly packed I420
+ *     (drmformat = FOURCC('Y','U','1','2'), hostHandle = 0):
+ *       plane 0 (Y):  offset = 0,               stride = w,           step = 1
+ *       plane 1 (Cb): offset = w * h,           stride = (w + 1) / 2, step = 1
+ *       plane 2 (Cr): offset = y_size + c_size, stride = (w + 1) / 2, step = 1
+ *     Chosen because camera_provider_main.cpp / buffer_copy.cpp mmaps fd[0]
+ *     and writes tightly packed I420 when it has no layout metadata, so
+ *     ImageReader (via lockYCbCr / mapper4) and the camera HAL agree
+ *     byte-for-byte for both even and odd dimensions.
+ *   - FMT_YCBCR_420_888 (0x23) with GPU usage -> NV12 (VIRGL_NV12,
+ *     drmformat = FOURCC('N','V','1','2'), hostHandle != 0):
+ *       plane 0 (Y):  offset = 0,         stride = ALIGN(w, 16), step = 1
+ *       plane 1 (Cb): offset = s * h,     stride = s,            step = 2
+ *       plane 2 (Cr): offset = s * h + 1, stride = s,            step = 2
+ *   - FMT_YV12 (0x32315659) (shm or GPU) -> Android YV12 (Y, Cr, Cb):
+ *       y_stride = ALIGN(w, 16), c_stride = ALIGN(y_stride / 2, 16)
+ *       plane 0 (Y):  offset = 0,               stride = y_stride, step = 1
+ *       plane 1 (Cr): offset = y_size,          stride = c_stride, step = 1
+ *       plane 2 (Cb): offset = y_size + c_size, stride = c_stride, step = 1
+ */
+struct vine_yuv_layout {
+    uint32_t y_offset;
+    uint32_t cb_offset;
+    uint32_t cr_offset;
+    uint32_t y_stride;
+    uint32_t c_stride;
+    uint32_t chroma_step;
+    uint32_t total_size;
+    uint32_t alloc_size;
+};
+
+static uint32_t align_up(uint32_t v, uint32_t a) {
+    return (v + (a - 1u)) & ~(a - 1u);
+}
+
+int vine_yuv_layout_calc(uint32_t w, uint32_t h, uint32_t drmformat,
+                         struct vine_yuv_layout* out) {
+    if (!out || w == 0 || h == 0) return -EINVAL;
+    memset(out, 0, sizeof *out);
+    uint64_t ch = ((uint64_t)h + 1u) / 2u;
+    uint64_t y_size, c_size, total;
+
+    if (drmformat == FOURCC('Y', 'U', '1', '2')) {
+        uint32_t ys = w;
+        uint32_t cs = (w + 1u) / 2u;
+        y_size = (uint64_t)ys * h;
+        c_size = (uint64_t)cs * ch;
+        total = y_size + 2u * c_size;
+        if (total > UINT32_MAX - 4095u) return -EOVERFLOW;
+        out->y_offset = 0;
+        out->cb_offset = (uint32_t)y_size;
+        out->cr_offset = (uint32_t)(y_size + c_size);
+        out->y_stride = ys;
+        out->c_stride = cs;
+        out->chroma_step = 1;
+        out->total_size = (uint32_t)total;
+        out->alloc_size = align_up((uint32_t)total, 4096u);
+        return 0;
+    }
+    if (drmformat == FOURCC('Y', 'V', '1', '2')) {
+        uint32_t ys = align_up(w, 16u);
+        uint32_t cs = align_up(ys / 2u, 16u);
+        y_size = (uint64_t)ys * h;
+        c_size = (uint64_t)cs * ch;
+        total = y_size + 2u * c_size;
+        if (total > UINT32_MAX - 4095u) return -EOVERFLOW;
+        out->y_offset = 0;
+        out->cr_offset = (uint32_t)y_size;
+        out->cb_offset = (uint32_t)(y_size + c_size);
+        out->y_stride = ys;
+        out->c_stride = cs;
+        out->chroma_step = 1;
+        out->total_size = (uint32_t)total;
+        out->alloc_size = align_up((uint32_t)total, 4096u);
+        return 0;
+    }
+    if (drmformat == FOURCC('N', 'V', '1', '2')) {
+        uint32_t ys = align_up(w, 16u);
+        y_size = (uint64_t)ys * h;
+        /* Match existing GPU allocation sizing: 2 * ALIGN(ys/2, 16) * ch >= ys * ch */
+        uint64_t gpu_c_plane = (uint64_t)align_up(ys / 2u, 16u) * ch;
+        total = y_size + 2u * gpu_c_plane;
+        if (total > UINT32_MAX - 4095u) return -EOVERFLOW;
+        out->y_offset = 0;
+        out->cb_offset = (uint32_t)y_size;
+        out->cr_offset = (uint32_t)(y_size + 1u);
+        out->y_stride = ys;
+        out->c_stride = ys;
+        out->chroma_step = 2;
+        out->total_size = (uint32_t)total;
+        out->alloc_size = align_up((uint32_t)total, 4096u);
+        return 0;
+    }
+    return -EINVAL;
+}
+
+typedef int (*android_log_print_fn)(int prio, const char* tag, const char* fmt, ...);
+static android_log_print_fn g_log_print = NULL;
+static int g_log_checked = 0;
+
+static void log_warn(const char* fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    if (!g_log_checked) {
+        g_log_checked = 1;
+        void* lib = dlopen("liblog.so", RTLD_LAZY);
+        if (lib) g_log_print = (android_log_print_fn)dlsym(lib, "__android_log_print");
+    }
+    if (g_log_print) g_log_print(5 /* ANDROID_LOG_WARN */, "VineGrallocGpu", "%s", buf);
+    else fprintf(stderr, "VineGrallocGpu: %s\n", buf);
+}
+
+static int alloc_shm_fd(uint32_t size, int fds[2]) {
+#ifdef __linux__
+    int fd = (int)syscall(SYS_memfd_create, "vine-gralloc-shm", MFD_CLOEXEC);
+    if (fd < 0) return -errno;
+    if (ftruncate(fd, (off_t)size) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    int dup_fd = dup(fd);
+    if (dup_fd < 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    fds[0] = fd;
+    fds[1] = dup_fd;
+    return 0;
+#else
+    (void)size;
+    (void)fds;
+    return -ENOSYS;
+#endif
+}
 
 /* gralloc_cb_bp.h's cb_handle_t, laid out by hand */
 #define CB_MAGIC 0xABFABF05u
@@ -176,7 +335,28 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
     if (format == FMT_RGB_888) format = FMT_RGBX_8888;
     struct format_info fi;
     if (format_info(format, &fi)) return -EINVAL;
+    int is_yuv = (format == FMT_YCBCR_420_888 || format == FMT_YV12);
+    int cpu_camera_only = !((uint32_t)usage & ~USAGE_CPU_CAMERA_ONLY_MASK);
     uint32_t s, size, target = PIPE_TEXTURE_2D, bind = BIND_RENDER_TARGET | BIND_SAMPLER_VIEW, width = w, height = h;
+    uint32_t id = 0;
+    int fds[2] = {-1, -1};
+
+    if (is_yuv && cpu_camera_only) {
+        /* CPU/camera-only YUV: back directly with shared memory without
+         * contacting the host GPU server. 0x23 uses tightly packed I420. */
+        uint32_t drm = (format == FMT_YV12) ? FOURCC('Y', 'V', '1', '2') : FOURCC('Y', 'U', '1', '2');
+        struct vine_yuv_layout lay;
+        int r = vine_yuv_layout_calc((uint32_t)w, (uint32_t)h, drm, &lay);
+        if (r) return r;
+        r = alloc_shm_fd(lay.alloc_size, fds);
+        if (r) return r;
+        fi.drm = drm;
+        s = lay.y_stride;
+        size = lay.alloc_size;
+        id = 0;
+        goto build_handle;
+    }
+
     if (format == FMT_BLOB) {
         target = PIPE_BUFFER;
         bind = BIND_LINEAR;
@@ -185,8 +365,11 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
         width = w * h;
         height = 1;
     } else if (!fi.bpp) {
-        s = (w + 15) & ~15u;
-        size = s * h + 2 * (((s / 2 + 15) & ~15u) * ((h + 1) / 2));
+        struct vine_yuv_layout lay;
+        int r = vine_yuv_layout_calc((uint32_t)w, (uint32_t)h, fi.drm, &lay);
+        if (r) return r;
+        s = lay.y_stride;
+        size = lay.alloc_size;
     } else {
         /* gfxstream transfers ColorBuffers tightly packed, whatever
          * stride the request names */
@@ -196,10 +379,18 @@ int vine_gpu_alloc(int w, int h, int format, int usage, const void** handle, int
     if (usage & (USAGE_HW_COMPOSER | USAGE_HW_FB)) bind |= BIND_SCANOUT;
     size = (size + 4095) & ~4095u;
     uint32_t req[12] = {1, target, fi.virgl, bind, width, height, size};
-    uint32_t id = 0;
-    int fds[2] = {-1, -1};
     int r = request(req, &id, fds);
-    if (r) return r;
+    if (r) {
+        if (is_yuv) {
+            /* Do not silently fall back to CPU shm when GPU/non-CPU usage bits
+             * are set: GPU consumers import hostHandle and reject/misread 0. */
+            log_warn("GPU YUV alloc failed: %d (%dx%d fmt=0x%x usage=0x%x); not falling back to shm",
+                     r, w, h, format, (uint32_t)usage);
+        }
+        return r;
+    }
+
+build_handle: ;
     cb_handle* cb = calloc(1, sizeof *cb);
     if (!cb) {
         close(fds[0]);
@@ -256,6 +447,8 @@ int vine_gpu_unregister(const void* handle) {
 }
 
 static int transfer(cb_handle* cb, int to_host) {
+    /* CPU-only shared-memory buffers have no host ColorBuffer. */
+    if (cb->hostHandle == 0) return 0;
     if (cb->format == FMT_BLOB) {
         /* CPU-only blobs (Codec2's linear buffers) are plain shared
          * memory: a reader may lock while the writer still holds its
@@ -289,26 +482,20 @@ int vine_gpu_lock(const void* handle, int usage, void** vaddr) {
 int vine_gpu_lock_ycbcr(const void* handle, int usage, struct vine_ycbcr* out) {
     cb_handle* cb = from(handle);
     if (!cb) return -EINVAL;
+    struct vine_yuv_layout lay;
+    int r = vine_yuv_layout_calc(width_of(cb), height_of(cb), cb->drmformat, &lay);
+    if (r) return r;
     void* p;
-    int r = vine_gpu_lock(handle, usage, &p);
+    r = vine_gpu_lock(handle, usage, &p);
     if (r) return r;
     uint8_t* y = p;
-    uint32_t h = height_of(cb), s = cb->stride;
     memset(out, 0, sizeof *out);
-    out->y = y;
-    out->ystride = s;
-    if (cb->format == FMT_YV12) {
-        uint32_t cs = (s / 2 + 15) & ~15u;
-        out->cr = y + s * h;
-        out->cb = y + s * h + cs * ((h + 1) / 2);
-        out->cstride = cs;
-        out->chroma_step = 1;
-    } else {
-        out->cb = y + s * h;
-        out->cr = y + s * h + 1;
-        out->cstride = s;
-        out->chroma_step = 2;
-    }
+    out->y = y + lay.y_offset;
+    out->cb = y + lay.cb_offset;
+    out->cr = y + lay.cr_offset;
+    out->ystride = lay.y_stride;
+    out->cstride = lay.c_stride;
+    out->chroma_step = lay.chroma_step;
     return 0;
 }
 
@@ -316,7 +503,7 @@ int vine_gpu_unlock(const void* handle) {
     cb_handle* cb = from(handle);
     if (!cb) return -EINVAL;
     int r = 0;
-    if (cb->lockState & USAGE_SW_WRITE_MASK) r = transfer(cb, 1) ? -EIO : 0;
+    if (cb->lockState & (USAGE_SW_WRITE_MASK | USAGE_CAMERA_OUTPUT)) r = transfer(cb, 1) ? -EIO : 0;
     cb->lockState = 0;
     return r;
 }
