@@ -136,10 +136,18 @@ target_link_options(vine_gralloc PRIVATE -Wl,-z,max-page-size=16384)
 # Copied into the guest as android.hardware.graphics.mapper@4.0-impl.so:
 # passthrough IMapper@4.0 shim wrapping gralloc0 (gralloc.vine / gralloc.default).
 if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    # Soname-only placeholder libs so libvine_mapper4.so records NEEDED libutils.so / libcutils.so.
+    # The shim's undefined android::RefBase and native_handle_* symbols are resolved from the
+    # guest vendor's copies of those libraries at dlopen time (same as stock mapper4-impl libs).
+    add_library(vine_stub_utils SHARED rootless/mapper4_stub.c)
+    target_link_options(vine_stub_utils PRIVATE -Wl,-soname,libutils.so)
+    add_library(vine_stub_cutils SHARED rootless/mapper4_stub.c)
+    target_link_options(vine_stub_cutils PRIVATE -Wl,-soname,libcutils.so)
+
     add_library(vine_mapper4 SHARED rootless/mapper4_shim.cpp)
     target_compile_options(vine_mapper4 PRIVATE -std=c++17 -fno-exceptions -fno-rtti -fvisibility=hidden)
-    target_link_libraries(vine_mapper4 PRIVATE log dl)
-    target_link_options(vine_mapper4 PRIVATE -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    target_link_libraries(vine_mapper4 PRIVATE log dl vine_stub_utils vine_stub_cutils)
+    target_link_options(vine_mapper4 PRIVATE -Wl,--no-as-needed -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
 # Preloaded into the guest's vold: emulated storage without FUSE
