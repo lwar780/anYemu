@@ -2,9 +2,8 @@ name: Cleanup Releases
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/cleanup-releases.yml
+  schedule:
+    - cron: '0 3 * * 0'
 
 permissions:
   actions: write
@@ -13,8 +12,9 @@ permissions:
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/github-script@v7
+      - uses: actions/github-script@v9
         with:
           script: |
             const { owner, repo } = context.repo;
@@ -41,11 +41,14 @@ jobs:
             const artifacts = await github.paginate(github.rest.actions.listArtifactsForRepo, {
               owner, repo, per_page: 100,
             });
+            const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
             let gone = 0;
+            let keptRecent = 0;
             for (const a of artifacts) {
+              if (a.created_at && new Date(a.created_at).getTime() > cutoff) { keptRecent++; continue; }
               try {
                 await github.rest.actions.deleteArtifact({ owner, repo, artifact_id: a.id });
                 gone++;
               } catch (e) { core.info(`artifact ${a.id}: ${e.message}`); }
             }
-            core.info(`deleted ${gone} artifacts`);
+            core.info(`deleted ${gone} artifacts, kept ${keptRecent} recent`);

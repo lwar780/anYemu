@@ -7,7 +7,6 @@ on:
     paths:
       - 'boxes/**'
       - 'tools/gsi_factory.py'
-      - '.github/workflows/gsi-factory.yml'
   workflow_dispatch:
     inputs:
       boxes:
@@ -34,8 +33,8 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Discover sources
@@ -52,7 +51,7 @@ jobs:
           echo '```json' >> "$GITHUB_STEP_SUMMARY"
           cat factory-plan.json >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: factory-plan
           path: factory-plan.json
@@ -66,12 +65,12 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.research.outputs.matrix) }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: factory-plan
       - name: Free disk space
-        uses: jlumbroso/free-disk-space@main
+        uses: jlumbroso/free-disk-space@v2.0.0
         with:
           tool-cache: true
           android: true
@@ -79,7 +78,7 @@ jobs:
           haskell: true
           large-packages: true
           swap-storage: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Download, verify, package and split
