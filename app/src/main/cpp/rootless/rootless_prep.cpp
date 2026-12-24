@@ -193,6 +193,14 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    task_profiles ServiceCapacityLow\n"
         "    override\n"
         "\n"
+        // Guest-side hardware bridge: mirrors the host app's state files in
+        // /run/user/1000 (telephony.json) into the properties TelephonyManager
+        // reads, so the guest shows the host's SIM/carrier state.
+        "service vine_host_bridge /system/bin/vine_host_bridge\n"
+        "    class core\n"
+        "    user root\n"
+        "    group root system\n"
+        "\n"
         // No keychords: init would open the input FIFOs and block until
         // the hwcomposer writes one
         "service bugreport /system/bin/dumpstate -d -p -z\n"
@@ -1460,6 +1468,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         !drop_vendor_hals(R, {"android.hardware.media.omx"}, error))
         return false;
     if (!copy_mode(o.lib_dir + "/libvine_lmkd.so", R + "/system/bin/vine_lmkd", 0755, error)) return false;
+    if (!copy_mode(o.lib_dir + "/libvine_host_bridge.so", R + "/system/bin/vine_host_bridge", 0755, error)) return false;
     // netd drives iptables through /system/bin/iptables-restore and
     // /system/bin/ip6tables-restore, which are symlinks to the guest's
     // multi-call /system/bin/iptables binary, and refuses to start when they

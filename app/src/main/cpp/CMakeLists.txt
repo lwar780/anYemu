@@ -119,6 +119,11 @@ target_link_options(vine_lmkd PRIVATE -static -Wl,-z,max-page-size=16384)
 add_executable(vine_iptables rootless/iptables_shim.c)
 target_link_options(vine_iptables PRIVATE -static -Wl,-z,max-page-size=16384)
 
+# Copied into the guest: mirrors the host hardware bridge state files in
+# /run/user/1000 (telephony.json) into the properties TelephonyManager reads
+add_executable(vine_host_bridge rootless/vine_host_bridge.c)
+target_link_options(vine_host_bridge PRIVATE -static -Wl,-z,max-page-size=16384)
+
 # Rootless guest audio: Waydroid's audio HAL connects to it, AAudio plays and records
 add_executable(vine_pulse
     audio/pulse/vine_pulse_main.cpp
@@ -221,7 +226,7 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
-set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables)
+set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables vine_host_bridge)
 if(TARGET vine_power_hal)
     list(APPEND VINE_GUEST_TOOLS vine_power_hal)
 if(TARGET vine_apex_service)
