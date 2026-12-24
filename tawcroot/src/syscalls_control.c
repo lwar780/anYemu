@@ -458,8 +458,10 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	}
 	case 7: { /* BPF_OBJ_GET */
 		unsigned long long path_ptr = 0;
-		if (a->b && a->c >= 8)
-			__builtin_memcpy(&path_ptr, (const void *)a->b, 8);
+		if (!a->b || a->c < 8)
+			return TAWC_EINVAL;
+		if (tawc_copy_from_guest(&path_ptr, sizeof(path_ptr), (const void *)a->b) != 0)
+			return TAWC_EFAULT;
 		const char *p = (const char *)(uintptr_t)path_ptr;
 		/* Emulate netd/connectivity and gpuMem BPF maps; let optional
 		 * subsystems (e.g. memevents) see ENOENT and degrade cleanly. */
@@ -470,35 +472,64 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
 		return fd;
 	}
+	case 1:  /* BPF_MAP_LOOKUP_ELEM */
 	case 4:  /* BPF_MAP_GET_NEXT_KEY */
 	case 21: /* BPF_MAP_LOOKUP_AND_DELETE_ELEM */
 		return TAWC_ENOENT;
+	case 2:  /* BPF_MAP_UPDATE_ELEM */
+	case 3:  /* BPF_MAP_DELETE_ELEM */
+		return 0;
 	case 24: /* BPF_MAP_LOOKUP_BATCH */
 	case 25: /* BPF_MAP_LOOKUP_AND_DELETE_BATCH */
 	case 27: /* BPF_MAP_DELETE_BATCH */
 		if (a->b && a->c >= 36) {
 			unsigned int zero = 0;
-			__builtin_memcpy((unsigned char *)a->b + 32, &zero, 4);
+			(void)tawc_copy_to_guest((unsigned char *)a->b + 32, &zero, sizeof(zero));
 		}
 		return TAWC_ENOENT;
 	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
-		if (a->b && a->c >= 16) {
-			unsigned int bpf_fd = 0, info_len = 0;
-			unsigned long long info_ptr = 0;
-			const unsigned char *u = (const unsigned char *)a->b;
-			__builtin_memcpy(&bpf_fd, u + 0, 4);
-			__builtin_memcpy(&info_len, u + 4, 4);
-			__builtin_memcpy(&info_ptr, u + 8, 8);
-			if (info_ptr && info_len > 0 && info_len <= 4096) {
-				unsigned char *dst = (unsigned char *)(uintptr_t)info_ptr;
-				struct bpf_stub_meta m = g_bpf_meta[bpf_fd & 1023];
-				unsigned int hdr[5] = {m.type ? m.type : 1U, 1U,
-						       m.key_size ? m.key_size : 4U,
-						       m.value_size ? m.value_size : 4U, 64U};
-				__builtin_memset(dst, 0, info_len);
-				unsigned int n = info_len < sizeof(hdr) ? info_len : (unsigned int)sizeof(hdr);
-				__builtin_memcpy(dst, hdr, n);
+		if (!a->b || a->c < 16)
+			return TAWC_EINVAL;
+		unsigned char req[16];
+		if (tawc_copy_from_guest(req, sizeof(req), (const void *)a->b) != 0)
+			return TAWC_EFAULT;
+		unsigned int bpf_fd = 0, info_len = 0;
+		unsigned long long info_ptr = 0;
+		__builtin_memcpy(&bpf_fd, req + 0, 4);
+		__builtin_memcpy(&info_len, req + 4, 4);
+		__builtin_memcpy(&info_ptr, req + 8, 8);
+		if (info_ptr && info_len > 0 && info_len <= 4096) {
+			unsigned char *dst = (unsigned char *)(uintptr_t)info_ptr;
+			struct bpf_stub_meta m = g_bpf_meta[bpf_fd & 1023];
+			unsigned int hdr[5] = {m.type ? m.type : 1U, 1U,
+					       m.key_size ? m.key_size : 4U,
+					       m.value_size ? m.value_size : 4U, 64U};
+			unsigned char info[84];
+			__builtin_memset(info, 0, sizeof(info));
+			__builtin_memcpy(info, hdr, sizeof(hdr));
+			unsigned int n = info_len < sizeof(info) ? info_len : (unsigned int)sizeof(info);
+			if (tawc_copy_to_guest(dst, info, n) != 0)
+				return TAWC_EFAULT;
+			if (info_len > sizeof(info)) {
+				unsigned char zeros[64];
+				__builtin_memset(zeros, 0, sizeof(zeros));
+				unsigned int off = sizeof(info);
+				while (off < info_len) {
+					unsigned int chunk = info_len - off;
+					if (chunk > sizeof(zeros))
+						chunk = sizeof(zeros);
+					if (tawc_copy_to_guest(dst + off, zeros, chunk) != 0)
+						return TAWC_EFAULT;
+					off += chunk;
+				}
 			}
+		}
+		return 0;
+	}
+	case 16: { /* BPF_PROG_QUERY */
+		if (a->b && a->c >= 44) {
+			unsigned int zero = 0;
+			(void)tawc_copy_to_guest((unsigned char *)a->b + 40, &zero, sizeof(zero));
 		}
 		return 0;
 	}
