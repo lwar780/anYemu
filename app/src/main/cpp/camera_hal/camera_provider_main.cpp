@@ -361,6 +361,26 @@ std::map<std::string, int32_t> g_torch_levels;
 AIBinder_Class* g_device_class = nullptr;
 AIBinder_Class* g_session_class = nullptr;
 
+// libbinder_ndk refuses to transact on a remote binder until a class is
+// associated with it, so callbacks need one even though we never serve it.
+AIBinder_Class* callback_class(const char* descriptor) {
+    return AIBinder_Class_define(
+        descriptor, [](void* args) -> void* { return args; }, [](void*) {},
+        [](AIBinder*, transaction_code_t, const AParcel*, AParcel*) -> binder_status_t {
+            return STATUS_UNKNOWN_TRANSACTION;
+        });
+}
+
+bool associate_device_callback(AIBinder* cb) {
+    static AIBinder_Class* const cls = callback_class(kDeviceCallbackDescriptor);
+    return cb && cls && AIBinder_associateClass(cb, cls);
+}
+
+bool associate_provider_callback(AIBinder* cb) {
+    static AIBinder_Class* const cls = callback_class(kProviderCallbackDescriptor);
+    return cb && cls && AIBinder_associateClass(cb, cls);
+}
+
 bool ensure_camera_list_locked(std::string* err = nullptr) {
     if (!g_client) {
         g_client = std::make_unique<vine::camera::VineCameraClient>(
@@ -1117,6 +1137,11 @@ binder_status_t on_device_transact(AIBinder* binder, transaction_code_t code,
             if (AParcel_readStrongBinder(in, &callback) != STATUS_OK) {
                 return write_service_error(out, kStatusIllegalArgument, "missing callback binder");
             }
+            if (!associate_device_callback(callback)) {
+                if (callback) AIBinder_decStrong(callback);
+                LOGE("open(%s): callback is not an ICameraDeviceCallback", cam_id.c_str());
+                return write_service_error(out, kStatusIllegalArgument, "bad callback binder");
+            }
             vine::camera::CameraInfo info;
             std::string err;
             bool ok = false;
@@ -1226,6 +1251,7 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
         case TX_PROVIDER_SET_CALLBACK: {
             AIBinder* cb = nullptr;
             AParcel_readStrongBinder(in, &cb);
+            if (cb && !associate_provider_callback(cb)) LOGW("provider callback has an unexpected class");
             {
                 std::lock_guard<std::mutex> lk(g_mu);
                 if (g_provider_callback) AIBinder_decStrong(g_provider_callback);
