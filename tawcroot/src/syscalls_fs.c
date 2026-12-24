@@ -1263,7 +1263,12 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		     (memcmp(p, "/system_ext/", 12) == 0) ||
 		     (memcmp(p, "/product/", 9) == 0) ||
 		     (memcmp(p, "/vendor/", 8) == 0) ||
-		     (memcmp(p, "/apex/", 6) == 0))))
+		     (memcmp(p, "/apex/", 6) == 0) ||
+		     /* ColorOS/Oplus images live on my_* partitions (e.g. the
+		      * WebView APK on /my_product) and odm/oem. */
+		     (memcmp(p, "/my_", 4) == 0) ||
+		     (memcmp(p, "/odm/", 5) == 0) ||
+		     (memcmp(p, "/oem/", 5) == 0))))
 			return TAWC_EROFS;
 	}
 	/* W_OK probes declare write intent: the kernel answers EROFS for

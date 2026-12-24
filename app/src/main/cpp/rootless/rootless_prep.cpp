@@ -1615,6 +1615,15 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char bne_val17[4] = {0xc1, 0x05, 0x00, 0x54};
         (void)patch_at(bpfjni, 0x4aac, bne_key17, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x4b4c, bne_val17, nop, sizeof nop);
+        // ColorOS 17 LocalNetEventHandler::GetRingbuf: don't abort() when the local-network
+        // BPF ringbuf cannot be initialized under fake capabilities; Java degrades to a null fd.
+        static const unsigned char cbnz_ringbuf[4] = {0xe8, 0x01, 0x00, 0x35};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xf5e4,
+                       cbnz_ringbuf, nop, sizeof nop);
+        // Same for LoopbackEventHandler::GetPoller's ringbuf init failure branch.
+        static const unsigned char cbnz_loopback[4] = {0x48, 0x0a, 0x00, 0x35};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0x1227c,
+                       cbnz_loopback, nop, sizeof nop);
     }
     keep_guest_awake(l);
     return mkdirs_or_fail(l.run + "/pulse", error);

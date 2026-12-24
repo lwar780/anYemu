@@ -409,6 +409,7 @@ struct bpf_stub_meta {
 	unsigned int type;
 	unsigned int key_size;
 	unsigned int value_size;
+	unsigned int zero_on_lookup; /* LOOKUP_ELEM returns a zeroed value instead of ENOENT */
 };
 
 static struct bpf_stub_meta g_bpf_meta[1024];
@@ -426,22 +427,24 @@ static int bpf_path_has(const char *s, const char *sub)
 
 static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 {
-	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 4};
-	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8};
-	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1};
-	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8};
-	if (bpf_path_has(p, "app_uid_stats_map"))       return (struct bpf_stub_meta){1, 4, 32};
-	if (bpf_path_has(p, "iface_stats_map"))         return (struct bpf_stub_meta){1, 4, 32};
-	if (bpf_path_has(p, "iface_index_name_map"))    return (struct bpf_stub_meta){1, 4, 16};
-	if (bpf_path_has(p, "stats_map"))               return (struct bpf_stub_meta){1, 16, 32};
-	if (bpf_path_has(p, "uid_counterset_map"))      return (struct bpf_stub_meta){1, 4, 1};
-	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1};
-	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8};
-	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4};
-	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 24, 1};
-	if (bpf_path_has(p, "gpuMem") || bpf_path_has(p, "gpu_mem")) return (struct bpf_stub_meta){1, 8, 8};
-	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 8};
-	return (struct bpf_stub_meta){1, 4, 4};
+	/* BpfNetworkStats reads map_netd_configuration_map key 1 (32-byte struct)
+	 * and treats ENOENT as fatal; a zeroed value is a valid idle config. */
+	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 32, 1};
+	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8, 0};
+	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
+	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8, 0};
+	if (bpf_path_has(p, "app_uid_stats_map"))       return (struct bpf_stub_meta){1, 4, 32, 0};
+	if (bpf_path_has(p, "iface_stats_map"))         return (struct bpf_stub_meta){1, 4, 32, 0};
+	if (bpf_path_has(p, "iface_index_name_map"))    return (struct bpf_stub_meta){1, 4, 16, 0};
+	if (bpf_path_has(p, "stats_map"))               return (struct bpf_stub_meta){1, 16, 32, 0};
+	if (bpf_path_has(p, "uid_counterset_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
+	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1, 0};
+	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8, 0};
+	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4, 0};
+	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 24, 1, 0};
+	if (bpf_path_has(p, "gpuMem") || bpf_path_has(p, "gpu_mem")) return (struct bpf_stub_meta){1, 8, 8, 0};
+	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 8, 0};
+	return (struct bpf_stub_meta){1, 4, 4, 0};
 }
 
 static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
@@ -453,7 +456,7 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	case 0: /* BPF_MAP_CREATE */
 	case 5: /* BPF_PROG_LOAD */ {
 		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
-		if (fd >= 0) g_bpf_meta[fd & 1023] = (struct bpf_stub_meta){1, 4, 4};
+		if (fd >= 0) g_bpf_meta[fd & 1023] = (struct bpf_stub_meta){1, 4, 4, 0};
 		return fd;
 	}
 	case 7: { /* BPF_OBJ_GET */
@@ -472,7 +475,26 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
 		return fd;
 	}
-	case 1:  /* BPF_MAP_LOOKUP_ELEM */
+	case 1: { /* BPF_MAP_LOOKUP_ELEM */
+		if (a->b && a->c >= 24) {
+			unsigned char req[24];
+			if (tawc_copy_from_guest(req, sizeof(req), (const void *)a->b) == 0) {
+				unsigned int map_fd = 0;
+				unsigned long long val_ptr = 0;
+				__builtin_memcpy(&map_fd, req + 0, 4);
+				__builtin_memcpy(&val_ptr, req + 16, 8);
+				struct bpf_stub_meta m = g_bpf_meta[map_fd & 1023];
+				if (m.zero_on_lookup && val_ptr && m.value_size > 0 && m.value_size <= 64) {
+					unsigned char z[64];
+					__builtin_memset(z, 0, sizeof(z));
+					if (tawc_copy_to_guest((void *)(uintptr_t)val_ptr, z,
+							       (unsigned int)m.value_size) == 0)
+						return 0;
+				}
+			}
+		}
+		return TAWC_ENOENT;
+	}
 	case 4:  /* BPF_MAP_GET_NEXT_KEY */
 	case 21: /* BPF_MAP_LOOKUP_AND_DELETE_ELEM */
 		return TAWC_ENOENT;
@@ -482,11 +504,14 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	case 24: /* BPF_MAP_LOOKUP_BATCH */
 	case 25: /* BPF_MAP_LOOKUP_AND_DELETE_BATCH */
 	case 27: /* BPF_MAP_DELETE_BATCH */
-		if (a->b && a->c >= 36) {
+		/* Empty-map success: bpf_attr batch has in_batch@0, out_batch@8,
+		 * keys@16, values@24, count@32, map_fd@36. Returning -ENOENT
+		 * makes libnetworkstats report a parse failure. */
+		if (a->b && a->c >= 40) {
 			unsigned int zero = 0;
 			(void)tawc_copy_to_guest((unsigned char *)a->b + 32, &zero, sizeof(zero));
 		}
-		return TAWC_ENOENT;
+		return 0;
 	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
 		if (!a->b || a->c < 16)
 			return TAWC_EINVAL;
