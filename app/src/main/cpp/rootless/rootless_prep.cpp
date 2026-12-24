@@ -1024,6 +1024,68 @@ bool patch_hwcomposer_threadpool(const std::string& path) {
     return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
 }
 
+// Older waydroid hwcomposer builds (e.g. the OneUI 9.5 vendor image) predate
+// upstream's null-handle guard (android_hardware_waydroid b5f7e35): at early
+// boot SurfaceFlinger passes a layer with a null buffer handle and
+// create_android_wl_buffer() dereferences it (SIGSEGV at ldrsw x8,[x21,#8]).
+// Return a null buffer instead: patch `ldrsw x8,[x21,#8]` into
+// `cbz x21, cave`, where the cave (the 3 NOPs before the `ret` of the
+// __arm64 jump-table stub) does `str xzr,[x23]` (sret = nullptr) and branches
+// to the function's restore epilogue.
+bool patch_hwcomposer_null_handle(const std::string& path) {
+    const auto f = read_file(path);
+    if (!f) return false;
+    static constexpr unsigned char kPattern[8] = {
+        0xf5, 0x03, 0x02, 0xaa,  // mov x21, x2   (handle)
+        0xf4, 0x03, 0x01, 0xaa,  // mov x20, x1   (metadata)
+    };
+    static constexpr unsigned char kLdrsw[4] = {0xa8, 0x0a, 0x80, 0xb9};  // ldrsw x8, [x21, #8]
+    static constexpr unsigned char kCave[16] = {
+        0x1f, 0x20, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5,  // nop
+        0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6,  // nop; ret
+    };
+    size_t match_off = std::string::npos;
+    size_t matches = 0;
+    size_t pos = 0;
+    while (pos + 24 <= f->size()) {
+        const size_t hit = f->find(reinterpret_cast<const char*>(kPattern), pos, sizeof(kPattern));
+        if (hit == std::string::npos || hit + 24 > f->size()) break;
+        // 0x39404..0x39418: mov; mov; stur x8,[x29,#-8]; bl; movi; ldrsw
+        uint32_t movi = 0;
+        memcpy(&movi, f->data() + hit + 16, sizeof(movi));
+        if (movi == 0x6f00e400u && memcmp(f->data() + hit + 20, kLdrsw, 4) == 0) {
+            match_off = hit;
+            ++matches;
+            if (matches > 1) return false;
+        }
+        pos = hit + 1;
+    }
+    if (matches != 1) return false;
+    // The cave must be before the function and the epilogue is at pattern+0x158
+    // (ldp x20, x19, [sp, #0x80]).
+    const size_t cave = f->find(reinterpret_cast<const char*>(kCave), 0, sizeof(kCave));
+    if (cave == std::string::npos || cave >= match_off) return false;
+    uint32_t epi = 0;
+    memcpy(&epi, f->data() + match_off + 0x158, sizeof(epi));
+    if (epi != 0xa9484ff4u) return false;
+    const size_t ldrsw_off = match_off + 20;
+    const int64_t cbz_imm = (static_cast<int64_t>(cave) - static_cast<int64_t>(ldrsw_off)) / 4;
+    const int64_t b_imm = (static_cast<int64_t>(match_off + 0x158) - static_cast<int64_t>(cave + 8)) / 4;
+    if (cbz_imm < -(1 << 18) || cbz_imm >= (1 << 18) || b_imm < -(1 << 25) || b_imm >= (1 << 25))
+        return false;
+    const uint32_t cbz = 0xb4000000u | ((static_cast<uint32_t>(cbz_imm) & 0x7ffffu) << 5) | 21u;
+    const uint32_t str_xzr = 0xf90002ffu;  // str xzr, [x23]
+    const uint32_t b = 0x14000000u | (static_cast<uint32_t>(b_imm) & 0x03ffffffu);
+    std::string out = *f;
+    memcpy(&out[ldrsw_off], &cbz, 4);
+    memcpy(&out[cave], &str_xzr, 4);
+    memcpy(&out[cave + 4], &b, 4);
+    struct stat st{};
+    mode_t mode = 0644;
+    if (stat(path.c_str(), &st) == 0) mode = st.st_mode & 0777;
+    return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
+}
+
 static void set_settings_xml_value(const std::string& path, const std::string& name,
                                    const std::string& value) {
     const auto text = read_file(path);
@@ -1329,10 +1391,21 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                 std::string out;
                 bool changed = false;
                 for (const auto& line : split_lines(*rc)) {
-                    if (line.rfind("service zygote ", 0) == 0 &&
-                        line.find("--abi-list=") == std::string::npos) {
-                        out += line + " --abi-list=" + abilist + "\n";
-                        changed = true;
+                    if (line.rfind("service zygote ", 0) == 0) {
+                        std::string fixed = line;
+                        const size_t p = fixed.find("--abi-list=");
+                        if (p == std::string::npos) {
+                            fixed += " --abi-list=" + abilist;
+                        } else {
+                            // The image may hard-code the pre-rewrite 32+64 abilist;
+                            // it must equal ro.product.cpu.abilist after props_64bit_only.
+                            const size_t v = p + 11;
+                            const size_t e = fixed.find(' ', v);
+                            fixed = fixed.substr(0, v) + abilist +
+                                    (e == std::string::npos ? "" : fixed.substr(e));
+                        }
+                        if (fixed != line) changed = true;
+                        out += fixed + "\n";
                     } else {
                         out += line + "\n";
                     }
@@ -1411,6 +1484,26 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     }
     // Avoid libhidlbase threadpool shrink assert race inside hwc_binder_thread.
     (void)patch_hwcomposer_threadpool(hw + "/hwcomposer.waydroid.so");
+    // Old waydroid HWC builds crash on an early-boot layer with a null buffer handle.
+    (void)patch_hwcomposer_null_handle(hw + "/hwcomposer.waydroid.so");
+    // Android 17 SurfaceFlinger registers the AIDL service SurfaceFlingerAIDL; without
+    // `interface aidl SurfaceFlingerAIDL` init cannot start it on demand and
+    // system_server waits forever (OneUI 9.5).
+    {
+        const std::string sf_rc = R + "/system/etc/init/surfaceflinger.rc";
+        if (const auto text = read_file(sf_rc)) {
+            if (text->find("interface aidl SurfaceFlingerAIDL") == std::string::npos &&
+                text->find("service surfaceflinger ") != std::string::npos) {
+                std::string out;
+                for (const auto& line : split_lines(*text)) {
+                    out += line + "\n";
+                    if (line.rfind("service surfaceflinger ", 0) == 0)
+                        out += "    interface aidl SurfaceFlingerAIDL\n";
+                }
+                if (!write_mode(sf_rc, out, 0644, error)) return false;
+            }
+        }
+    }
     if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
     if (modern_vendor) {
