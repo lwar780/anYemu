@@ -17,18 +17,6 @@ size_t align_up(size_t val, size_t alignment) {
     return rem == 0 ? val : val + (alignment - rem);
 }
 
-size_t type_alignment(uint8_t type) {
-    switch (type) {
-        case TYPE_BYTE:     return 1;
-        case TYPE_INT32:    return 4;
-        case TYPE_FLOAT:    return 4;
-        case TYPE_INT64:    return 8;
-        case TYPE_DOUBLE:   return 8;
-        case TYPE_RATIONAL: return 4;
-        default:            return 8;
-    }
-}
-
 uint8_t facing_name_to_u8(const std::string& s) {
     if (s == "front")    return 0;  // ANDROID_LENS_FACING_FRONT
     if (s == "back")     return 1;  // ANDROID_LENS_FACING_BACK
@@ -159,9 +147,12 @@ std::vector<uint8_t> CameraMetadataBuilder::build() const {
     for (size_t i = 0; i < sorted.size(); ++i) {
         const size_t nbytes = sorted[i]->bytes.size();
         if (nbytes > 4) {
-            data_cursor = align_up(data_cursor, type_alignment(sorted[i]->type));
+            // AOSP validate_camera_metadata_structure() requires every out-of-line
+            // entry's data to be aligned to DATA_ALIGNMENT (8) and its data size
+            // padded to a multiple of 8 (camera_metadata.c: ALIGN_TO(data_bytes, 8)).
+            data_cursor = align_up(data_cursor, kMetadataAlignment);
             offsets[i] = static_cast<uint32_t>(data_cursor);
-            data_cursor += nbytes;
+            data_cursor += align_up(nbytes, kMetadataAlignment);
         }
     }
     const size_t data_capacity = align_up(data_cursor, kMetadataAlignment);
@@ -269,12 +260,13 @@ bool validate_camera_metadata(const uint8_t* data, size_t size, std::string* err
         }
         const size_t nbytes = elem_sz * static_cast<size_t>(raw.count);
         if (nbytes > 4) {
-            if ((raw.data.offset % type_alignment(raw.type)) != 0) {
+            if ((raw.data.offset % kMetadataAlignment) != 0) {
                 if (err) *err = "metadata entry data offset misaligned";
                 return false;
             }
+            const size_t padded = align_up(nbytes, kMetadataAlignment);
             if (raw.data.offset > hdr.data_count ||
-                nbytes > static_cast<size_t>(hdr.data_count) - raw.data.offset) {
+                padded > static_cast<size_t>(hdr.data_count) - raw.data.offset) {
                 if (err) *err = "metadata entry data out of bounds";
                 return false;
             }
