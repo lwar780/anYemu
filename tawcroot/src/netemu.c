@@ -75,9 +75,7 @@
 #define NE_LINKS 2
 #define NE_ADDRS 32
 #define NE_SUBS 64
-/* netd's rtnetlink rule messages use 18 iovecs; keep headroom for routes,
- * XFRM and SockDiag requests too. */
-#define NE_MAX_IOV 64
+#define NE_MAX_IOV 16
 #define NE_OUT_CAP TAWCROOT_PATH_SCRATCH_SIZE
 
 struct ne_link { int32_t index; uint32_t flags, mtu; uint16_t type; uint8_t mac[6]; char name[16]; };
@@ -635,6 +633,24 @@ static long gather(struct ne_iov *iov, uint64_t giov, uint64_t n)
 	return (long)n;
 }
 
+static long nl_process(long fd, uint32_t port, const char *in, size_t total)
+{
+	struct ne_map map;
+	long e = state_open(&map, 0);
+	if (e < 0) return e;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	struct ne_out o = { fd, port, scratch->buf[0], 4 };
+	for (size_t off = 0; off + NLMSG_HDRLEN <= total;) {
+		const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
+		if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
+		rt_request(map.s, h, &o);
+		off += NLMSG_ALIGN(h->nlmsg_len);
+	}
+	out_flush(&o);
+	state_close(&map);
+	return (long)total;
+}
+
 static long nl_write(long fd, uint32_t port, const struct ne_iov *iov, int n)
 {
 	uint64_t total = 0;
@@ -649,19 +665,30 @@ static long nl_write(long fd, uint32_t port, const struct ne_iov *iov, int n)
 			return TAWC_EFAULT;
 		off += (size_t)iov[i].len;
 	}
-	struct ne_map map;
-	long e = state_open(&map, 0);
-	if (e < 0) return e;
-	struct ne_out o = { fd, port, scratch->buf[1], 4 };
-	for (off = 0; off + NLMSG_HDRLEN <= total;) {
-		const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
-		if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
-		rt_request(map.s, h, &o);
-		off += NLMSG_ALIGN(h->nlmsg_len);
+	return nl_process(fd, port, in, (size_t)total);
+}
+
+/* writev() on a netlink stub: netd's rtnetlink rule requests exceed the
+ * fixed iovec array used for sendmsg, so stream the guest's iovecs straight
+ * into the scratch buffer (no large stack frame). */
+static long nl_write_guestv(long fd, uint32_t port, uint64_t giov, uint64_t n)
+{
+	if (n > 1024) return TAWC_EMSGSIZE;
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *in = scratch->buf[0];
+	size_t total = 0;
+	for (uint64_t i = 0; i < n; ++i) {
+		struct ne_iov v;
+		if (tawc_copy_from_guest(&v, sizeof v,
+					 (const void *)(uintptr_t)(giov + i * sizeof v)) < 0)
+			return TAWC_EFAULT;
+		if (v.len > TAWCROOT_PATH_SCRATCH_SIZE - total) return TAWC_EMSGSIZE;
+		if (v.len && tawc_copy_from_guest(in + total, (size_t)v.len,
+						  (const void *)(uintptr_t)v.base) < 0)
+			return TAWC_EFAULT;
+		total += (size_t)v.len;
 	}
-	out_flush(&o);
-	state_close(&map);
-	return (long)total;
+	return nl_process(fd, port, in, total);
 }
 
 /* Receive one datagram into the guest's buffers, presenting it as from
@@ -869,9 +896,7 @@ long tawcroot_netemu_call(const tawcroot_syscall_args *a, ucontext_t *uc)
 	case TAWC_SYS_writev:
 		/* netd sends rtnetlink requests via writev() on netlink stubs. */
 		if (a->c < 0) return TAWC_EINVAL;
-		n = gather(iov, (uint64_t)a->b, (uint64_t)a->c);
-		if (n < 0) return n;
-		return nl_write(a->a, port, iov, (int)n);
+		return nl_write_guestv(a->a, port, (uint64_t)a->b, (uint64_t)a->c);
 	case TAWC_SYS_sendmsg:
 		if (!a->b || tawc_copy_from_guest(&mh, sizeof mh, (const void *)(uintptr_t)a->b) < 0)
 			return TAWC_EFAULT;
