@@ -427,9 +427,11 @@ static int bpf_path_has(const char *s, const char *sub)
 
 static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 {
-	/* BpfNetworkStats reads map_netd_configuration_map key 1 (32-byte struct)
-	 * and treats ENOENT as fatal; a zeroed value is a valid idle config. */
-	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 32, 1};
+	/* BpfNetworkStats and DnsBpfHelper both open map_netd_configuration_map
+	 * as BpfMapRO<uint32_t, uint32_t>. Keep value_size=4 so abortOnMismatch
+	 * in libnetd_resolv.so passes, and zero_on_lookup=1 so lookup returns a
+	 * zeroed 4-byte idle config instead of ENOENT. */
+	if (bpf_path_has(p, "configuration_map"))       return (struct bpf_stub_meta){2, 4, 4, 1};
 	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8, 0};
 	if (bpf_path_has(p, "uid_permission_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "cookie_tag_map"))          return (struct bpf_stub_meta){1, 8, 8, 0};
