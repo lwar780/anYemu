@@ -12,6 +12,8 @@
 #include <cstring>
 #include <sstream>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
 namespace vine::camera {
 
@@ -474,8 +476,25 @@ VineCameraClient::VineCameraClient(std::string socket_path)
 
 VineCameraClient::~VineCameraClient() { disconnect(); }
 
-bool VineCameraClient::connect(std::string* err) {
-    disconnect();
+bool VineCameraClient::is_connected() const {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    return fd_ >= 0;
+}
+
+void VineCameraClient::set_io_timeout_ms(int timeout_ms) {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    io_timeout_ms_ = (timeout_ms > 0) ? timeout_ms : kDefaultIoTimeoutMs;
+    if (fd_ >= 0) {
+        struct timeval tv{};
+        tv.tv_sec = io_timeout_ms_ / 1000;
+        tv.tv_usec = (io_timeout_ms_ % 1000) * 1000;
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
+}
+
+bool VineCameraClient::connect_locked(std::string* err) {
+    disconnect_locked();
     fd_ = vine_bridge_connect(socket_path_.c_str());
     if (fd_ < 0) {
         if (err) {
@@ -483,19 +502,36 @@ bool VineCameraClient::connect(std::string* err) {
         }
         return false;
     }
+    if (io_timeout_ms_ > 0) {
+        struct timeval tv{};
+        tv.tv_sec = io_timeout_ms_ / 1000;
+        tv.tv_usec = (io_timeout_ms_ % 1000) * 1000;
+        ::setsockopt(fd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        ::setsockopt(fd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    }
     return true;
 }
 
-void VineCameraClient::disconnect() {
+bool VineCameraClient::connect(std::string* err) {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    return connect_locked(err);
+}
+
+void VineCameraClient::disconnect_locked() {
     if (fd_ >= 0) {
         ::close(fd_);
         fd_ = -1;
     }
 }
 
-bool VineCameraClient::ensure_connected(std::string* err) {
+void VineCameraClient::disconnect() {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    disconnect_locked();
+}
+
+bool VineCameraClient::ensure_connected_locked(std::string* err) {
     if (fd_ >= 0) return true;
-    return connect(err);
+    return connect_locked(err);
 }
 
 bool VineCameraClient::transact(uint16_t subsys, uint16_t opcode,
@@ -503,12 +539,18 @@ bool VineCameraClient::transact(uint16_t subsys, uint16_t opcode,
                                 std::string& resp_payload,
                                 int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
                                 std::string* err) {
-    if (!ensure_connected(err)) return false;
+    std::lock_guard<std::mutex> lk(io_mu_);
+    if (!ensure_connected_locked(err)) return false;
 
     const uint32_t seq = next_seq_++;
     if (vine_bridge_send(fd_, subsys, opcode, 0, seq, req_payload, req_len, nullptr, 0) != 0) {
-        if (err) *err = std::string("vine_bridge_send failed: ") + std::strerror(errno);
-        disconnect();
+        const int saved = errno;
+        if (err) {
+            *err = (saved == EAGAIN || saved == EWOULDBLOCK)
+                       ? "vine_bridge_send timed out"
+                       : std::string("vine_bridge_send failed: ") + std::strerror(saved);
+        }
+        disconnect_locked();
         return false;
     }
 
@@ -518,11 +560,29 @@ bool VineCameraClient::transact(uint16_t subsys, uint16_t opcode,
                                     static_cast<unsigned int>(buf.size()),
                                     resp_fds, resp_fd_cap);
     if (rc <= 0) {
+        const int saved = errno;
         if (err) {
-            *err = (rc == 0) ? "vine_bridge server closed connection"
-                             : std::string("vine_bridge_recv failed: ") + std::strerror(errno);
+            if (rc == 0) {
+                *err = "vine_bridge server closed connection";
+            } else if (saved == EAGAIN || saved == EWOULDBLOCK) {
+                *err = "vine_bridge_recv timed out";
+            } else {
+                *err = std::string("vine_bridge_recv failed: ") + std::strerror(saved);
+            }
         }
-        disconnect();
+        disconnect_locked();
+        return false;
+    }
+    if (hdr.seq != seq) {
+        if (resp_fds && hdr.fd_count > 0) {
+            vine_bridge_close_fds(resp_fds, hdr.fd_count);
+            if (out_nfds) *out_nfds = 0;
+        }
+        if (err) {
+            *err = "vine_bridge seq mismatch (expected " + std::to_string(seq) +
+                   ", got " + std::to_string(hdr.seq) + ")";
+        }
+        disconnect_locked();
         return false;
     }
     buf.resize(hdr.payload_len);

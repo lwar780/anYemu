@@ -75,4 +75,20 @@ bool copy_jpeg_blob(const uint8_t* src, size_t jpeg_size,
                     uint8_t* dst, size_t dst_capacity,
                     std::string* err = nullptr);
 
+// Single place for format 0x23 (YUV_420_888) destination plane layout.
+// Returns false if dst_size is too small for the computed layout.
+bool compute_yuv420_dst_planes(uint8_t* dst_base, size_t dst_size,
+                               int32_t width, int32_t height,
+                               OutputPlaneDesc out_planes[3],
+                               std::string* err = nullptr);
+
+// Converts YUV_420_888 (3 planes: Y, U, V) to tightly-packed RGBA_8888
+// (BT.601 full range), respecting dst_row_stride in bytes.
+bool copy_yuv420_to_rgba8888(const uint8_t* src_base, size_t src_size,
+                             const std::vector<PlaneInfo>& src_planes,
+                             int32_t width, int32_t height,
+                             uint8_t* dst_rgba, size_t dst_size,
+                             int32_t dst_row_stride,
+                             std::string* err = nullptr);
+
 }  // namespace vine::camera

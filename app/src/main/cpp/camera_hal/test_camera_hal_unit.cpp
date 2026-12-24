@@ -11,6 +11,7 @@
  *   - extended VINE_CAM_LIST and frame metadata JSON parsing
  */
 #include "buffer_copy.h"
+#include "buffer_cache.h"
 #include "camera_metadata_builder.h"
 #include "torch_control.h"
 #include "vine_camera_client.h"
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fcntl.h>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -477,6 +479,100 @@ void test_aosp_tag_ids_and_camera_info_keys() {
     std::printf("[PASS] test_aosp_tag_ids_and_camera_info_keys\n");
 }
 
+void test_shared_fd_lifetime_and_multi_fd_cache() {
+    int pipe_a[2] = {-1, -1};
+    int pipe_b[2] = {-1, -1};
+    int pipe_c[2] = {-1, -1};
+    assert(::pipe(pipe_a) == 0);
+    assert(::pipe(pipe_b) == 0);
+    assert(::pipe(pipe_c) == 0);
+
+    const int raw_a = pipe_a[0];
+    const int raw_b = pipe_b[0];
+    const int raw_c = pipe_c[0];
+
+    vine::camera::BufferCache cache;
+    vine::camera::SharedFdList multi;
+    multi.push_back(vine::camera::make_shared_fd(raw_a));
+    multi.push_back(vine::camera::make_shared_fd(raw_b));
+    cache.put(0, 42, multi);
+    multi.clear();
+
+    // Capture thread takes a shared snapshot of all fds in the cache entry.
+    vine::camera::SharedFdList held = cache.get(0, 42);
+    assert(held.size() == 2);
+    assert(vine::camera::shared_fd_get(held[0]) == raw_a);
+    assert(vine::camera::shared_fd_get(held[1]) == raw_b);
+
+    // Replace entry, erase entry, and clear cache: held fds must stay open.
+    cache.put(0, 42, {vine::camera::make_shared_fd(raw_c)});
+    assert(::fcntl(raw_a, F_GETFD) != -1);
+    assert(::fcntl(raw_b, F_GETFD) != -1);
+
+    assert(cache.erase(0, 42));
+    assert(::fcntl(raw_a, F_GETFD) != -1);
+    assert(::fcntl(raw_b, F_GETFD) != -1);
+
+    cache.clear();
+    assert(::fcntl(raw_a, F_GETFD) != -1);
+    assert(::fcntl(raw_b, F_GETFD) != -1);
+
+    // Once the last shared owner releases them, the fds are closed.
+    held.clear();
+    assert(::fcntl(raw_a, F_GETFD) == -1);
+    assert(::fcntl(raw_b, F_GETFD) == -1);
+    assert(::fcntl(raw_c, F_GETFD) == -1);
+
+    ::close(pipe_a[1]);
+    ::close(pipe_b[1]);
+    ::close(pipe_c[1]);
+
+    std::printf("[PASS] test_shared_fd_lifetime_and_multi_fd_cache\n");
+}
+
+void test_yuv420_layout_and_rgba_conversion() {
+    constexpr int32_t kW = 4;
+    constexpr int32_t kH = 2;
+    // Neutral gray Y=128, U=128, V=128 -> R=G=B=128, A=255
+    std::vector<uint8_t> src(kW * kH + 2 * (kW / 2) * (kH / 2), 128);
+    // Set first pixel Y=180, U=128, V=255 -> R=255 (clamped), G<R, B=180<R
+    src[0] = 180;
+    src[kW * kH + (kW / 2) * (kH / 2)] = 255;
+
+    std::vector<vine::camera::PlaneInfo> planes(3);
+    planes[0] = {0, kW * kH, kW, 1};
+    planes[1] = {kW * kH, (kW / 2) * (kH / 2), kW / 2, 1};
+    planes[2] = {kW * kH + (kW / 2) * (kH / 2), (kW / 2) * (kH / 2), kW / 2, 1};
+
+    // Verify single-place format 0x23 layout helper.
+    std::vector<uint8_t> dst_yuv(src.size(), 0);
+    vine::camera::OutputPlaneDesc dst_planes[3]{};
+    std::string err;
+    assert(vine::camera::compute_yuv420_dst_planes(dst_yuv.data(), dst_yuv.size(), kW, kH, dst_planes, &err));
+    assert(dst_planes[0].data == dst_yuv.data());
+    assert(dst_planes[1].data == dst_yuv.data() + kW * kH);
+    assert(dst_planes[2].data == dst_yuv.data() + kW * kH + (kW / 2) * (kH / 2));
+    assert(!vine::camera::compute_yuv420_dst_planes(dst_yuv.data(), dst_yuv.size() - 1, kW, kH, dst_planes, &err));
+
+    // Verify BT.601 full-range YUV -> RGBA_8888 with padded row stride.
+    constexpr int32_t kStride = kW * 4 + 16;
+    std::vector<uint8_t> rgba(static_cast<size_t>(kStride) * kH, 0xCC);
+    assert(vine::camera::copy_yuv420_to_rgba8888(src.data(), src.size(), planes, kW, kH,
+                                                 rgba.data(), rgba.size(), kStride, &err));
+    // Pixel (0,0): R=255 (clamped), G<R, B<R, A=255
+    assert(rgba[0] == 255);
+    assert(rgba[1] < rgba[0]);
+    assert(rgba[2] < rgba[0]);
+    assert(rgba[3] == 255);
+    // Padding bytes untouched
+    assert(rgba[kW * 4] == 0xCC);
+    // Pixel (2,0) on right half: neutral gray (Y=128, U=128, V=128)
+    const uint8_t* p2 = rgba.data() + 2 * 4;
+    assert(p2[0] == 128 && p2[1] == 128 && p2[2] == 128 && p2[3] == 255);
+
+    std::printf("[PASS] test_yuv420_layout_and_rgba_conversion\n");
+}
+
 }  // namespace
 
 int main() {
@@ -487,6 +583,8 @@ int main() {
     test_torch_atomic_write();
     test_extended_json_parsing();
     test_aosp_tag_ids_and_camera_info_keys();
+    test_shared_fd_lifetime_and_multi_fd_cache();
+    test_yuv420_layout_and_rgba_conversion();
     std::printf("ALL CAMERA HAL UNIT TESTS PASSED\n");
     return 0;
 }

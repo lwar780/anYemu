@@ -181,4 +181,129 @@ bool copy_jpeg_blob(const uint8_t* src, size_t jpeg_size,
     return true;
 }
 
+namespace {
+
+inline uint8_t clamp_u8(int v) noexcept {
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return static_cast<uint8_t>(v);
+}
+
+}  // namespace
+
+bool compute_yuv420_dst_planes(uint8_t* dst_base, size_t dst_size,
+                               int32_t width, int32_t height,
+                               OutputPlaneDesc out_planes[3],
+                               std::string* err) {
+    if (!dst_base || !out_planes || width <= 0 || height <= 0) {
+        if (err) *err = "invalid YUV420 destination arguments";
+        return false;
+    }
+    // Single place for format 0x23 plane offsets/strides (tightly packed I420 default).
+    const int32_t y_stride = width;
+    const int32_t cw = (width + 1) / 2;
+    const int32_t ch = (height + 1) / 2;
+    const int32_t uv_stride = cw;
+    const size_t y_size = static_cast<size_t>(y_stride) * static_cast<size_t>(height);
+    const size_t uv_size = static_cast<size_t>(uv_stride) * static_cast<size_t>(ch);
+    if (dst_size < y_size + 2 * uv_size) {
+        if (err) *err = "destination YUV420 buffer too small";
+        return false;
+    }
+    out_planes[0] = {dst_base, y_size, y_stride, 1};
+    out_planes[1] = {dst_base + y_size, uv_size, uv_stride, 1};
+    out_planes[2] = {dst_base + y_size + uv_size, uv_size, uv_stride, 1};
+    return true;
+}
+
+bool copy_yuv420_to_rgba8888(const uint8_t* src_base, size_t src_size,
+                             const std::vector<PlaneInfo>& src_planes,
+                             int32_t width, int32_t height,
+                             uint8_t* dst_rgba, size_t dst_size,
+                             int32_t dst_row_stride,
+                             std::string* err) {
+    if (!src_base || !dst_rgba) {
+        if (err) *err = "null YUV/RGBA buffer pointer";
+        return false;
+    }
+    if (width <= 0 || height <= 0) {
+        if (err) *err = "invalid frame dimensions";
+        return false;
+    }
+    if (src_planes.size() < 3) {
+        if (err) *err = "YUV420 source frame has fewer than 3 planes";
+        return false;
+    }
+    const size_t min_dst_row = static_cast<size_t>(width) * 4u;
+    if (dst_row_stride < 0 || static_cast<size_t>(dst_row_stride) < min_dst_row) {
+        if (err) *err = "RGBA destination row stride too small";
+        return false;
+    }
+    const size_t dst_required =
+        static_cast<size_t>(height - 1) * static_cast<size_t>(dst_row_stride) + min_dst_row;
+    if (dst_size < dst_required) {
+        if (err) *err = "RGBA destination buffer too small";
+        return false;
+    }
+
+    const int32_t cw = (width + 1) / 2;
+    const int32_t ch = (height + 1) / 2;
+    const PlaneInfo& p_y = src_planes[0];
+    const PlaneInfo& p_u = src_planes[1];
+    const PlaneInfo& p_v = src_planes[2];
+
+    const int32_t y_ps = p_y.pixel_stride > 0 ? p_y.pixel_stride : 1;
+    const int32_t y_rs = p_y.row_stride > 0 ? p_y.row_stride : width * y_ps;
+    const int32_t u_ps = p_u.pixel_stride > 0 ? p_u.pixel_stride : 1;
+    const int32_t u_rs = p_u.row_stride > 0 ? p_u.row_stride : cw * u_ps;
+    const int32_t v_ps = p_v.pixel_stride > 0 ? p_v.pixel_stride : 1;
+    const int32_t v_rs = p_v.row_stride > 0 ? p_v.row_stride : cw * v_ps;
+
+    auto plane_ok = [&](const PlaneInfo& p, int32_t rs, int32_t ps, int32_t w, int32_t h) -> bool {
+        if (p.offset > src_size || w <= 0 || h <= 0) return false;
+        const size_t avail = src_size - p.offset;
+        const size_t row_bytes = static_cast<size_t>(w - 1) * static_cast<size_t>(ps) + 1u;
+        const size_t need = static_cast<size_t>(h - 1) * static_cast<size_t>(rs) + row_bytes;
+        return avail >= need;
+    };
+    if (!plane_ok(p_y, y_rs, y_ps, width, height) ||
+        !plane_ok(p_u, u_rs, u_ps, cw, ch) ||
+        !plane_ok(p_v, v_rs, v_ps, cw, ch)) {
+        if (err) *err = "YUV420 source plane out of bounds";
+        return false;
+    }
+
+    const uint8_t* y_ptr = src_base + p_y.offset;
+    const uint8_t* u_ptr = src_base + p_u.offset;
+    const uint8_t* v_ptr = src_base + p_v.offset;
+
+    // BT.601 full-range YUV -> RGBA_8888
+    for (int32_t row = 0; row < height; ++row) {
+        const uint8_t* y_row = y_ptr + static_cast<size_t>(row) * static_cast<size_t>(y_rs);
+        const size_t crow = static_cast<size_t>(row / 2);
+        const uint8_t* u_row = u_ptr + crow * static_cast<size_t>(u_rs);
+        const uint8_t* v_row = v_ptr + crow * static_cast<size_t>(v_rs);
+        uint8_t* dst_row = dst_rgba + static_cast<size_t>(row) * static_cast<size_t>(dst_row_stride);
+        for (int32_t col = 0; col < width; ++col) {
+            const int32_t ccol = col / 2;
+            const int y = static_cast<int>(y_row[static_cast<size_t>(col) * static_cast<size_t>(y_ps)]);
+            const int u = static_cast<int>(u_row[static_cast<size_t>(ccol) * static_cast<size_t>(u_ps)]) - 128;
+            const int v = static_cast<int>(v_row[static_cast<size_t>(ccol) * static_cast<size_t>(v_ps)]) - 128;
+            // Fixed-point BT.601 full-range (scaled by 256):
+            //   R = Y + 1.402 * V
+            //   G = Y - 0.344136 * U - 0.714136 * V
+            //   B = Y + 1.772 * U
+            const int r = y + ((359 * v + 128) >> 8);
+            const int g = y - ((88 * u + 183 * v + 128) >> 8);
+            const int b = y + ((454 * u + 128) >> 8);
+            uint8_t* px = dst_row + static_cast<size_t>(col) * 4u;
+            px[0] = clamp_u8(r);
+            px[1] = clamp_u8(g);
+            px[2] = clamp_u8(b);
+            px[3] = 255;
+        }
+    }
+    return true;
+}
+
 }  // namespace vine::camera

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -156,8 +157,10 @@ public:
 
     bool connect(std::string* err = nullptr);
     void disconnect();
-    bool is_connected() const { return fd_ >= 0; }
+    bool is_connected() const;
     const std::string& socket_path() const { return socket_path_; }
+    static constexpr int kDefaultIoTimeoutMs = 8000;
+    void set_io_timeout_ms(int timeout_ms);
 
     bool hello(uint32_t* out_subsys_mask, std::string* err = nullptr);
     bool ping(std::string* err = nullptr);
@@ -182,7 +185,9 @@ public:
     static bool parse_frame_metadata_json(const std::string& json, CapturedFrame& out_frame);
 
 private:
-    bool ensure_connected(std::string* err);
+    bool connect_locked(std::string* err);
+    void disconnect_locked();
+    bool ensure_connected_locked(std::string* err);
     bool transact(uint16_t subsys, uint16_t opcode,
                   const void* req_payload, uint32_t req_len,
                   std::string& resp_payload,
@@ -190,7 +195,9 @@ private:
                   std::string* err);
 
     std::string socket_path_;
+    mutable std::mutex io_mu_;
     int fd_ = -1;
+    int io_timeout_ms_ = kDefaultIoTimeoutMs;
     uint32_t next_seq_ = 1;
 };
 

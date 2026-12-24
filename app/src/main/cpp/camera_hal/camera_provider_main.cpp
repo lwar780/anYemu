@@ -19,6 +19,7 @@
  *     https://android.googlesource.com/platform/hardware/interfaces/+/refs/tags/android-16.0.0_r1/camera/common/aidl/
  */
 #include "buffer_copy.h"
+#include "buffer_cache.h"
 #include "camera_metadata_builder.h"
 #include "torch_control.h"
 #include "vine_camera_client.h"
@@ -30,6 +31,9 @@
 #include <android/log.h>
 
 #include <atomic>
+#include <csignal>
+#include <cstdlib>
+#include <memory>
 #include <map>
 #include <cerrno>
 #include <cstdio>
@@ -119,8 +123,26 @@ constexpr transaction_code_t TX_GET_INTERFACE_HASH = FIRST_CALL_TRANSACTION + 16
 
 // AIDL android.hardware.camera.common.Status
 constexpr int32_t kStatusIllegalArgument = 1;
-constexpr int32_t kStatusOperationNotSupported = 3;
+constexpr int32_t kStatusCameraInUse = 2;
+constexpr int32_t kStatusMaxCamerasInUse = 3;
+constexpr int32_t kStatusOperationNotSupported = 4;
+constexpr int32_t kStatusCameraDisconnected = 5;
 constexpr int32_t kStatusInternalError = 6;
+
+int32_t map_host_error_to_status(const std::string& err) {
+    if (err.rfind("CAMERA_IN_USE:", 0) == 0) return kStatusCameraInUse;
+    if (err.rfind("CAMERA_DISABLED:", 0) == 0) return kStatusCameraDisconnected;
+    if (err.rfind("PERMISSION_DENIED:", 0) == 0) return kStatusCameraDisconnected;
+    if (err.rfind("CAMERA_DISCONNECTED:", 0) == 0) return kStatusCameraDisconnected;
+    return kStatusInternalError;
+}
+
+bool is_device_lost_error(const std::string& err) {
+    return err.rfind("CAMERA_DISCONNECTED:", 0) == 0 ||
+           err.rfind("CAMERA_DISABLED:", 0) == 0 ||
+           err.rfind("CAMERA_IN_USE:", 0) == 0 ||
+           err.rfind("PERMISSION_DENIED:", 0) == 0;
+}
 
 // TorchModeStatus
 constexpr int32_t kTorchStatusNotAvailable = 0;
@@ -353,10 +375,60 @@ const char* hal_fmt_to_bridge_name(int32_t fmt) {
 // Global state
 // ---------------------------------------------------------------------------
 std::mutex g_mu;
-std::unique_ptr<vine::camera::VineCameraClient> g_client;
+std::shared_ptr<vine::camera::VineCameraClient> g_client;
 std::vector<vine::camera::CameraInfo> g_cameras;
 AIBinder* g_provider_callback = nullptr;
+AIBinder_DeathRecipient* g_provider_death_recipient = nullptr;
 std::map<std::string, int32_t> g_torch_levels;
+
+std::shared_ptr<vine::camera::VineCameraClient> get_or_create_client() {
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (!g_client) {
+        g_client = std::make_shared<vine::camera::VineCameraClient>(
+            vine::camera::VineCameraClient::kDefaultSocketPath);
+    }
+    return g_client;
+}
+
+void notify_torch_status(const std::string& camera_id, int32_t status);
+
+void release_all_torches() {
+    std::vector<std::string> active_cams;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        for (auto& kv : g_torch_levels) {
+            if (kv.second > 0) {
+                active_cams.push_back(kv.first);
+                kv.second = 0;
+            }
+        }
+    }
+    if (active_cams.empty()) return;
+    std::string err;
+    if (!vine::camera::torch_set_mode(vine::camera::kDefaultTorchReqPath, false, &err)) {
+        LOGW("release_all_torches failed: %s", err.c_str());
+    }
+    for (const auto& cam_id : active_cams) {
+        LOGI("released torch for %s", cam_id.c_str());
+        notify_torch_status(cam_id, kTorchStatusAvailableOff);
+    }
+}
+
+void on_provider_callback_died(void*) {
+    LOGW("camera provider client died; releasing torches");
+    release_all_torches();
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (g_provider_callback) {
+        AIBinder_decStrong(g_provider_callback);
+        g_provider_callback = nullptr;
+    }
+}
+
+void on_signal(int sig) {
+    release_all_torches();
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
 
 AIBinder_Class* g_device_class = nullptr;
 AIBinder_Class* g_session_class = nullptr;
@@ -381,28 +453,28 @@ bool associate_provider_callback(AIBinder* cb) {
     return cb && cls && AIBinder_associateClass(cb, cls);
 }
 
-bool ensure_camera_list_locked(std::string* err = nullptr) {
-    if (!g_client) {
-        g_client = std::make_unique<vine::camera::VineCameraClient>(
-            vine::camera::VineCameraClient::kDefaultSocketPath);
-    }
-    if (!g_client->is_connected()) {
+bool ensure_camera_list(std::string* err = nullptr) {
+    auto client = get_or_create_client();
+    if (!client->is_connected()) {
         std::string connect_err;
-        if (!g_client->connect(&connect_err)) {
+        if (!client->connect(&connect_err)) {
             if (err) *err = connect_err;
             return false;
         }
         uint32_t mask = 0;
-        g_client->hello(&mask, nullptr);
+        client->hello(&mask, nullptr);
     }
     std::vector<vine::camera::CameraInfo> list;
     std::string list_err;
-    if (!g_client->list_cameras(list, nullptr, &list_err)) {
+    if (!client->list_cameras(list, nullptr, &list_err)) {
         if (err) *err = list_err;
         return false;
     }
-    g_cameras = std::move(list);
-    LOGI("camera list: %zu cameras", g_cameras.size());
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_cameras = std::move(list);
+        LOGI("camera list: %zu cameras", g_cameras.size());
+    }
     for (const auto& c : g_cameras) {
         LOGI("  camera id=%s facing=%s sensor_orientation=%d", c.camera_id.c_str(),
              c.facing.c_str(), c.sensor_orientation);
@@ -456,6 +528,7 @@ struct ConfiguredStream {
     int32_t height = 0;
     int32_t format = kHalFmtYuv420_888;
     int64_t usage = 0;
+    int32_t data_space = 0;
 };
 
 struct DeviceContext {
@@ -470,14 +543,11 @@ struct SessionContext {
     std::vector<ConfiguredStream> streams;
     vine::camera::StreamConfig active_cfg;
     std::atomic<bool> flushed{false};
-    std::map<std::pair<int32_t, int64_t>, int> buffer_cache;
+    vine::camera::BufferCache buffer_cache;
     int req_fmq_fd = -1;
     int res_fmq_fd = -1;
 
     void clear_buffer_cache() {
-        for (auto& kv : buffer_cache) {
-            if (kv.second >= 0) ::close(kv.second);
-        }
         buffer_cache.clear();
     }
 
@@ -548,7 +618,7 @@ void send_error_notify(AIBinder* cb, int32_t frame_number, int32_t error_stream_
 struct OutBufferRef {
     int32_t stream_id = -1;
     int64_t buffer_id = 0;
-    int fd = -1;
+    vine::camera::SharedFdList fds;
     int32_t status = kBufferStatusOk;
 };
 
@@ -608,14 +678,19 @@ void send_capture_result(AIBinder* cb, int32_t frame_number,
 // Copies a host CapturedFrame (memfd) into a guest output gralloc buffer fd.
 bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
                         const ConfiguredStream& stream,
-                        int dst_fd,
+                        const vine::camera::SharedFdList& dst_fds,
                         std::string* err) {
-    if (frame.memfd < 0 || dst_fd < 0) {
+    if (frame.memfd < 0 || dst_fds.empty()) {
         if (err) *err = "invalid src or dst buffer fd";
         return false;
     }
+    const int dst_fd0 = vine::camera::shared_fd_get(dst_fds[0]);
+    if (dst_fd0 < 0) {
+        if (err) *err = "invalid dst buffer fd[0]";
+        return false;
+    }
     struct stat dst_st{};
-    if (::fstat(dst_fd, &dst_st) != 0 || dst_st.st_size <= 0) {
+    if (::fstat(dst_fd0, &dst_st) != 0 || dst_st.st_size <= 0) {
         if (err) *err = "fstat(dst_fd) failed";
         return false;
     }
@@ -631,16 +706,59 @@ bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
         if (err) *err = std::string("mmap(src) failed: ") + std::strerror(errno);
         return false;
     }
-    void* dst_map = ::mmap(nullptr, dst_size, PROT_READ | PROT_WRITE, MAP_SHARED, dst_fd, 0);
+    const auto* src_bytes = static_cast<const uint8_t*>(src_map);
+    bool ok = false;
+
+    // Multi-fd YUV_420_888: if 3+ fds are supplied and fd[0] is smaller than a
+    // full packed I420 frame, treat fd[0..2] as separate Y/U/V plane buffers.
+    const int32_t cw = (stream.width + 1) / 2;
+    const int32_t ch = (stream.height + 1) / 2;
+    const size_t min_packed_yuv =
+        (stream.width > 0 && stream.height > 0)
+            ? static_cast<size_t>(stream.width) * static_cast<size_t>(stream.height) +
+                  2u * static_cast<size_t>(cw) * static_cast<size_t>(ch)
+            : 0;
+    if (stream.format == kHalFmtYuv420_888 && dst_fds.size() >= 3 && dst_size < min_packed_yuv) {
+        void* maps[3] = {MAP_FAILED, MAP_FAILED, MAP_FAILED};
+        size_t sizes[3] = {0, 0, 0};
+        vine::camera::OutputPlaneDesc dst_planes[3]{};
+        bool mapped_all = true;
+        for (int p = 0; p < 3; ++p) {
+            const int pfd = vine::camera::shared_fd_get(dst_fds[static_cast<size_t>(p)]);
+            struct stat pst{};
+            if (pfd < 0 || ::fstat(pfd, &pst) != 0 || pst.st_size <= 0) {
+                mapped_all = false;
+                break;
+            }
+            sizes[p] = static_cast<size_t>(pst.st_size);
+            maps[p] = ::mmap(nullptr, sizes[p], PROT_READ | PROT_WRITE, MAP_SHARED, pfd, 0);
+            if (maps[p] == MAP_FAILED) {
+                mapped_all = false;
+                break;
+            }
+            const int32_t stride = (p == 0) ? stream.width : cw;
+            dst_planes[p] = {static_cast<uint8_t*>(maps[p]), sizes[p], stride, 1};
+        }
+        if (mapped_all) {
+            ok = vine::camera::copy_yuv420_frame(src_bytes, src_size, frame.planes,
+                                                 frame.width, frame.height, dst_planes, err);
+        } else if (err) {
+            *err = "failed to mmap multi-fd YUV420 planes";
+        }
+        for (int p = 0; p < 3; ++p) {
+            if (maps[p] != MAP_FAILED) ::munmap(maps[p], sizes[p]);
+        }
+        ::munmap(src_map, src_size);
+        return ok;
+    }
+
+    void* dst_map = ::mmap(nullptr, dst_size, PROT_READ | PROT_WRITE, MAP_SHARED, dst_fd0, 0);
     if (dst_map == MAP_FAILED) {
         ::munmap(src_map, src_size);
         if (err) *err = std::string("mmap(dst) failed: ") + std::strerror(errno);
         return false;
     }
-
-    const auto* src_bytes = static_cast<const uint8_t*>(src_map);
     auto* dst_bytes = static_cast<uint8_t*>(dst_map);
-    bool ok = false;
 
     if (stream.format == kHalFmtBlob) {
         ok = vine::camera::copy_jpeg_blob(src_bytes, src_size, dst_bytes, dst_size, err);
@@ -656,20 +774,23 @@ bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
         } else if (err) {
             *err = "RAW16 frame missing plane info";
         }
+    } else if (stream.format == kHalFmtImplDefined) {
+        // Guest allocates IMPLEMENTATION_DEFINED (0x22) buffers as RGBA_8888.
+        int32_t row_stride = stream.width * 4;
+        if (stream.height > 0 && dst_size >= static_cast<size_t>(row_stride) * static_cast<size_t>(stream.height)) {
+            const size_t derived = dst_size / static_cast<size_t>(stream.height);
+            if (derived >= static_cast<size_t>(row_stride) && (derived % 4u) == 0u) {
+                row_stride = static_cast<int32_t>(derived);
+            }
+        }
+        ok = vine::camera::copy_yuv420_to_rgba8888(src_bytes, src_size, frame.planes,
+                                                   frame.width, frame.height,
+                                                   dst_bytes, dst_size, row_stride, err);
     } else {
-        // YUV_420_888 / IMPLEMENTATION_DEFINED (default tightly packed I420 layout in dst)
-        const int32_t y_stride = stream.width;
-        const int32_t uv_stride = (stream.width + 1) / 2;
-        const size_t y_size = static_cast<size_t>(y_stride) * static_cast<size_t>(stream.height);
-        const size_t uv_size = static_cast<size_t>(uv_stride) * static_cast<size_t>((stream.height + 1) / 2);
-        if (y_size + 2 * uv_size > dst_size) {
-            if (err) *err = "YUV dst buffer smaller than frame size";
-        } else {
-            vine::camera::OutputPlaneDesc dst_planes[3]{
-                {dst_bytes, y_size, y_stride, 1},
-                {dst_bytes + y_size, uv_size, uv_stride, 1},
-                {dst_bytes + y_size + uv_size, uv_size, uv_stride, 1},
-            };
+        // Format 0x23 (YUV_420_888): single helper for destination plane layout.
+        vine::camera::OutputPlaneDesc dst_planes[3]{};
+        if (vine::camera::compute_yuv420_dst_planes(
+                dst_bytes, dst_size, stream.width, stream.height, dst_planes, err)) {
             ok = vine::camera::copy_yuv420_frame(src_bytes, src_size, frame.planes,
                                                  frame.width, frame.height, dst_planes, err);
         }
@@ -705,11 +826,9 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
             LOGI("session.close(%s)", ctx->camera_id.c_str());
             ctx->flushed.store(true);
             {
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (g_client) {
-                    std::string err;
-                    g_client->close_camera(&err);
-                }
+                auto client = get_or_create_client();
+                std::string err;
+                client->close_camera(&err);
             }
             {
                 std::lock_guard<std::mutex> slk(ctx->session_mu);
@@ -753,6 +872,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 AParcel_readInt32(in, &cs.height);
                 AParcel_readInt32(in, &cs.format);
                 AParcel_readInt64(in, &cs.usage);
+                AParcel_readInt32(in, &cs.data_space);
                 if (s_size >= 4) {
                     AParcel_setDataPosition(in, s_start + s_size);
                 }
@@ -784,16 +904,12 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
             std::string cfg_err;
             bool ok = false;
             {
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (g_client) {
-                    ok = g_client->configure_stream(req_cfg, &actual_cfg, &cfg_err);
-                } else {
-                    cfg_err = "host camera client not connected";
-                }
+                auto client = get_or_create_client();
+                ok = client->configure_stream(req_cfg, &actual_cfg, &cfg_err);
             }
             if (!ok) {
                 LOGE("configure_stream failed: %s", cfg_err.c_str());
-                return write_service_error(out, kStatusInternalError, cfg_err.c_str());
+                return write_service_error(out, map_host_error_to_status(cfg_err), cfg_err.c_str());
             }
 
             {
@@ -819,7 +935,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 AParcel_writeInt64(out, s.usage | kUsageCameraOutput | kUsageSwWriteOften | kUsageSwReadOften);
                 AParcel_writeInt64(out, 0);   // consumerUsage
                 AParcel_writeInt32(out, 4);   // maxBuffers
-                AParcel_writeInt32(out, -1);  // overrideDataSpace
+                AParcel_writeInt32(out, s.data_space);  // overrideDataSpace (echo requested)
                 write_string(out, "");        // physicalCameraId
                 AParcel_writeBool(out, false);  // supportOffline
                 AParcel_writeBool(out, false);  // enableHalBufferManager
@@ -929,27 +1045,26 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         AParcel_readInt32(in, &h_size);
                         int32_t nfds = 0;
                         AParcel_readInt32(in, &nfds);
-                        if (nfds > 0) {
-                            int pfd = -1;
-                            if (AParcel_readParcelFileDescriptor(in, &pfd) == STATUS_OK && pfd >= 0) {
-                                std::lock_guard<std::mutex> slk(ctx->session_mu);
-                                const auto key = std::make_pair(ref.stream_id, ref.buffer_id);
-                                auto it = ctx->buffer_cache.find(key);
-                                if (it != ctx->buffer_cache.end() && it->second >= 0) {
-                                    ::close(it->second);
+                        if (nfds > 0 && nfds <= 64) {
+                            vine::camera::SharedFdList new_fds;
+                            new_fds.reserve(static_cast<size_t>(nfds));
+                            for (int32_t f = 0; f < nfds; ++f) {
+                                int pfd = -1;
+                                if (AParcel_readParcelFileDescriptor(in, &pfd) == STATUS_OK && pfd >= 0) {
+                                    new_fds.push_back(vine::camera::make_shared_fd(pfd));
                                 }
-                                ctx->buffer_cache[key] = pfd;
-                                ref.fd = pfd;
+                            }
+                            if (!new_fds.empty()) {
+                                std::lock_guard<std::mutex> slk(ctx->session_mu);
+                                ctx->buffer_cache.put(ref.stream_id, ref.buffer_id, new_fds);
+                                ref.fds = std::move(new_fds);
                             }
                         }
                         if (h_size >= 4) AParcel_setDataPosition(in, h_start + h_size);
                     }
-                    if (ref.fd < 0 && ref.buffer_id != 0) {
+                    if (ref.fds.empty() && ref.buffer_id != 0) {
                         std::lock_guard<std::mutex> slk(ctx->session_mu);
-                        auto it = ctx->buffer_cache.find(std::make_pair(ref.stream_id, ref.buffer_id));
-                        if (it != ctx->buffer_cache.end()) {
-                            ref.fd = it->second;
-                        }
+                        ref.fds = ctx->buffer_cache.get(ref.stream_id, ref.buffer_id);
                     }
                     if (b_size >= 4) AParcel_setDataPosition(in, b_start + b_size);
                     bufs.push_back(ref);
@@ -959,8 +1074,13 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
 
                 // Extract control overrides from request metadata
                 vine::camera::CaptureRequest cap_req;
+                std::string active_format;
+                {
+                    std::lock_guard<std::mutex> slk(ctx->session_mu);
+                    active_format = ctx->active_cfg.format;
+                }
                 cap_req.template_name =
-                    (ctx->active_cfg.format == "JPEG" || ctx->active_cfg.format == "RAW_SENSOR")
+                    (active_format == "JPEG" || active_format == "RAW_SENSOR")
                         ? "still"
                         : "preview";
                 cap_req.repeating = (cap_req.template_name == "preview");
@@ -973,12 +1093,8 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 std::string cap_err;
                 bool cap_ok = false;
                 if (!ctx->flushed.load()) {
-                    std::lock_guard<std::mutex> lk(g_mu);
-                    if (g_client) {
-                        cap_ok = g_client->capture_one(cap_req, frame, &cap_err);
-                    } else {
-                        cap_err = "host camera client not connected";
-                    }
+                    auto client = get_or_create_client();
+                    cap_ok = client->capture_one(cap_req, frame, &cap_err);
                 } else {
                     cap_err = "session flushed";
                 }
@@ -987,9 +1103,14 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     LOGW("capture_one frame=%d failed: %s", frame_number, cap_err.c_str());
                     for (auto& b : bufs) {
                         b.status = kBufferStatusError;
-                        b.fd = -1;  // fd remains owned by ctx->buffer_cache
+                        b.fds.clear();
                     }
-                    send_error_notify(cb, frame_number, -1, kErrorRequest);
+                    if (is_device_lost_error(cap_err)) {
+                        ctx->flushed.store(true);
+                        send_error_notify(cb, frame_number, -1, kErrorDevice);
+                    } else {
+                        send_error_notify(cb, frame_number, -1, kErrorRequest);
+                    }
                     send_capture_result(cb, frame_number, {}, bufs);
                     ++processed;
                     continue;
@@ -1012,14 +1133,13 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         }
                     }
                     std::string copy_err;
-                    if (b.fd >= 0 && !fill_output_buffer(frame, matched, b.fd, &copy_err)) {
+                    if (!b.fds.empty() && !fill_output_buffer(frame, matched, b.fds, &copy_err)) {
                         LOGW("fill_output_buffer frame=%d stream=%d failed: %s",
                              frame_number, b.stream_id, copy_err.c_str());
                         b.status = kBufferStatusError;
                         send_error_notify(cb, frame_number, b.stream_id, kErrorBuffer);
                     }
-                    b.fd = -1;  // fd remains owned by ctx->buffer_cache
-                }
+                    b.fds.clear();  // release capture's shared ref; cache keeps its own
 
                 const auto res_meta = vine::camera::build_capture_result_metadata(frame, cap_req, ctx->info);
                 send_capture_result(cb, frame_number, res_meta, bufs);
@@ -1041,11 +1161,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     int64_t buffer_id = 0;
                     AParcel_readInt32(in, &stream_id);
                     AParcel_readInt64(in, &buffer_id);
-                    auto it = ctx->buffer_cache.find(std::make_pair(stream_id, buffer_id));
-                    if (it != ctx->buffer_cache.end()) {
-                        if (it->second >= 0) ::close(it->second);
-                        ctx->buffer_cache.erase(it);
-                    }
+                    ctx->buffer_cache.erase(stream_id, buffer_id);
                     if (c_size >= 4) AParcel_setDataPosition(in, c_start + c_size);
                 }
             }
@@ -1106,11 +1222,11 @@ binder_status_t on_device_transact(AIBinder* binder, transaction_code_t code,
         case TX_DEVICE_GET_CAMERA_CHARACTERISTICS: {
             vine::camera::CameraInfo info;
             std::string err;
+            if (!ensure_camera_list(&err)) {
+                return write_service_error(out, map_host_error_to_status(err), err.c_str());
+            }
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (!ensure_camera_list_locked(&err)) {
-                    return write_service_error(out, kStatusInternalError, err.c_str());
-                }
                 const auto* found = find_camera_locked(cam_id);
                 if (!found) {
                     return write_service_error(out, kStatusIllegalArgument, "unknown camera id");
@@ -1145,18 +1261,19 @@ binder_status_t on_device_transact(AIBinder* binder, transaction_code_t code,
             vine::camera::CameraInfo info;
             std::string err;
             bool ok = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                if (ensure_camera_list_locked(&err)) {
+            if (ensure_camera_list(&err)) {
+                {
+                    std::lock_guard<std::mutex> lk(g_mu);
                     const auto* found = find_camera_locked(cam_id);
                     if (found) info = *found;
-                    ok = g_client->open_camera(cam_id, &err);
                 }
+                auto client = get_or_create_client();
+                ok = client->open_camera(cam_id, &err);
             }
             if (!ok) {
                 if (callback) AIBinder_decStrong(callback);
                 LOGE("open_camera(%s) failed: %s", cam_id.c_str(), err.c_str());
-                return write_service_error(out, kStatusInternalError, err.c_str());
+                return write_service_error(out, map_host_error_to_status(err), err.c_str());
             }
 
             auto* sctx = new SessionContext();
@@ -1254,8 +1371,19 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
             if (cb && !associate_provider_callback(cb)) LOGW("provider callback has an unexpected class");
             {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (g_provider_callback) AIBinder_decStrong(g_provider_callback);
+                if (!g_provider_death_recipient) {
+                    g_provider_death_recipient = AIBinder_DeathRecipient_new(on_provider_callback_died);
+                }
+                if (g_provider_callback) {
+                    if (g_provider_death_recipient) {
+                        AIBinder_unlinkToDeath(g_provider_callback, g_provider_death_recipient, nullptr);
+                    }
+                    AIBinder_decStrong(g_provider_callback);
+                }
                 g_provider_callback = cb;
+                if (g_provider_callback && g_provider_death_recipient) {
+                    AIBinder_linkToDeath(g_provider_callback, g_provider_death_recipient, nullptr);
+                }
             }
             return AParcel_writeInt32(out, EX_NONE);
         }
@@ -1267,14 +1395,12 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
         case TX_PROVIDER_GET_CAMERA_ID_LIST: {
             std::vector<std::string> ids;
             std::string err;
-            {
+            if (!ensure_camera_list(&err)) {
+                LOGW("VINE_CAM_LIST unavailable: %s", err.c_str());
+            } else {
                 std::lock_guard<std::mutex> lk(g_mu);
-                if (!ensure_camera_list_locked(&err)) {
-                    LOGW("VINE_CAM_LIST unavailable: %s", err.c_str());
-                } else {
-                    for (const auto& c : g_cameras) {
-                        ids.push_back(std::string(kDeviceNamePrefix) + c.camera_id);
-                    }
+                for (const auto& c : g_cameras) {
+                    ids.push_back(std::string(kDeviceNamePrefix) + c.camera_id);
                 }
             }
             AParcel_writeInt32(out, EX_NONE);
@@ -1322,6 +1448,9 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
 }  // namespace
 
 int main() {
+    std::atexit(release_all_torches);
+    std::signal(SIGTERM, on_signal);
+    std::signal(SIGINT, on_signal);
     LOGI("starting %s (socket=%s, torch=%s)",
          kProviderInstance,
          vine::camera::VineCameraClient::kDefaultSocketPath,
