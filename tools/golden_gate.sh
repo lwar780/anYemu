@@ -78,7 +78,7 @@ for app in com.android.settings com.sec.android.app.myfiles com.android.chrome c
   sleep 3
   # Guest processes all show up as app_process64, so ask the activity manager.
   top=$(guest 10000 'dumpsys activity activities | grep -m1 -E "topResumedActivity|mResumedActivity|ResumedActivity:"')
-  dead=$(guest 8000 "logcat -b crash -d | grep -aF \"Process: $app,\" | wc -l" | tr -d ' ')
+  dead=$(guest 8000 "logcat -b crash -d | grep -aF \"Process: $app,\" | wc -l" | tr -dc '0-9')
   check "app:$app" "$([[ $top == *"$app/"* ]] && [ "$dead" = 0 ] && echo 1 || echo 0)" "crashes=$dead top=$(grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' <<<"$top" | head -1)"
 done
 check apps_tested "$([ "$APPS" -ge 3 ] && echo 1 || echo 0)" "$APPS apps"

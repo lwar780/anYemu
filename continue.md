@@ -256,3 +256,15 @@ Current OneUI `disable_packages` additions (see also `docs/bringup-rigor.md`):
 Display-resolution note:
 - OneUI must **not** use `wm size` override; native `1200x2670` works.
 - Seed resolution in the `vm_instances` DB to `NATIVE` or `HIGH` because `568x1280` `BALANCED` triggers the broken override path.
+
+## Golden status (2026-12-25)
+
+- Golden One UI build: build-215, tag `golden-oneui95-215`, commit 886e5c0. Copy of the APK in `dist/` (not in git).
+- Candidate: build-219, commit bc05864. Passes `tools/golden_gate.sh` except camera frames, which could not be
+  tested because the phone was locked (Android refuses the camera to an app that is not on screen).
+- Next: unlock the phone, open the guest, run
+  `DEV=<ip:port> ID=11111111-2222-4333-8444-555555555555 tools/golden_gate.sh 30` and read `cameras_stream`.
+- Opt-in, never run on a device: `debug/apex_packages` (Play services; needs a fresh instance because the old one
+  deleted the original APEX files) and `debug/linkerconfig`.
+- OriginOS: BPF map sizes and patch-pack match are fixed in the candidate, not boot-tested.
+- Samsung apps: see `notes/oneui-full-image.md`.
