@@ -622,7 +622,7 @@ void Instance::poll() {
     // keyguard off once it has been dismissed; dismiss it shortly after boot
     // (a few attempts cover SystemUI still coming up at boot_completed).
     // Staying awake is handled by stay_on_while_plugged_in (prep), not input.
-    if (phase_ == Phase::Up && keyguard_dismiss_attempts_ < 6) {
+    if (phase_ == Phase::Up && keyguard_dismiss_attempts_ < 10) {
         const int64_t now = monotonic_ms();
         if (now - last_keyguard_ms_ >= 3000) {
             last_keyguard_ms_ = now;
@@ -630,6 +630,11 @@ void Instance::poll() {
             exec_detached({"wm", "dismiss-keyguard"});
             if (!post_boot_done_) {
                 post_boot_done_ = true;
+                // Writing Settings.Secure lockscreen.disabled before boot is
+                // not enough on Android 17/ColorOS: LockSettingsService caches
+                // the disabled state and still shows a swipeable lockscreen.
+                // The supported locksettings command updates both.
+                exec_detached({"locksettings", "set-disabled", "true"});
                 // Match the same build.prop sources as rootless_prep.cpp so
                 // vendor/odm-identified ROMs select the exact same profile.
                 std::string build_prop;
