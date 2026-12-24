@@ -6,6 +6,7 @@
 #   libvine_vk_gfxstream.so                     the guest's Vulkan HAL,
 #                                               copied into its /vendor
 # Usage: scripts/gpu/build-gpu.sh [--clean]
+# gpu-libs-rev: 2
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"

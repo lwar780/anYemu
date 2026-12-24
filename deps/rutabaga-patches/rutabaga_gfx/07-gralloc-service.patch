@@ -260,7 +260,7 @@ the backing and the ColorBuffer for CPU locks.
      }
 --- a/kumquat/server/src/kumquat_gpu/mod.rs
 +++ b/kumquat/server/src/kumquat_gpu/mod.rs
-@@ -530,3 +530,61 @@
+@@ -530,3 +530,77 @@
          self.stream.as_borrowed_descriptor()
      }
  }
@@ -275,6 +275,22 @@ the backing and the ColorBuffer for CPU locks.
 +        create: ResourceCreate3D,
 +        size: usize,
 +    ) -> KumquatGpuResult<(u32, OwnedDescriptor)> {
++        // Reject VIRGL formats that Vulkan-only gfxstream cannot create as a
++        // ColorBuffer (otherwise FrameBuffer hits GFXSTREAM_FATAL and aborts
++        // vine_kumquat):
++        //   - VIRGL_FORMAT_YV12 (163) -> GfxstreamFormat::YV12 (21): known crash
++        // GfxstreamFormat::YV21 (22) and S8_UINT (20) have no VIRGL mapping in
++        // gfxstream's host/virtio_gpu_format_utils.h, so ToGfxstreamFormat
++        // already returns std::nullopt (GFXSTREAM_ERROR, no abort); UNKNOWN (0)
++        // likewise. Do NOT reject numeric 21 here: VIRGL_FORMAT_Z24X8_UNORM is
++        // 21. NV12 (166) and P010 (314) are allowed (Vulkan YCbCr conversion).
++        const VIRGL_FORMAT_YV12: u32 = 163;
++        if create.format == VIRGL_FORMAT_YV12 {
++            return Err(MesaError::WithContext(
++                "unsupported gralloc format (VIRGL_FORMAT_YV12)",
++            )
++            .into());
++        }
 +        let descriptor: OwnedDescriptor = SharedMemory::new("gralloc", size as u64)?.into();
 +        let clone = descriptor.try_clone().map_err(MesaError::IoError)?;
 +        let mapping = MemoryMapping::from_safe_descriptor(
