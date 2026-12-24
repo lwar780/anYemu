@@ -4,6 +4,7 @@
 #include "rootless_profile.h"
 #include "rootless_patchpacks.h"
 #include "../utils/vine_utils.h"
+#include <algorithm>
 
 #include <cerrno>
 #include <cstdint>
@@ -2500,32 +2501,153 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
         }
     }
-    // OEM "factory apps" hook: copy any *.apk dropped into <instance>/debug/apks/
-    // into the guest rootfs; the post-boot hook in rootless_instance.cpp runs
-    // `pm install` on them (needed for ROMs whose GSI image ships without the
-    // OEM's camera/gallery/weather apps).
+    // OEM "factory apps" hook: stage user-supplied apps from <instance>/debug/apks/
+    // into /data/misc/vine_factory/apps/<name>/ (NOT /system/app/, where OneUI's
+    // PackageManager skips system apps outside its allow list and non-OneUI ROMs
+    // waste space alongside the /data/app/ install). Accepts either a single
+    // <name>.apk file or a subfolder <name>/ containing split *.apk files.
+    // See docs/factory-apps.md.
     {
+        auto has_apk_ext = [](const std::string& n) {
+            return n.size() >= 5 && n.compare(n.size() - 4, 4, ".apk") == 0;
+        };
+        auto valid_app_name = [](const std::string& n) {
+            return !n.empty() && n != "." && n != ".." &&
+                   n.find('/') == std::string::npos &&
+                   n.find("..") == std::string::npos &&
+                   n.find('\n') == std::string::npos &&
+                   n.find('\r') == std::string::npos;
+        };
+        auto fnv1a_update = [](uint64_t h, const void* data, size_t len) {
+            const auto* p = static_cast<const unsigned char*>(data);
+            for (size_t i = 0; i < len; ++i) {
+                h ^= static_cast<uint64_t>(p[i]);
+                h *= 1099511628211ULL;
+            }
+            return h;
+        };
+
+        // Clean up legacy /system/app/VineFactory_* copies left by older prep runs.
+        const std::string sys_app_dir = R + "/system/app";
+        if (DIR* sd = opendir(sys_app_dir.c_str())) {
+            std::vector<std::string> legacy;
+            while (dirent* e = readdir(sd)) {
+                const std::string n = e->d_name;
+                if (n.rfind("VineFactory_", 0) == 0) legacy.push_back(sys_app_dir + "/" + n);
+            }
+            closedir(sd);
+            for (const auto& p : legacy) {
+                if (!remove_if_exists(p, error)) return false;
+            }
+        }
+
         const std::string factory_src_dir = l.instance + "/debug/apks";
+        const std::string factory_base = l.data + "/misc/vine_factory";
+        const std::string factory_apps = factory_base + "/apps";
+        const std::string factory_state = factory_base + "/state";
+        std::unordered_set<std::string> active_names;
+
+        struct FactoryApp {
+            std::string name;
+            std::vector<std::pair<std::string, std::string>> apks; // (filename, full_src_path)
+            std::string fingerprint;
+        };
+        std::vector<FactoryApp> apps;
+
         if (DIR* d = opendir(factory_src_dir.c_str())) {
             while (dirent* e = readdir(d)) {
-                const std::string fname = e->d_name;
-                if (fname.size() < 5 || fname.compare(fname.size() - 4, 4, ".apk") != 0) continue;
-                const std::string base = fname.substr(0, fname.size() - 4);
-                if (base.empty() || base.find('/') != std::string::npos ||
-                    base.find("..") != std::string::npos) continue;
-                const std::string src_apk = factory_src_dir + "/" + fname;
-                const std::string dst_dir = R + "/system/app/VineFactory_" + base;
-                const std::string dst_apk = dst_dir + "/" + fname;
-                struct stat src_st{}, dst_st{};
-                const bool same_size =
-                    stat(src_apk.c_str(), &src_st) == 0 &&
-                    stat(dst_apk.c_str(), &dst_st) == 0 &&
-                    src_st.st_size == dst_st.st_size;
-                if (same_size) continue;
-                if (!mkdirs_or_fail(dst_dir, error)) { closedir(d); return false; }
-                if (!copy_mode(src_apk, dst_apk, 0644, error)) { closedir(d); return false; }
+                const std::string entry = e->d_name;
+                if (entry == "." || entry == "..") continue;
+                const std::string full = factory_src_dir + "/" + entry;
+                struct stat st{};
+                if (stat(full.c_str(), &st) != 0) continue;
+
+                FactoryApp app;
+                if (S_ISREG(st.st_mode) && has_apk_ext(entry)) {
+                    app.name = entry.substr(0, entry.size() - 4);
+                    if (!valid_app_name(app.name)) continue;
+                    app.apks.push_back({entry, full});
+                } else if (S_ISDIR(st.st_mode)) {
+                    if (!valid_app_name(entry)) continue;
+                    app.name = entry;
+                    if (DIR* sub = opendir(full.c_str())) {
+                        while (dirent* se = readdir(sub)) {
+                            const std::string sf = se->d_name;
+                            if (!has_apk_ext(sf)) continue;
+                            const std::string sfull = full + "/" + sf;
+                            struct stat sst{};
+                            if (stat(sfull.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
+                                app.apks.push_back({sf, sfull});
+                            }
+                        }
+                        closedir(sub);
+                    }
+                    if (app.apks.empty()) continue;
+                    std::sort(app.apks.begin(), app.apks.end());
+                } else {
+                    continue;
+                }
+
+                uint64_t h = 14695981039346656037ULL;
+                uint64_t total_size = 0;
+                for (const auto& [apk_name, apk_path] : app.apks) {
+                    struct stat ast{};
+                    if (stat(apk_path.c_str(), &ast) != 0) continue;
+                    const long long nsec =
+#if defined(__APPLE__)
+                        static_cast<long long>(ast.st_mtimespec.tv_nsec);
+#else
+                        static_cast<long long>(ast.st_mtim.tv_nsec);
+#endif
+                    const std::string rec = apk_name + ":" +
+                        std::to_string(static_cast<long long>(ast.st_size)) + ":" +
+                        std::to_string(static_cast<long long>(ast.st_mtime)) + ":" +
+                        std::to_string(nsec) + "\n";
+                    h = fnv1a_update(h, rec.data(), rec.size());
+                    total_size += static_cast<uint64_t>(ast.st_size);
+                }
+                char hex[17];
+                std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
+                app.fingerprint = std::to_string(app.apks.size()) + "-" +
+                                  std::to_string(total_size) + "-" + hex;
+                active_names.insert(app.name);
+                apps.push_back(std::move(app));
             }
             closedir(d);
+        }
+
+        // Prune staged apps and state markers for APKs removed from <instance>/debug/apks/.
+        if (DIR* ad = opendir(factory_apps.c_str())) {
+            std::vector<std::string> stale;
+            while (dirent* e = readdir(ad)) {
+                const std::string n = e->d_name;
+                if (n == "." || n == "..") continue;
+                if (active_names.find(n) == active_names.end()) stale.push_back(n);
+            }
+            closedir(ad);
+            for (const auto& n : stale) {
+                if (!remove_if_exists(factory_apps + "/" + n, error)) return false;
+                unlink((factory_state + "/" + n + ".installed").c_str());
+                unlink((factory_state + "/" + n + ".fail_fp").c_str());
+                unlink((factory_state + "/" + n + ".retries").c_str());
+            }
+        }
+
+        for (const auto& app : apps) {
+            const std::string installed_fp = read_file(factory_state + "/" + app.name + ".installed").value_or("");
+            if (installed_fp == app.fingerprint) continue;
+
+            const std::string dst_dir = factory_apps + "/" + app.name;
+            const std::string fp_path = dst_dir + "/.fingerprint";
+            const std::string staged_fp = read_file(fp_path).value_or("");
+            if (staged_fp == app.fingerprint) continue;
+
+            if (!remove_if_exists(dst_dir, error)) return false;
+            if (!mkdirs_or_fail(dst_dir, error)) return false;
+            for (const auto& [apk_name, apk_path] : app.apks) {
+                if (!copy_mode(apk_path, dst_dir + "/" + apk_name, 0644, error)) return false;
+            }
+            if (!write_mode(fp_path, app.fingerprint, 0644, error)) return false;
         }
     }
     keep_guest_awake(l);
