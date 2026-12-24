@@ -1587,6 +1587,11 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
                        beq_clat, nop, sizeof nop);
+        // ColorOS 17 / Android 17 libservice-connectivity ClatCoordinator JNI_OnLoad:
+        // skip b.eq 0xc080 -> abort@plt on /sys/fs/bpf/apex ownership check (RegisterNatives path).
+        static const unsigned char beq_clat17[4] = {0x00, 0x0a, 0x00, 0x54};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xbf40,
+                       beq_clat17, nop, sizeof nop);
         // libnetworkstats.so: bypass BpfMap::abortOnMismatch() on stub BPF maps.
         const std::string netstats = R + "/apex/com.android.tethering/lib64/libnetworkstats.so";
         static const unsigned char sub_sp_160[4] = {0xff, 0x83, 0x05, 0xd1};
@@ -1605,6 +1610,11 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(bpfjni, 0x4a08, bne_key, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x4aa4, bne_val, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
+        // ColorOS 17 / Android 17 BpfMap JNI KeySize/ValueSize checks:
+        static const unsigned char bne_key17[4] = {0x61, 0x0a, 0x00, 0x54};
+        static const unsigned char bne_val17[4] = {0xc1, 0x05, 0x00, 0x54};
+        (void)patch_at(bpfjni, 0x4aac, bne_key17, nop, sizeof nop);
+        (void)patch_at(bpfjni, 0x4b4c, bne_val17, nop, sizeof nop);
     }
     keep_guest_awake(l);
     return mkdirs_or_fail(l.run + "/pulse", error);
