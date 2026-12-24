@@ -435,7 +435,7 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	/* Samsung/QTI SemApe maps opened as BpfMapRO<unsigned int, unsigned char>
 	 * (and typed variants); keep sizes matching the templates so abortOnMismatch
 	 * does not kill netd during SemApeController::initMaps(). */
-	if (bpf_path_has(p, "ape_uid_dest6_map"))       return (struct bpf_stub_meta){1, 4, 16, 0};
+	if (bpf_path_has(p, "ape_uid_dest6_map"))       return (struct bpf_stub_meta){1, 2, 1, 0};
 	if (bpf_path_has(p, "ape_uid_dest_map"))        return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "oem_uid_owner_map"))       return (struct bpf_stub_meta){1, 4, 8, 0};
 	if (bpf_path_has(p, "uid_owner_map"))           return (struct bpf_stub_meta){1, 4, 8, 0};
