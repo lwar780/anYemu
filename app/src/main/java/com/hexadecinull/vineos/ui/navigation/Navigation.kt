@@ -5,10 +5,12 @@ import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Storage
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Storage
+import androidx.compose.material.icons.outlined.Warning
 import androidx.compose.ui.graphics.vector.ImageVector
 
 sealed class Screen(val route: String) {
@@ -16,6 +18,7 @@ sealed class Screen(val route: String) {
     data object Home : Screen("home")
     data object ROMs : Screen("roms")
     data object Catalog : Screen("catalog")
+    data object Monitor : Screen("monitor")
     data object Settings : Screen("settings")
 
     // Detail screens (not in bottom nav)
@@ -59,6 +62,12 @@ val bottomNavItems = listOf(
         label = "Try UI",
         selectedIcon = Icons.Filled.Explore,
         unselectedIcon = Icons.Outlined.Explore,
+    ),
+    BottomNavItem(
+        screen = Screen.Monitor,
+        label = "Monitor",
+        selectedIcon = Icons.Filled.Warning,
+        unselectedIcon = Icons.Outlined.Warning,
     ),
     BottomNavItem(
         screen = Screen.Settings,

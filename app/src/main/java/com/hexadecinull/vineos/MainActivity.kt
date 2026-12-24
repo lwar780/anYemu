@@ -52,8 +52,8 @@ import com.hexadecinull.vineos.ui.screens.HomeScreen
 import com.hexadecinull.vineos.ui.screens.InstanceDetailScreen
 import com.hexadecinull.vineos.ui.screens.LicenseDetailScreen
 import com.hexadecinull.vineos.ui.screens.LicensesScreen
+import com.hexadecinull.vineos.ui.screens.MonitorScreen
 import com.hexadecinull.vineos.ui.screens.ROMDetailScreen
-import com.hexadecinull.vineos.ui.screens.ROMsScreen
 import com.hexadecinull.vineos.ui.screens.SettingsScreen
 import com.hexadecinull.vineos.ui.screens.VMDisplayScreen
 import com.hexadecinull.vineos.ui.theme.WayondroidTheme
@@ -202,6 +202,10 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
                     onClearError = vm::clearError,
                     modifier = Modifier.fillMaxSize(),
                 )
+            }
+
+            composable(Screen.Monitor.route) {
+                MonitorScreen(modifier = Modifier.fillMaxSize())
             }
 
             composable(Screen.Settings.route) {
