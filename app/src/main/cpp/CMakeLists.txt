@@ -140,9 +140,9 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     # The shim's undefined android::RefBase and native_handle_* symbols are resolved from the
     # guest vendor's copies of those libraries at dlopen time (same as stock mapper4-impl libs).
     add_library(vine_stub_utils SHARED rootless/mapper4_stub.c)
-    target_link_options(vine_stub_utils PRIVATE -Wl,-soname,libutils.so)
+    set_target_properties(vine_stub_utils PROPERTIES OUTPUT_NAME "utils")
     add_library(vine_stub_cutils SHARED rootless/mapper4_stub.c)
-    target_link_options(vine_stub_cutils PRIVATE -Wl,-soname,libcutils.so)
+    set_target_properties(vine_stub_cutils PROPERTIES OUTPUT_NAME "cutils")
 
     add_library(vine_mapper4 SHARED rootless/mapper4_shim.cpp)
     target_compile_options(vine_mapper4 PRIVATE -std=c++17 -fno-exceptions -fno-rtti -fvisibility=hidden)
