@@ -98,7 +98,7 @@ class AppPreferences @Inject constructor(@ApplicationContext private val context
 
     val gpuAcceleration: Flow<Boolean> = store.data
         .catchIO()
-        .map { it[Keys.GPU_ACCELERATION] ?: false }
+        .map { it[Keys.GPU_ACCELERATION] ?: true }
 
     suspend fun setDynamicColor(value: Boolean) = store.edit { it[Keys.DYNAMIC_COLOR] = value }
 
