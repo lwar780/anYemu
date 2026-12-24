@@ -631,7 +631,7 @@ static long watchable(long fd, int cloexec, int info)
         if (tawcroot_install_fd_floor_filter(TAWC_SYS_lseek, 0)) return fd;
         tawcroot_namespace.session |= TAWC_NS_LSEEK_TRAP;
     }
-    long hi = tawc_fcntl((int)fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, TAWCROOT_RESERVED_FD_BASE);
+    long hi = tawc_fcntl((int)fd, cloexec ? F_DUPFD_CLOEXEC : F_DUPFD, TAWCROOT_EMULATED_FD_BASE);
     if (hi < 0) return fd;
     tawc_close((int)fd);
     unsigned long ino = ino_of((int)hi);

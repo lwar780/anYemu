@@ -503,7 +503,7 @@ long tawcroot_cgroup_open(int fd, const char *path, int flags, const char *rel)
     long real = tawc_openat(fd, path, (flags & ~(O_CREAT | O_TRUNC | O_EXCL)) | O_CLOEXEC, 0);
     if (real < 0) return real;
     long hi = tawc_fcntl((int)real, (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD,
-                         TAWCROOT_RESERVED_FD_BASE);
+                         TAWCROOT_EMULATED_FD_BASE);
     tawc_close((int)real);
     if (hi < 0) return hi;
     struct stat st;
@@ -563,7 +563,7 @@ static long kill_tree(const char *dir)
 
 long tawcroot_cgroup_write(int fd, const void *buf, size_t len)
 {
-    if (fd < TAWCROOT_RESERVED_FD_BASE || !active()) return TAWC_ENOSYS;
+    if (fd < TAWCROOT_EMULATED_FD_BASE || !active()) return TAWC_ENOSYS;
     int slot = -1;
     for (size_t i = 0; i < sizeof wfds / sizeof wfds[0]; ++i) if (wfds[i].fd == fd) slot = (int)i;
     if (slot < 0) return TAWC_ENOSYS;

@@ -203,7 +203,7 @@ static long stub_addr(struct ne_un *un, uint32_t port)
 /* The port id of a netlink stub, or 0 when `fd` is not one. */
 static uint32_t stub_port(long fd)
 {
-	if (!enabled() || fd < TAWCROOT_RESERVED_FD_BASE) return 0;
+	if (!enabled() || fd < TAWCROOT_EMULATED_FD_BASE) return 0;
 	struct ne_un un;
 	uint32_t len = sizeof un;
 	if (TAWC_RAW(TAWC_SYS_getsockname, fd, (long)&un, (long)&len, 0, 0, 0) < 0 ||
@@ -840,7 +840,7 @@ long tawcroot_netemu_socket(long domain, long type, long proto)
 	state_close(&m);
 	if (e < 0) { tawc_close((int)fd); return e; }
 	long hi = tawc_fcntl((int)fd, (type & NE_CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD,
-			     TAWCROOT_RESERVED_FD_BASE);
+			     TAWCROOT_EMULATED_FD_BASE);
 	tawc_close((int)fd);
 	return hi;
 }

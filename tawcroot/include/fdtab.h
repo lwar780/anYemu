@@ -43,6 +43,16 @@
 
 #define TAWCROOT_RESERVED_FD_BASE 1000
 
+/* Guest-visible emulated fds — binder connections, netlink stubs, port-
+ * tracked UDP sockets, synthetic cgroup/mountinfo memfds — are dup'd into
+ * [TAWCROOT_EMULATED_FD_BASE, TAWCROOT_RESERVED_FD_BASE), i.e. the top of
+ * the normal guest fd space just below FD_SETSIZE (1024). They must sit
+ * BELOW 1024 or select()/FD_SET users (netd, mdnsd, wpa_supplicant) abort
+ * with FORTIFY "fd >= FD_SETSIZE"; they must sit at or above the trap
+ * floor so the close/fcntl/mmap and read/write/recvfrom/... floor filters
+ * catch them. Internal hidden fds stay >= TAWCROOT_RESERVED_FD_BASE. */
+#define TAWCROOT_EMULATED_FD_BASE 900
+
 /* Cap on simultaneously reserved fds: rootfs, binds, linkstore, socket
  * parents, shm, and one socket per binder-using thread (binder.c). A
  * busy system_server has 160+ such threads and 245 reserved fds; at

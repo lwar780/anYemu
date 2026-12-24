@@ -52,6 +52,7 @@
 #define MAP_TYPE_         0x0f
 #define MAP_PRIVATE_      2
 #define MAP_ANONYMOUS_    0x20
+#define MAP_FIXED_        0x10
 #define F_DUPFD_          0
 #define F_DUPFD_CLOEXEC_  1030
 #define SIGSYS_           31
@@ -245,7 +246,7 @@ static int32_t guest_pid(void)
 
 static struct binder_slot *find_binder(int fd)
 {
-	if (fd < TAWCROOT_RESERVED_FD_BASE) return 0;
+	if (fd < TAWCROOT_EMULATED_FD_BASE) return 0;
 	for (int i = 0; i < MAX_BINDERS; i++)
 		if (__atomic_load_n(&g_binders[i].fd, __ATOMIC_ACQUIRE) == fd) return &g_binders[i];
 	return 0;
@@ -368,7 +369,7 @@ long tawcroot_binder_open(int dirfd, const char *path, int flags)
 	}
 	long guest_fd = rv ? rv : TAWC_RAW(TAWC_SYS_fcntl, sock,
 					   (flags & O_CLOEXEC) ? F_DUPFD_CLOEXEC_ : F_DUPFD_,
-					   TAWCROOT_RESERVED_FD_BASE, 0, 0, 0);
+					   TAWCROOT_EMULATED_FD_BASE, 0, 0, 0);
 	tawc_close((int)sock);
 	long buf_fd = guest_fd < 0 ? guest_fd : reserve(mem);
 	if (guest_fd < 0 || buf_fd < 0) {
@@ -810,10 +811,28 @@ void tawcroot_binder_dup3(int oldfd, int newfd)
 	if (!from && !onto) return;
 	if (!own_tables()) return;
 	lock();
+	/* A forked child's inherited mapping at onto->map_base still points
+	 * at the parent's buffer memfd, while the reopened connection has
+	 * its own. Re-point the guest's existing mapping (MAP_FIXED) at the
+	 * new connection's buffer so ProcessState's already-mmap'd window
+	 * and binderd's staging share one memfd. */
+	if (from && onto && from->map_base == 0 && onto->map_size) {
+		long p = TAWC_RAW(TAWC_SYS_mmap, (long)onto->map_base,
+				  (long)onto->map_size, PROT_READ_,
+				  MAP_SHARED_ | MAP_FIXED_, from->buf_fd, 0);
+		if (p == (long)onto->map_base) {
+			from->map_base = onto->map_base;
+			from->map_size = onto->map_size;
+		}
+	}
 	if (onto) {
+		int index = (int)(onto - g_binders) + 1;
+		for (int i = 0; i < MAX_THREADS; i++)
+			if (g_threads[i].binder == index) free_thread_locked(&g_threads[i]);
 		if (onto->alias) tawc_munmap(onto->alias, BW_BUFFER_SIZE);
 		unreserve(onto->buf_fd);
 		onto->alias = 0;
+		onto->map_base = onto->map_size = 0;
 		onto->path[0] = 0;
 		__atomic_store_n(&onto->fd, 0, __ATOMIC_RELEASE);
 	}

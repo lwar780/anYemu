@@ -117,7 +117,7 @@ long tawcroot_ports_socket(long fd, long domain, long type)
         tawcroot_namespace.session |= TAWC_NS_RECV_TRAP;
     }
     long hi = tawc_fcntl((int)fd, (type & CLOEXEC) ? F_DUPFD_CLOEXEC : F_DUPFD,
-                         TAWCROOT_RESERVED_FD_BASE);
+                         TAWCROOT_EMULATED_FD_BASE);
     if (hi < 0) return fd;
     tawc_close((int)fd);
     return hi;

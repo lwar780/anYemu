@@ -896,7 +896,7 @@ bool strip_reboot_on_failure_dir(const std::string& dir, std::string* error) {
             // system_server dies in ApplicationSharedMemory ("Failed to
             // create ashmem"). Drop the override so the waydroid.prop
             // value sys.use_memfd=true stands.
-            if (first != std::string::npos && line.compare(first, 24, "setprop sys.use_memfd ") == 0)
+            if (first != std::string::npos && line.compare(first, 22, "setprop sys.use_memfd ") == 0)
                 drop = true;
             if (first != std::string::npos &&
                 line.compare(first, 17, "onrestart restart") == 0 &&
@@ -2337,6 +2337,22 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(libbinder, 0x96254, strb_forked, nop, 4);
         (void)patch_at(libbinder, 0x96258, bl_close,    nop, 4);
         (void)patch_at(libbinder, 0x96264, str_fd_m1,   nop, 4);
+    }
+    // Vivo's vibration JNI natives (SetTriggerVibrateIntensity,
+    // getVibrationInfo) call android::getExtensionVibService(), which blocks
+    // forever in AServiceManager_waitForService for the vibrator AIDL HAL
+    // (android.hardware.vibrator.IVibrator/default) — absent in the matched
+    // Waydroid vendor. system_server's main thread hangs in
+    // VibratorManagerService.<init> and the Watchdog kills it ("Blocked in
+    // handler on main thread"). Replace that BL with `mov x0, #0` so the
+    // function takes its existing null-service path: it logs and returns an
+    // empty shared_ptr, which halCall null-checks and reports as a failed
+    // status. Guarded on the BL word; skips on any other libvivo_servers build.
+    {
+        static const unsigned char bl_wait[4] = {0x63, 0x2d, 0x00, 0x94};
+        static const unsigned char mov_x0_zero[4] = {0x00, 0x00, 0x80, 0xd2};
+        (void)patch_at(R + "/system/lib64/libvivo_servers.so", 0x1299c,
+                       bl_wait, mov_x0_zero, 4);
     }
     // What first-stage init would have created; /dev/input empty for the
     // hwcomposer's FIFOs

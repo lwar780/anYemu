@@ -108,7 +108,7 @@ long tawcroot_install_fd_floor_filter(int nr, int arg)
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)nr, 0, 7),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(16 + 8 * arg)),
-		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, TAWCROOT_RESERVED_FD_BASE, 0, 5),
+		BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, TAWCROOT_EMULATED_FD_BASE, 0, 5),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 8),
 		BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)ip, 0, 2),
 		BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 12),
@@ -134,7 +134,7 @@ static long install_filter_flags(const int *trap_nrs, size_t n_traps,
 	 * TRAPs unconditionally) only if nothing is reserved yet; in
 	 * production rootfs_fd is always reserved before install. */
 	int floor = (tawcroot_n_reserved_fds > 0)
-		? TAWCROOT_RESERVED_FD_BASE : 0;
+		? TAWCROOT_EMULATED_FD_BASE : 0;
 
 	long n = tawcroot_build_filter(prog, prog_cap,
 				       trap_nrs, n_traps,
