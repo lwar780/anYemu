@@ -8,3 +8,5 @@
 /* Register the control handler set in the dispatch table. Called from
  * tawcroot_dispatch_init. */
 void tawcroot_control_register(void);
+/* Forget a bpf stub fd record when the guest closes it. */
+void tawcroot_bpf_forget_fd(int fd);

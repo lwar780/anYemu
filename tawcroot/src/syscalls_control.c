@@ -25,6 +25,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include "io.h"
+#include "fdtab.h"
 #include "path.h"
 #include "mounts.h"
 #include "namespace.h"
@@ -413,6 +414,13 @@ struct bpf_stub_meta {
 };
 
 static struct bpf_stub_meta g_bpf_meta[1024];
+static int g_bpf_fds[1024];
+
+void tawcroot_bpf_forget_fd(int fd)
+{
+	if (fd < 0) return;
+	if (g_bpf_fds[fd & 1023] == fd) g_bpf_fds[fd & 1023] = 0;
+}
 
 static int bpf_path_has(const char *s, const char *sub)
 {
@@ -455,10 +463,30 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1, 0};
 	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8, 0};
 	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 4, 0};
-	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 24, 1, 0};
+	if (bpf_path_has(p, "local_net_access_map"))    return (struct bpf_stub_meta){11, 28, 1, 0};
 	if (bpf_path_has(p, "gpuMem") || bpf_path_has(p, "gpu_mem")) return (struct bpf_stub_meta){1, 8, 8, 0};
-	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 8, 0};
+	if (bpf_path_has(p, "local_net_blocked_uid"))   return (struct bpf_stub_meta){2, 4, 1, 0};
+	if (bpf_path_has(p, "vivo_iface_stats_map"))     return (struct bpf_stub_meta){1, 4, 48, 0};
+	if (bpf_path_has(p, "app_uid_iface_map"))       return (struct bpf_stub_meta){1, 4, 1, 0};
+	if (bpf_path_has(p, "pack_separ_map"))          return (struct bpf_stub_meta){1, 4, 1, 0};
+	if (bpf_path_has(p, "multi_network_limitation_map")) return (struct bpf_stub_meta){1, 4, 4, 0};
+	if (bpf_path_has(p, "vmnet_snat_map"))          return (struct bpf_stub_meta){1, 4, 4, 0};
 	return (struct bpf_stub_meta){1, 4, 4, 0};
+}
+
+
+/* BpfMap wraps the map fd with an OFD lock (fcntl F_OFD_SETLK) on the map
+ * id range; Android denies that on memfd (EACCES), and tawcroot's fcntl
+ * trap only sees fds at/above the emulated floor. Keep stub fds in the
+ * emulated band so handle_fcntl's INIT_SESSION OFD-success shim applies. */
+static long bpf_band_fd(long fd)
+{
+	if (fd < 0) return fd;
+	long hi = TAWC_RAW(TAWC_SYS_fcntl, fd, 1030 /*F_DUPFD_CLOEXEC*/,
+			   TAWCROOT_EMULATED_FD_BASE, 0, 0, 0);
+	if (hi < 0) return fd;
+	tawc_close((int)fd);
+	return hi;
 }
 
 static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
@@ -470,7 +498,11 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	case 0: /* BPF_MAP_CREATE */
 	case 5: /* BPF_PROG_LOAD */ {
 		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
-		if (fd >= 0) g_bpf_meta[fd & 1023] = (struct bpf_stub_meta){1, 4, 4, 0};
+		if (fd >= 0) {
+			fd = bpf_band_fd(fd);
+			g_bpf_meta[fd & 1023] = (struct bpf_stub_meta){1, 4, 4, 0};
+			g_bpf_fds[fd & 1023] = (int)fd;
+		}
 		return fd;
 	}
 	case 7: { /* BPF_OBJ_GET */
@@ -486,7 +518,11 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 			   !bpf_path_has(p, "gpuMem") && !bpf_path_has(p, "gpu_mem")))
 			return TAWC_ENOENT;
 		long fd = tawc_memfd_create("bpf_stub", 1U /* MFD_CLOEXEC */);
-		if (fd >= 0) g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
+		if (fd >= 0) {
+			fd = bpf_band_fd(fd);
+			g_bpf_meta[fd & 1023] = bpf_meta_for_path(p);
+			g_bpf_fds[fd & 1023] = (int)fd;
+		}
 		return fd;
 	}
 	case 1: { /* BPF_MAP_LOOKUP_ELEM */

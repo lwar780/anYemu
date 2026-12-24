@@ -33,6 +33,7 @@
 #include "path_scratch.h"
 #include "raw_sys.h"
 #include "shm.h"
+#include "syscalls_control.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "tawc_uapi.h"
@@ -125,6 +126,7 @@ static long handle_close(const tawcroot_syscall_args *args, ucontext_t *uc)
 	 * here too) — so don't fake success for an fd that isn't actually
 	 * ours; forward the real close. */
 	if (!tawcroot_fd_is_reserved(fd)) {
+		tawcroot_bpf_forget_fd(fd);
 		tawcroot_binder_close(fd);
 		return TAWC_RAW(TAWC_SYS_close, fd, 0, 0, 0, 0, 0);
 	}
