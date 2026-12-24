@@ -171,6 +171,19 @@ class VineVMManager @Inject constructor(
         val engine = helperFor(instanceId)
         if (engine.isReady) engine.request(if (force) "kill" else "stop", instanceId, timeoutMs = 30_000)
         setStatus(instanceId, VMStatus.STOPPED)
+        reclaimRootfs(instanceId)
+    }
+
+    // The extracted rootfs (5-7 GB) is deterministic output of prep: system.img + patch pack.
+    // Dropping it when the guest stops frees that space and the next launch re-extracts it.
+    private suspend fun reclaimRootfs(instanceId: String) {
+        runCatching {
+            val instance = instanceRepo.getById(instanceId) ?: return
+            val rootless = File(instance.storagePath, "rootless")
+            val rootfs = File(rootless, "rootfs")
+            if (rootfs.exists()) rootfs.deleteRecursively()
+            File(rootless, "rootfs.stamp").delete()
+        }
     }
 
     // Stops the guest, then removes its files. Files made by the root helper need the helper to delete them.
@@ -335,7 +348,10 @@ class VineVMManager @Inject constructor(
                 setStatus(id, status)
                 when (status) {
                     VMStatus.RUNNING -> pendingLaunch.remove(id)?.let { pkg -> scope.launch { launchWithRetry(id, pkg) } }
-                    VMStatus.STOPPED, VMStatus.ERROR -> pendingLaunch.remove(id)
+                    VMStatus.STOPPED, VMStatus.ERROR -> {
+                        pendingLaunch.remove(id)
+                        scope.launch { reclaimRootfs(id) }
+                    }
                     else -> Unit
                 }
             }
