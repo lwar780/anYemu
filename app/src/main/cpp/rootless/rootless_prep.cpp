@@ -963,6 +963,23 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         !drop_vendor_hals(R, {"android.hardware.media.omx"}, error))
         return false;
     if (!copy_mode(o.lib_dir + "/libvine_lmkd.so", R + "/system/bin/vine_lmkd", 0755, error)) return false;
+    // netd drives iptables through /system/bin/iptables-restore and
+    // /system/bin/ip6tables-restore, which are symlinks to the guest's
+    // multi-call /system/bin/iptables binary, and refuses to start when they
+    // fail. Real netfilter rules are impossible under tawcroot's fake
+    // capabilities for any ROM, so install the shim everywhere; keep the
+    // original once alongside for debugging, and leave the symlinks intact.
+    {
+        const std::string iptables_src = o.lib_dir + "/libvine_iptables.so";
+        if (is_regular_file(iptables_src)) {
+            const std::string iptables = R + "/system/bin/iptables";
+            const std::string iptables_orig = iptables + ".vine-orig";
+            if (!path_exists(iptables_orig) && path_exists(iptables) &&
+                rename(iptables.c_str(), iptables_orig.c_str()) != 0)
+                return fail_errno(error, "back up " + iptables);
+            if (!copy_mode(iptables_src, iptables, 0755, error)) return false;
+        }
+    }
     // OEM vold links libcryptfs_hw.so, which in NothingOS pulls a QTI vendor
     // HAL absent from Waydroid's generic vendor; vold imports no symbols from
     // it and rootless storage uses the FUSE shim, so replace it with a stub.

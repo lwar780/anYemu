@@ -112,6 +112,12 @@ target_link_options(vine_wl PRIVATE -pie -static-libstdc++ -Wl,-z,max-page-size=
 add_executable(vine_lmkd rootless/vine_lmkd.c)
 target_link_options(vine_lmkd PRIVATE -static -Wl,-z,max-page-size=16384)
 
+# Copied into the guest as its iptables: netd's iptables-restore and
+# ip6tables-restore are symlinks to the multi-call binary, and the real one
+# can never get CAP_NET_ADMIN under tawcroot's fake capabilities
+add_executable(vine_iptables rootless/iptables_shim.c)
+target_link_options(vine_iptables PRIVATE -static -Wl,-z,max-page-size=16384)
+
 # Rootless guest audio: Waydroid's audio HAL connects to it, AAudio plays and records
 add_executable(vine_pulse
     audio/pulse/vine_pulse_main.cpp
@@ -214,7 +220,7 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
-set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service)
+set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables)
 if(TARGET vine_power_hal)
     list(APPEND VINE_GUEST_TOOLS vine_power_hal)
 if(TARGET vine_apex_service)
