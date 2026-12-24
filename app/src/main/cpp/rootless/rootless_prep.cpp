@@ -1025,6 +1025,63 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                 }
             }
         }
+        const std::string alloc_src = o.lib_dir + "/libvine_allocator_hal.so";
+        if (is_regular_file(alloc_src)) {
+            const std::string bin_hw = R + "/vendor/bin/hw";
+            const std::string init_dir = R + "/vendor/etc/init";
+            const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
+            if (!mkdirs_or_fail(bin_hw, error) ||
+                !copy_mode(alloc_src, bin_hw + "/vendor.vine.graphics.allocator-service", 0755, error))
+                return false;
+            // Disable conflicting minigbm allocator@4.0 services/rc files so our
+            // AIDL IAllocator/default owns buffer allocation cleanly.
+            for (const std::string& dir : {bin_hw, init_dir}) {
+                if (DIR* d = opendir(dir.c_str())) {
+                    std::vector<std::string> disable_list;
+                    while (dirent* e = readdir(d)) {
+                        const std::string n = e->d_name;
+                        if (n.find("allocator@4.0") != std::string::npos &&
+                            n.find("minigbm") != std::string::npos &&
+                            (n.size() < 9 || n.compare(n.size() - 9, 9, ".disabled") != 0)) {
+                            disable_list.push_back(n);
+                        }
+                    }
+                    closedir(d);
+                    for (const auto& n : disable_list) {
+                        const std::string src = dir + "/" + n;
+                        const std::string dst = src + ".disabled";
+                        if (rename(src.c_str(), dst.c_str()) != 0 && errno != ENOENT)
+                            return fail_errno(error, "disable " + src);
+                    }
+                }
+            }
+            if (!mkdirs_or_fail(init_dir, error) ||
+                !write_mode(init_dir + "/vendor.vine.graphics.allocator-service.rc",
+                            "service vendor.vine.graphics.allocator-service "
+                            "/vendor/bin/hw/vendor.vine.graphics.allocator-service\n"
+                            "    class hal animation\n"
+                            "    user system\n"
+                            "    group graphics drmrpc\n"
+                            "    capabilities SYS_NICE\n"
+                            "    onrestart restart surfaceflinger\n"
+                            "    task_profiles ServiceCapacityLow\n",
+                            0644, error))
+                return false;
+            if (!mkdirs_or_fail(vintf_dir, error) ||
+                !write_mode(vintf_dir + "/anyemu_allocator.xml",
+                            "<manifest version=\"1.0\" type=\"device\">\n"
+                            "    <hal format=\"aidl\">\n"
+                            "        <name>android.hardware.graphics.allocator</name>\n"
+                            "        <version>2</version>\n"
+                            "        <interface>\n"
+                            "            <name>IAllocator</name>\n"
+                            "            <instance>default</instance>\n"
+                            "        </interface>\n"
+                            "    </hal>\n"
+                            "</manifest>\n",
+                            0644, error))
+                return false;
+        }
     }
     // Android <=15 images keep product content under system/product; Android
     // 16 GSIs (NothingOS 16) have a real /product directory and a

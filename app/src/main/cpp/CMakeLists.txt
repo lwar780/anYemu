@@ -184,6 +184,26 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_link_libraries(vine_apex_service PRIVATE binder_ndk log)
     target_link_options(vine_apex_service PRIVATE --target=aarch64-linux-android30
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    # Copied into the guest as vendor.vine.graphics.allocator-service: AIDL
+    # android.hardware.graphics.allocator.IAllocator/default (V2) backed by
+    # gralloc0 (gralloc.vine.so / gralloc.default.so).
+    file(GLOB VINE_ALLOCATOR_HAL_AIDL
+        ${CMAKE_CURRENT_SOURCE_DIR}/allocator_hal/aidl_gen/src/android/hardware/graphics/allocator/*.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/allocator_hal/aidl_gen/src/android/hardware/graphics/common/*.cpp)
+    add_executable(vine_allocator_hal
+        allocator_hal/allocator_hal_main.cpp
+        power_hal/aidl_gen/android/hardware/common/NativeHandle.cpp
+        ${VINE_ALLOCATOR_HAL_AIDL}
+    )
+    target_include_directories(vine_allocator_hal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/allocator_hal/aidl_gen/inc
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/aidl_gen)
+    target_compile_options(vine_allocator_hal PRIVATE --target=aarch64-linux-android30)
+    target_link_libraries(vine_allocator_hal PRIVATE binder_ndk log dl)
+    target_link_options(vine_allocator_hal PRIVATE --target=aarch64-linux-android30
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service)
@@ -191,6 +211,9 @@ if(TARGET vine_power_hal)
     list(APPEND VINE_GUEST_TOOLS vine_power_hal)
 if(TARGET vine_apex_service)
     list(APPEND VINE_GUEST_TOOLS vine_apex_service)
+endif()
+if(TARGET vine_allocator_hal)
+    list(APPEND VINE_GUEST_TOOLS vine_allocator_hal)
 endif()
 endif()
 foreach(tool ${VINE_GUEST_TOOLS})
