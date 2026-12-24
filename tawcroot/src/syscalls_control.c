@@ -506,14 +506,15 @@ static long handle_bpf_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	case 24: /* BPF_MAP_LOOKUP_BATCH */
 	case 25: /* BPF_MAP_LOOKUP_AND_DELETE_BATCH */
 	case 27: /* BPF_MAP_DELETE_BATCH */
-		/* Empty-map success: bpf_attr batch has in_batch@0, out_batch@8,
-		 * keys@16, values@24, count@32, map_fd@36. Returning -ENOENT
-		 * makes libnetworkstats report a parse failure. */
-		if (a->b && a->c >= 40) {
+		/* Empty map: zero count (bpf_attr offset 32) and return -ENOENT.
+		 * libnetworkstats BpfMapRO::doBulkLookupAndMaybeDelete treats
+		 * ENOENT as the normal end-of-map success; returning 0 with
+		 * count 0 makes it spin forever (watchdog kills system_server). */
+		if (a->b && a->c >= 36) {
 			unsigned int zero = 0;
 			(void)tawc_copy_to_guest((unsigned char *)a->b + 32, &zero, sizeof(zero));
 		}
-		return 0;
+		return TAWC_ENOENT;
 	case 15: { /* BPF_OBJ_GET_INFO_BY_FD */
 		if (!a->b || a->c < 16)
 			return TAWC_EINVAL;
