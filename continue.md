@@ -2,14 +2,16 @@
 
 ## Last action
 
-- Pushed `ddf3860` to `main` (mapper4 HIDL passthrough shim + base-method stubs; profile-driven "coherent device" quirks in `strategies/rom-profiles.json`). CI run **51509561266** (`Build Wayondroid APK`, will publish `build-130`) was **queued** at handoff time.
-- **Uncommitted, in-flight**: agent `Allocator4Shim-2` was still running and had written `app/src/main/cpp/allocator_hal/` plus edits in `app/src/main/cpp/CMakeLists.txt` and `app/src/main/cpp/rootless/rootless_prep.cpp`. Do not throw these away — review and finish/commit them first.
+- Pushed `73973ce` to `main` (everything together): mapper4 HIDL passthrough shim (`f6e7827` + `ddf3860` symbol stubs), AIDL `IAllocator@V2` allocator service (`app/src/main/cpp/allocator_hal/`, CMake target `vine_allocator_hal` → guest `/vendor/bin/hw/vendor.vine.graphics.allocator-service`, prep wiring), profile-driven "coherent device" quirks, and this `continue.md`.
+- CI run for `73973ce` (`Build Wayondroid APK`, publishes next `build-*`) was pending at handoff; check with `gh run list --repo lwar780/anYemu --limit 3` (`gh run watch <id> --repo lwar780/anYemu --exit-status`).
+- Local verification at handoff: `mapper4_shim.cpp` compiles with `-static-libstdc++` and exports `HIDL_FETCH_IMapper` with **no** undefined `IBase`/`IMapper`/`NSt6__ndk1` symbols; `allocator_hal_main.cpp` passes NDK `-fsyntax-only`; `rootless_profile.cpp`/`rootless_instance.cpp` pass NDK `-fsyntax-only`; `strategies/rom-profiles.json` is valid JSON.
+- Working tree is clean at `73973ce`.
 
 ## Next action
 
-1. `git status`; inspect `app/src/main/cpp/allocator_hal/*` and the `rootless_prep.cpp` / `CMakeLists.txt` diff (allocator@4.0 shim for ColorOS `Gralloc4Allocator`). Compile-check with NDK (`NDK=/opt/homebrew/share/android-commandlinetools/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin`, `aarch64-linux-android29-clang++ -std=c++17 …`), then commit and push so the next CI build carries **both** mapper4 and allocator4.
-2. `gh run watch 51509561266 --repo lwar780/anYemu --exit-status` (or latest `build-*` release) → download `Wayondroid-debug-arm64.apk`.
-3. Install on the Xiaomi 15 (`adb connect 192.168.1.50:40797` — port rotates, ask user if refused), start ColorOS 17 via the helper debug socket (recipe below — `input tap` does NOT work on this phone), then verify in guest logcat: **`gralloc-mapper is missing` gone**, `init.svc.surfaceflinger=running`, `sys.boot_completed=1`, `Gralloc4` loaded. Then `m3q` OneUI 9.5 / OriginOS 16 remain.
+1. `gh run watch <id> --repo lwar780/anYemu --exit-status` for the latest `Build Wayondroid APK` run (or `gh release list -L 3 --repo lwar780/anYemu`) → download `Wayondroid-debug-arm64.apk`.
+2. Install on the Xiaomi 15 (`adb connect 192.168.1.50:40797` — port rotates, ask the user if refused), start ColorOS 17 via the helper debug socket (recipe below — `input tap` does NOT work on this phone), then verify in guest logcat: **`gralloc-mapper is missing` gone**, `Gralloc4` loaded, `init.svc.surfaceflinger=running`, `sys.boot_completed=1`.
+3. If SF still aborts: read `rootless/data/vine_live_logcat.log` (and `rootless/rootfs/dev/kmsg`) for the next blocker; likely candidates: allocator service not registered (`Failed to load matching allocator for mapper version 4`), pass-through shim dlopen failure (symbol/log lines from `VineMapper4` log tag), or vendor VINTF/AIDL declaration issues. Then OneUI 9.5 / OriginOS 16.
 
 ## Why
 
