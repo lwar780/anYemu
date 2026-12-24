@@ -77,6 +77,8 @@
 #define NE_SUBS 64
 #define NE_MAX_IOV 16
 #define NE_OUT_CAP TAWCROOT_PATH_SCRATCH_SIZE
+/* Distinct port-id bit marking NETLINK_XFRM stubs (vs NETLINK_ROUTE). */
+#define NE_PORT_XFRM 0x40000000u
 
 struct ne_link { int32_t index; uint32_t flags, mtu; uint16_t type; uint8_t mac[6]; char name[16]; };
 struct ne_addr { int32_t index; uint8_t family, prefix, scope, used; uint32_t flags; uint8_t addr[16]; };
@@ -635,11 +637,24 @@ static long gather(struct ne_iov *iov, uint64_t giov, uint64_t n)
 
 static long nl_process(long fd, uint32_t port, const char *in, size_t total)
 {
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	struct ne_out o = { fd, port, scratch->buf[0], 4 };
+	if (port & NE_PORT_XFRM) {
+		for (size_t off = 0; off + NLMSG_HDRLEN <= total;) {
+			const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
+			if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
+			if ((h->nlmsg_flags & NLM_F_DUMP) == NLM_F_DUMP)
+				out_done(&o, h);
+			else if (h->nlmsg_flags & NLM_F_ACK)
+				out_ack(&o, h, 0);
+			off += NLMSG_ALIGN(h->nlmsg_len);
+		}
+		out_flush(&o);
+		return (long)total;
+	}
 	struct ne_map map;
 	long e = state_open(&map, 0);
 	if (e < 0) return e;
-	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
-	struct ne_out o = { fd, port, scratch->buf[0], 4 };
 	for (size_t off = 0; off + NLMSG_HDRLEN <= total;) {
 		const struct nlmsghdr *h = (const struct nlmsghdr *)(in + off);
 		if (h->nlmsg_len < NLMSG_HDRLEN || off + h->nlmsg_len > total) break;
@@ -782,7 +797,8 @@ static uint32_t get_groups(uint32_t port)
 
 long tawcroot_netemu_socket(long domain, long type, long proto)
 {
-	if (!enabled() || domain != NE_NETLINK || proto != NETLINK_ROUTE) return TAWC_ENOSYS;
+	if (!enabled() || domain != NE_NETLINK ||
+	    (proto != NETLINK_ROUTE && proto != NETLINK_XFRM)) return TAWC_ENOSYS;
 	long fd = TAWC_RAW(TAWC_SYS_socket, NE_UNIX, (type & ~0xfL) | NE_DGRAM, 0, 0, 0, 0);
 	if (fd < 0) return fd;
 	struct ne_map m;
@@ -790,13 +806,14 @@ long tawcroot_netemu_socket(long domain, long type, long proto)
 	if (e < 0) { tawc_close((int)fd); return e; }
 	/* Like the kernel: the first socket gets the process id, later
 	 * ones a distinct high id. */
-	uint32_t port = (uint32_t)tawc_getpid();
+	uint32_t flag = (proto == NETLINK_XFRM) ? NE_PORT_XFRM : 0;
+	uint32_t port = (uint32_t)tawc_getpid() | flag;
 	for (int i = 0; i < 64; ++i) {
 		struct ne_un un;
 		long len = stub_addr(&un, port);
 		e = TAWC_RAW(TAWC_SYS_bind, fd, (long)&un, len, 0, 0, 0);
 		if (e != TAWC_EADDRINUSE) break;
-		port = 0x80000000u | (++m.s->next_port & 0x7fffffffu);
+		port = 0x80000000u | flag | (++m.s->next_port & (flag ? 0x3fffffffu : 0x7fffffffu));
 	}
 	/* A reused id must not inherit a dead socket's groups. */
 	for (int i = 0; !e && i < NE_SUBS; ++i)
