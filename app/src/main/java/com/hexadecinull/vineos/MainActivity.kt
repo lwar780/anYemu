@@ -40,6 +40,7 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.hexadecinull.vineos.domain.shortcuts.ShortcutLauncher
 import com.hexadecinull.vineos.domain.shortcuts.ShortcutTarget
+import com.hexadecinull.vineos.permissions.HardwarePermissionsRequester
 import com.hexadecinull.vineos.ui.GuestKeys
 import com.hexadecinull.vineos.ui.navigation.Screen
 import com.hexadecinull.vineos.ui.navigation.bottomNavItems
@@ -94,6 +95,7 @@ class MainActivity : ComponentActivity() {
             }
 
             WayondroidTheme(dynamicColor = settings.dynamicColor) {
+                HardwarePermissionsRequester(activity = this@MainActivity)
                 WayondroidApp(
                     settings = settings,
                     onSettingsChange = { settingsVm.update(it) },
