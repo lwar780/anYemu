@@ -193,9 +193,9 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    task_profiles ServiceCapacityLow\n"
         "    override\n"
         "\n"
-        // Guest-side hardware bridge: mirrors the host app's state files in
-        // /run/user/1000 (telephony.json) into the properties TelephonyManager
-        // reads, so the guest shows the host's SIM/carrier state.
+        // Guest-side hardware bridge: mirrors host /run/user/1000/telephony.json
+        // into gsm.* props, publishes a guest-only Luhn-valid IMEI derived from
+        // ro.product.* identity (persist.vine.imei), and writes dial.req via --dial.
         "service vine_host_bridge /system/bin/vine_host_bridge\n"
         "    class core\n"
         "    user root\n"
@@ -1305,6 +1305,45 @@ static void reset_coloros_boot_monitor_mode(const Layout& l) {
         (void)unlink((l.rootfs + f).c_str());
 }
 
+// audio_effects.xml may name effect libraries the vendor image does not ship
+// (AOSP's sample some_fx_sw / some_fx_hw). AudioPolicyEffects aborts the whole
+// audioserver ("Failed to load XML effect configuration") when a library in
+// the config cannot be loaded, so the guest plays no sound at all.
+bool sanitize_audio_effects_config(const std::string& R, std::string* error) {
+    static const char* const kFiles[] = {"/vendor/etc/audio_effects.xml",
+                                         "/system/etc/audio_effects.xml",
+                                         "/odm/etc/audio_effects.xml",
+                                         "/product/etc/audio_effects.xml",
+                                         "/system_ext/etc/audio_effects.xml"};
+    static const char* const kLibDirs[] = {"vendor/lib64/soundfx", "system/lib64/soundfx",
+                                           "odm/lib64/soundfx", "product/lib64/soundfx",
+                                           "system_ext/lib64/soundfx", "vendor/lib/soundfx",
+                                           "system/lib/soundfx", "odm/lib/soundfx"};
+    for (const char* rel : kFiles) {
+        const std::string path = R + rel;
+        const auto text = read_file(path);
+        if (!text || text->find("<library") == std::string::npos) continue;
+        std::string out;
+        bool changed = false;
+        for (const auto& line : split_lines(*text)) {
+            if (line.find("<library") != std::string::npos) {
+                const size_t p = line.find("path=\"");
+                const size_t e = p == std::string::npos ? std::string::npos : line.find('"', p + 6);
+                if (p != std::string::npos && e != std::string::npos) {
+                    const std::string lib = line.substr(p + 6, e - p - 6);
+                    bool found = false;
+                    for (const char* d : kLibDirs)
+                        if (is_regular_file(R + "/" + d + "/" + lib)) { found = true; break; }
+                    if (!found) { changed = true; continue; }
+                }
+            }
+            out += line + "\n";
+        }
+        if (changed && !write_mode(path, out, 0644, error)) return false;
+    }
+    return true;
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -1409,6 +1448,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
+    if (!sanitize_audio_effects_config(R, error)) return false;
     // Android 17's ZygoteInit.forkSystemServer asks hasSecondZygote(--abi-list),
     // which compares the argument to ro.product.cpu.abilist. Without an
     // --abi-list argument the comparison gets null, returns true, and
@@ -1628,6 +1668,45 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                     *xml, "android.hardware.graphics.allocator", {"@3.0::", "@4.0::"});
                 if (edited != *xml && !write_mode(manifest, edited, 0644, error)) return false;
             }
+        }
+        // Guest AIDL android.hardware.camera.provider.ICameraProvider/internal/0
+        // backed by the host Camera2 bridge (libvine_camera.so) over vine_bridge
+        // at /run/user/1000/vine_camera.sock. Only installed when both the guest
+        // provider binary and host bridge binary are present.
+        const std::string cam_src = o.lib_dir + "/libvine_camera_provider.so";
+        const std::string cam_host_src = o.lib_dir + "/libvine_camera.so";
+        if (is_regular_file(cam_src) && is_regular_file(cam_host_src)) {
+            const std::string bin_hw = R + "/vendor/bin/hw";
+            const std::string init_dir = R + "/vendor/etc/init";
+            const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
+            if (!mkdirs_or_fail(bin_hw, error) ||
+                !copy_mode(cam_src, bin_hw + "/vendor.vine.camera.provider-service", 0755, error))
+                return false;
+            if (!mkdirs_or_fail(init_dir, error) ||
+                !write_mode(init_dir + "/vendor.vine.camera.provider-service.rc",
+                            "service vendor.vine.camera.provider-service "
+                            "/vendor/bin/hw/vendor.vine.camera.provider-service\n"
+                            "    class hal\n"
+                            "    user cameraserver\n"
+                            "    group audio camera input drmrpc\n"
+                            "    setenv VINE_CAMERA_SOCK /run/user/1000/vine_camera.sock\n"
+                            "    task_profiles CameraServiceCapacity MaxPerformance\n",
+                            0644, error))
+                return false;
+            if (!mkdirs_or_fail(vintf_dir, error) ||
+                !write_mode(vintf_dir + "/anyemu_camera.xml",
+                            "<manifest version=\"1.0\" type=\"device\">\n"
+                            "    <hal format=\"aidl\">\n"
+                            "        <name>android.hardware.camera.provider</name>\n"
+                            "        <version>1</version>\n"
+                            "        <interface>\n"
+                            "            <name>ICameraProvider</name>\n"
+                            "            <instance>internal/0</instance>\n"
+                            "        </interface>\n"
+                            "    </hal>\n"
+                            "</manifest>\n",
+                            0644, error))
+                return false;
         }
     }
     // Android <=15 images keep product content under system/product; Android
@@ -2063,6 +2142,45 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
         // ColorOS 17 and OneUI 9.5 tethering APEX patches are declarative
         // manifests in strategies/patch-packs/*.json (applied above).
+    }
+    // Minimal WebView guest browser (FOSS Browser, de.baumann.browser) for OEM
+    // GSIs that ship without Chrome. Fetched in CI by
+    // scripts/rootless/fetch-browser.sh (see docs/browser.md).
+    // Installed into app/ rather than priv-app/ because WebView browsing needs
+    // no privileged permissions and avoids ro.control_privapp_permissions=enforce
+    // boot aborts on Android 16/17.
+    {
+        std::vector<std::string> candidates = {
+            l.instance + "/debug/FossBrowser.apk",
+            o.lib_dir + "/libvine_browser.so",
+        };
+        if (!o.rom_profiles_path.empty()) {
+            const size_t slash = o.rom_profiles_path.find_last_of('/');
+            if (slash != std::string::npos) {
+                candidates.push_back(o.rom_profiles_path.substr(0, slash) + "/browser/FossBrowser.apk");
+            }
+        }
+        std::string browser_src;
+        for (const auto& c : candidates) {
+            if (is_regular_file(c)) { browser_src = c; break; }
+        }
+        if (!browser_src.empty()) {
+            struct stat product_st{};
+            const bool product_is_dir =
+                (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode));
+            const std::string dst_dir =
+                (product_is_dir ? (R + "/product") : (R + "/system")) + "/app/FossBrowser";
+            const std::string dst_apk = dst_dir + "/FossBrowser.apk";
+            struct stat src_st{}, dst_st{};
+            const bool same_size =
+                stat(browser_src.c_str(), &src_st) == 0 &&
+                stat(dst_apk.c_str(), &dst_st) == 0 &&
+                src_st.st_size == dst_st.st_size;
+            if (!same_size) {
+                if (!mkdirs_or_fail(dst_dir, error)) return false;
+                if (!copy_mode(browser_src, dst_apk, 0644, error)) return false;
+            }
+        }
     }
     keep_guest_awake(l);
     reset_coloros_boot_monitor_mode(l);

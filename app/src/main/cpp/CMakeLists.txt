@@ -224,6 +224,20 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_link_libraries(vine_allocator_hal PRIVATE binder_ndk log dl)
     target_link_options(vine_allocator_hal PRIVATE --target=aarch64-linux-android30
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    # Copied into the guest as vendor.vine.camera.provider-service: AIDL
+    # android.hardware.camera.provider.ICameraProvider/internal/0 bridged to
+    # libvine_camera.so over vine_bridge (/run/user/1000/vine_camera.sock).
+    add_executable(vine_camera_provider
+        camera_hal/camera_provider_main.cpp
+        camera_hal/vine_camera_client.cpp
+        bridge/vine_bridge.cpp)
+    target_include_directories(vine_camera_provider PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/camera_hal)
+    target_compile_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30)
+    target_link_libraries(vine_camera_provider PRIVATE binder_ndk log)
+    target_link_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables vine_host_bridge)
@@ -234,6 +248,9 @@ if(TARGET vine_apex_service)
 endif()
 if(TARGET vine_allocator_hal)
     list(APPEND VINE_GUEST_TOOLS vine_allocator_hal)
+endif()
+if(TARGET vine_camera_provider)
+    list(APPEND VINE_GUEST_TOOLS vine_camera_provider)
 endif()
 endif()
 foreach(tool ${VINE_GUEST_TOOLS})

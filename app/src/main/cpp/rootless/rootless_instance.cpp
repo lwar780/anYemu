@@ -446,6 +446,11 @@ bool Instance::launch_services(std::string* error) {
                      "--refresh", std::to_string(std::clamp(cfg_.refresh_hz, 1, 240))},
                     W, layout_.logs + "/vine_wl.log");
     pulse_pid_ = spawn({lib + "libvine_pulse.so", "--socket", "run/pulse/native"}, W, layout_.logs + "/vine_pulse.log");
+    // Optional host-side Camera2 bridge; guest sees run/ via /run/user/1000 bind.
+    if (path_exists(lib + "libvine_camera.so")) {
+        camera_pid_ = spawn({lib + "libvine_camera.so", "--socket", "run/vine_camera.sock"},
+                            W, layout_.logs + "/vine_camera.log");
+    }
     // The guest's GPU and gralloc service, its sockets in /run/user/1000
     if (cfg_.gpu) {
         kumquat_pid_ = spawn({lib + "libvine_kumquat.so", "kumquat-gpu-0", "vine-gralloc",
@@ -608,6 +613,7 @@ void Instance::poll() {
         return fail("The GPU server exited (" + std::to_string(code) + ")");
     }
     if (exited(pulse_pid_, nullptr)) pulse_pid_ = -1; // the guest goes on without sound
+    if (exited(camera_pid_, nullptr)) camera_pid_ = -1; // the guest goes on without camera
     if (phase_ == Phase::Booting) {
         if (path_exists(layout_.run + "/boot_completed")) {
             booted_ = true;
@@ -691,6 +697,7 @@ void Instance::teardown() {
     reap(kumquat_pid_, SIGTERM, 2000);
     reap(wl_pid_, SIGTERM, 2000);
     reap(pulse_pid_, SIGTERM, 2000);
+    reap(camera_pid_, SIGTERM, 2000);
     for (pid_t& p : detached_) reap(p, SIGKILL, 1000);
     detached_.clear();
     if (input_fd_ >= 0) close(input_fd_);
@@ -843,7 +850,7 @@ std::string Instance::diagnostics() const {
     if (!error_.empty()) out += "Error: " + error_ + "\n";
     out += "Instance: " + layout_.work + "\n";
     const std::pair<const char*, size_t> logs[] = {
-        {"prepare.log", 5}, {"init.log", 30}, {"binderd.log", 10}, {"vine_wl.log", 10}, {"vine_pulse.log", 5}, {"vine_kumquat.log", 10}};
+        {"prepare.log", 5}, {"init.log", 30}, {"binderd.log", 10}, {"vine_wl.log", 10}, {"vine_pulse.log", 5}, {"vine_camera.log", 5}, {"vine_kumquat.log", 10}};
     for (const auto& [name, lines] : logs) {
         const std::string t = tail_file(layout_.logs + "/" + name, lines);
         if (!t.empty()) out += std::string("\n--- ") + name + "\n" + t;
