@@ -998,6 +998,34 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         return false;
     if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
+    if (modern_vendor) {
+        const std::string mapper4_src = o.lib_dir + "/libvine_mapper4.so";
+        if (is_regular_file(mapper4_src)) {
+            if (!copy_mode(mapper4_src, hw + "/android.hardware.graphics.mapper@4.0-impl.so", 0644, error))
+                return false;
+            // Disable minigbm mapper4 impls so HIDL passthrough picks our shim cleanly.
+            if (DIR* d = opendir(hw.c_str())) {
+                std::vector<std::string> disable_list;
+                while (dirent* e = readdir(d)) {
+                    const std::string n = e->d_name;
+                    const std::string prefix = "android.hardware.graphics.mapper@4.0-impl.minigbm";
+                    const std::string suffix = ".so";
+                    if (n.size() >= prefix.size() + suffix.size() &&
+                        n.compare(0, prefix.size(), prefix) == 0 &&
+                        n.compare(n.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                        disable_list.push_back(n);
+                    }
+                }
+                closedir(d);
+                for (const auto& n : disable_list) {
+                    const std::string src = hw + "/" + n;
+                    const std::string dst = src + ".disabled";
+                    if (rename(src.c_str(), dst.c_str()) != 0 && errno != ENOENT)
+                        return fail_errno(error, "disable " + src);
+                }
+            }
+        }
+    }
     // Android <=15 images keep product content under system/product; Android
     // 16 GSIs (NothingOS 16) have a real /product directory and a
     // system/product -> /product symlink, which cannot be followed on the

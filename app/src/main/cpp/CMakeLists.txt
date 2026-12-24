@@ -133,6 +133,15 @@ target_compile_options(vine_gralloc PRIVATE -fvisibility=hidden)
 target_link_libraries(vine_gralloc PRIVATE dl)
 target_link_options(vine_gralloc PRIVATE -Wl,-z,max-page-size=16384)
 
+# Copied into the guest as android.hardware.graphics.mapper@4.0-impl.so:
+# passthrough IMapper@4.0 shim wrapping gralloc0 (gralloc.vine / gralloc.default).
+if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+    add_library(vine_mapper4 SHARED rootless/mapper4_shim.cpp)
+    target_compile_options(vine_mapper4 PRIVATE -std=c++17 -fno-exceptions -fno-rtti -fvisibility=hidden)
+    target_link_libraries(vine_mapper4 PRIVATE log dl)
+    target_link_options(vine_mapper4 PRIVATE -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+endif()
+
 # Preloaded into the guest's vold: emulated storage without FUSE
 add_library(vine_vold_shim SHARED rootless/vold_fuse_shim.c)
 target_compile_options(vine_vold_shim PRIVATE -fvisibility=hidden)
