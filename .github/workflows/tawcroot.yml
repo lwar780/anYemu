@@ -1,0 +1,49 @@
+name: Build tawcroot
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tawcroot/**'
+      - '.github/workflows/tawcroot.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: tawcroot-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-aarch64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Locate or install Android NDK
+        run: |
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          NDK_VERSION="28.2.13676358"
+          NDK_DIR="$SDK/ndk/$NDK_VERSION"
+          if [ ! -d "$NDK_DIR" ]; then
+            if command -v sdkmanager >/dev/null 2>&1; then
+              yes | sdkmanager --licenses >/dev/null || true
+              sdkmanager --install "ndk;$NDK_VERSION" >/dev/null
+            else
+              ANDROID_HOME="$SDK" ANDROID_SDK_NATIVE=true ANDROID_NDK_VERSION="$NDK_VERSION" \
+                bash scripts/ci/setup-android-sdk.sh
+            fi
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
+
+      - name: Build libtawcroot.so (aarch64)
+        run: bash tawcroot/build.sh --abi=aarch64
+
+      - name: Upload libtawcroot-aarch64
+        uses: actions/upload-artifact@v7
+        with:
+          name: libtawcroot-aarch64
+          path: build/tawcroot-aarch64/libtawcroot.so
+          if-no-files-found: error
+          retention-days: 14

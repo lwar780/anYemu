@@ -13,6 +13,8 @@
 #include <cstring>
 #include <optional>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -35,7 +37,7 @@ bool fail_errno(std::string* error, const std::string& what) {
 // What the stamp records about the images a rootfs came from
 std::string image_stamp(const Layout& l) {
     std::string s = std::string(kStampVersion) + "\n";
-    for (const char* name : {"system.img", "vendor.img"}) {
+    for (const char* name : {"system.img", "vendor.img", "product.img", "system_ext.img", "odm.img"}) {
         struct stat st{};
         if (stat((l.instance + "/" + name).c_str(), &st) != 0) continue;
         s += std::string(name) + " " + std::to_string((long long)st.st_size) + " " + std::to_string((long long)st.st_mtime) + "\n";
@@ -844,6 +846,19 @@ bool extract_rootfs(const Layout& l, std::string* error) {
         if (!mkdirs_or_fail(l.rootfs + "/vendor", error)) return false;
         if (vine_ext4_extract((l.instance + "/vendor.img").c_str(), (l.rootfs + "/vendor").c_str(), owners.c_str(), err, sizeof err) != 0) {
             return fail(error, std::string("vendor.img: ") + err);
+        }
+    }
+    // Separate dynamic partitions (e.g. OxygenOS 11): mount points in system.img
+    // are empty directories, the contents live in their own images.
+    for (const auto& part : std::vector<std::pair<const char*, const char*>>{
+             {"product.img", "product"}, {"system_ext.img", "system_ext"}, {"odm.img", "odm"}}) {
+        if (!is_regular_file(l.instance + "/" + part.first)) continue;
+        // A system.img that already ships the tree (symlink) does not need the image.
+        struct stat st{};
+        if (lstat((l.rootfs + "/" + part.second).c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) continue;
+        if (!mkdirs_or_fail(l.rootfs + "/" + part.second, error)) return false;
+        if (vine_ext4_extract((l.instance + "/" + part.first).c_str(), (l.rootfs + "/" + part.second).c_str(), owners.c_str(), err, sizeof err) != 0) {
+            return fail(error, std::string(part.first) + ": " + err);
         }
     }
     if (!is_regular_file(l.rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
