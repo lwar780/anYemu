@@ -1312,12 +1312,28 @@ static void reset_coloros_boot_monitor_mode(const Layout& l) {
         (void)unlink((l.rootfs + f).c_str());
 }
 
+// Samsung's libeffectsconfig reads audio_effects_sec.xml, which GSIs leave on
+// the stock vendor partition. Without it audioserver starts normally and then
+// aborts ("Failed to load XML effect configuration") on the first sound played.
+bool provide_samsung_audio_effects_config(const std::string& R, std::string* error) {
+    const auto lib = read_file(R + "/system/lib64/libeffectsconfig.so");
+    if (!lib || lib->find("audio_effects_sec.xml") == std::string::npos) return true;
+    for (const char* dir : {"/odm/etc", "/vendor/etc", "/system/etc"})
+        if (is_regular_file(R + dir + "/audio_effects_sec.xml")) return true;
+    for (const char* dir : {"/vendor/etc", "/system/etc"}) {
+        const auto text = read_file(R + dir + "/audio_effects.xml");
+        if (text) return write_mode(R + "/vendor/etc/audio_effects_sec.xml", *text, 0644, error);
+    }
+    return true;
+}
+
 // audio_effects.xml may name effect libraries the vendor image does not ship
 // (AOSP's sample some_fx_sw / some_fx_hw). AudioPolicyEffects aborts the whole
 // audioserver ("Failed to load XML effect configuration") when a library in
 // the config cannot be loaded, so the guest plays no sound at all.
 bool sanitize_audio_effects_config(const std::string& R, std::string* error) {
     static const char* const kFiles[] = {"/vendor/etc/audio_effects.xml",
+                                         "/vendor/etc/audio_effects_sec.xml",
                                          "/system/etc/audio_effects.xml",
                                          "/odm/etc/audio_effects.xml",
                                          "/product/etc/audio_effects.xml",
@@ -1455,6 +1471,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (!drop_32bit_services(R, own_audio_hal ? "android.hardware.audio.service" : "", error)) return false;
     }
+    if (!provide_samsung_audio_effects_config(R, error)) return false;
     if (!sanitize_audio_effects_config(R, error)) return false;
     // Android 17's ZygoteInit.forkSystemServer asks hasSecondZygote(--abi-list),
     // which compares the argument to ro.product.cpu.abilist. Without an

@@ -1147,6 +1147,33 @@ static int inject_one_provider(const struct vine_location_fix *loc,
     return run_exec_cmd(set_argv, 1);
 }
 
+/* Adding a test provider creates its LocationProviderManager. If that happens
+ * before LocationManagerService registers the real one at boot phase 600, its
+ * "no manager with this name yet" check throws and takes system_server down.
+ * sys.boot_completed alone is not enough: it stays 1 when system_server
+ * restarts. User 0 only reaches RUNNING_UNLOCKED after phase 600, and that
+ * state starts over with every new system_server. */
+static int location_service_ready(void)
+{
+    static uint64_t last_check_ms;
+    const uint64_t now = monotonic_ms();
+    if (last_check_ms && now - last_check_ms < 2000ULL) return 0;
+    last_check_ms = now;
+
+    char booted[92] = {0};
+    __system_property_get("sys.boot_completed", booted);
+    if (strcmp(booted, "1") != 0) return 0;
+
+    FILE *f = popen("am get-started-user-state 0 2>/dev/null", "r");
+    if (!f) return 0;
+    char line[128];
+    int unlocked = 0;
+    while (fgets(line, sizeof line, f))
+        if (strstr(line, "RUNNING_UNLOCKED")) unlocked = 1;
+    pclose(f);
+    return unlocked;
+}
+
 /* Uses `cmd location` mock-provider API via fork/execvp (no shell).
  * Grants mock_location appop to root, enables high-accuracy location mode,
  * registers/enables gps (required) and fused (best-effort), and recovers
@@ -1157,6 +1184,7 @@ static int inject_location_cmd(const struct vine_location_fix *loc,
     if (!loc || !loc->has_fix || !st) return 1;
 
     if (!st->gps_ready || !st->fused_ready) {
+        if (!location_service_ready()) return 1;
         ensure_mock_location_prereqs(st);
     }
     if (!st->gps_ready) {

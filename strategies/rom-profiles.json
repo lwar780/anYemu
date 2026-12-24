@@ -281,9 +281,12 @@
         "audio": "pulse-hal-7.1"
       },
       "disable_packages": [
-        "com.google.android.gms"
+        "com.google.android.gms",
+        "com.qualcomm.location",
+        "com.android.bluetooth",
+        "com.samsung.android.svcagent"
       ],
-      "notes": "Samsung One UI 9.5 (m3q Android 17): wants wm density 480 and 1080x2340 logical size. Neutralizes 12 non-disabled non-oneshot Samsung/QTI rc services via init_disable_services; disable_packages now holds only com.google.android.gms (observed crash loop: Unable to instantiate application co.g.App); the 26 previously listed Samsung/QTI packages were re-enabled after a live 60s test showed no crash loops (Quick Share sharelive and Galaxy Store absent in ShortGSI image; location/camera/face HALs deferred).",
+      "notes": "Samsung One UI 9.5 (m3q Android 17): wants wm density 480 and 1080x2340 logical size. Neutralizes 12 non-disabled non-oneshot Samsung/QTI rc services via init_disable_services; disable_packages lists only packages seen crash-looping on device: com.google.android.gms (No apex package name found), com.qualcomm.location (gnssService is null, no GNSS HAL), com.android.bluetooth (Could not open Gatt server), com.samsung.android.svcagent (StringIndexOutOfBounds at start) (Quick Share sharelive and Galaxy Store absent in ShortGSI image; location/camera/face HALs deferred).",
       "init_strip_waits": [
         "apexd.status",
         "bpf.progs_loaded",
