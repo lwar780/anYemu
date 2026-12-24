@@ -6,6 +6,7 @@ import com.hexadecinull.vineos.data.models.VMInstance
 import com.hexadecinull.vineos.data.models.VMStatus
 import com.hexadecinull.vineos.data.repository.AppPreferences
 import com.hexadecinull.vineos.data.repository.InstanceRepository
+import com.hexadecinull.vineos.data.repository.ROMRepository
 import com.hexadecinull.vineos.domain.VineVMManager
 import io.mockk.coEvery
 import io.mockk.coVerify
@@ -39,7 +40,9 @@ class InstanceDetailViewModelTest {
         every { instanceRepo.observeAll() } returns flowOf(listOf(buildInstance("id-1")))
         val prefs: AppPreferences = mockk(relaxed = true)
         every { prefs.guestResolution } returns flowOf(GuestResolution.BALANCED)
-        viewModel = InstanceDetailViewModel(instanceRepo, vmManager, prefs)
+        val romRepo: ROMRepository = mockk(relaxed = true)
+        every { romRepo.roms } returns flowOf(emptyList())
+        viewModel = InstanceDetailViewModel(instanceRepo, vmManager, prefs, mockk(relaxed = true), romRepo)
     }
 
     @After

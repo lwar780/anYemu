@@ -18,6 +18,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hexadecinull.vineos.domain.RawRomStore
 import com.hexadecinull.vineos.domain.StorageSizing
 import com.hexadecinull.vineos.ui.components.StorageSizePicker
 import com.hexadecinull.vineos.ui.components.rememberMaxStorageMb
@@ -97,6 +98,13 @@ fun CreateInstanceScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (RawRomStore.isRawRom(currentRom.localPath)) {
+                Text(
+                    currentRom.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
 
             OutlinedTextField(
                 value = name,

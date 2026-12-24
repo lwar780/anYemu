@@ -3,9 +3,14 @@ package com.hexadecinull.vineos.data.repository
 import android.content.Context
 import android.net.Uri
 import android.os.StatFs
+import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import com.hexadecinull.vineos.data.models.DownloadProgress
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
+import com.hexadecinull.vineos.domain.ImageSource
+import com.hexadecinull.vineos.domain.ProvisionProgress
+import com.hexadecinull.vineos.domain.RawRomStore
 import dagger.hilt.android.qualifiers.ApplicationContext
 import java.io.File
 import java.security.MessageDigest
@@ -16,6 +21,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -26,10 +32,16 @@ import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
+data class PickedFile(val uri: Uri, val name: String, val size: Long?)
+
+data class RawImportResult(val rom: ROMImage, val message: String)
+
 @Singleton
 class ROMRepository @Inject constructor(@ApplicationContext private val context: Context, private val httpClient: OkHttpClient) {
     private val romsDir = File(context.filesDir, "roms").also { it.mkdirs() }
     private val localRomsFile = File(romsDir, "local_roms.json")
+    private val rawRoms = RawRomStore(romsDir, File(context.filesDir, "instances")) { StatFs(romsDir.path).availableBytes }
+        .also { it.removeUnfinished() }
     private val json = Json { ignoreUnknownKeys = true }
     private val verifyCache = ConcurrentHashMap<String, Boolean>()
 
@@ -126,16 +138,96 @@ class ROMRepository @Inject constructor(@ApplicationContext private val context:
         }
     }
 
-    suspend fun delete(rom: ROMImage) = withContext(Dispatchers.IO) {
+    // Null once deleted, otherwise the reason it wasn't: instances of a raw ROM link to its files, so those have to go first
+    suspend fun delete(rom: ROMImage): String? = withContext(Dispatchers.IO) {
         if (rom.isLocal) {
-            rom.localPath?.let { File(it).delete() }
+            if (RawRomStore.isRawRom(rom.localPath)) {
+                rawRoms.delete(rom.id)?.let { return@withContext it }
+            } else {
+                rom.localPath?.let { File(it).delete() }
+            }
             _localRoms.value = _localRoms.value.filterNot { it.id == rom.id }
             saveLocalRoms()
         } else {
             File(romsDir, "${rom.id}.vrom").delete()
             refreshROM(rom.id, null)
         }
+        null
     }
+
+    suspend fun describe(uri: Uri): PickedFile = withContext(Dispatchers.IO) {
+        var name: String? = null
+        var size: Long? = null
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    if (!c.isNull(0)) name = c.getString(0)
+                    if (!c.isNull(1)) size = c.getLong(1)
+                }
+            }
+        }
+        PickedFile(uri, name ?: uri.lastPathSegment ?: "image", size)
+    }
+
+    // Stores a picked system.img (and vendor.img) as a ROM. The guest engines open plain paths, so a document can't be used in place:
+    // it is copied, and with removeOriginals the picked documents are deleted once the stored copy has been read back.
+    suspend fun importRawImages(
+        system: PickedFile,
+        vendor: PickedFile?,
+        removeOriginals: Boolean,
+        onProgress: (ProvisionProgress) -> Unit,
+    ): Result<RawImportResult> = withContext(Dispatchers.IO) {
+        try {
+            val stored = rawRoms.import(
+                id = "local-${UUID.randomUUID()}",
+                system = source(system),
+                vendor = vendor?.let { source(it) },
+                onProgress = onProgress,
+                checkCancelled = { ensureActive() },
+            )
+            val rom = _localRoms.value.find { it.id == stored.id } ?: ROMImage(
+                id = stored.id,
+                displayName = stored.manifest.displayName,
+                androidVersion = stored.manifest.androidVersion,
+                apiLevel = stored.manifest.apiLevel,
+                description = stored.manifest.description,
+                downloadUrl = "",
+                sha256 = stored.manifest.sha256.getValue("system.img"),
+                sizeBytes = stored.manifest.sizes.values.sum(),
+                supportedAbis = stored.manifest.supportedAbis,
+                has32BitSupport = stored.manifest.has32BitSupport,
+                releaseDate = "",
+                isLocal = true,
+                localPath = File(stored.dir, "system.img").absolutePath,
+                isDownloaded = true,
+                downloadState = ROMDownloadState.READY,
+            ).also {
+                _localRoms.value = _localRoms.value + it
+                saveLocalRoms()
+            }
+
+            val what = if (stored.reused) "Already imported as ${rom.displayName}, nothing was copied." else "Imported ${rom.displayName}."
+            val originals = when {
+                !removeOriginals -> "The original files were kept."
+                !rawRoms.verify(stored, onProgress) { ensureActive() } ->
+                    "The stored copy does not match, so the originals were kept. Delete this ROM and import it again."
+                listOfNotNull(system, vendor).map { deleteDocument(it.uri) }.all { it } -> "The original files were deleted."
+                else -> "An original file could not be deleted and still takes up space. Delete it in your file manager."
+            }
+            Result.success(RawImportResult(rom, "$what $originals"))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun source(file: PickedFile) = ImageSource(file.name, file.size) {
+        context.contentResolver.openInputStream(file.uri) ?: error("Could not open ${file.name}")
+    }
+
+    private fun deleteDocument(uri: Uri): Boolean =
+        runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
 
     // Copies a picked .vrom into app storage, reads its embedded manifest.json for metadata, and registers it alongside the manifest-fetched ROMs
     suspend fun importLocalRom(sourceUri: Uri): Result<ROMImage> = withContext(Dispatchers.IO) {

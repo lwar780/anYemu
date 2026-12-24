@@ -56,6 +56,7 @@ import com.hexadecinull.vineos.ui.screens.LicensesScreen
 import com.hexadecinull.vineos.ui.screens.MonitorScreen
 import com.hexadecinull.vineos.ui.screens.ROMDetailScreen
 import com.hexadecinull.vineos.ui.screens.ROMsScreen
+import com.hexadecinull.vineos.ui.screens.RawImageImportDialog
 import com.hexadecinull.vineos.ui.screens.SettingsScreen
 import com.hexadecinull.vineos.ui.screens.VMDisplayScreen
 import com.hexadecinull.vineos.ui.theme.WayondroidTheme
@@ -181,6 +182,16 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
                 val vm: ROMsViewModel = hiltViewModel()
                 val uiState by vm.uiState.collectAsStateWithLifecycle()
                 val importError by vm.importError.collectAsStateWithLifecycle()
+                val rawImport by vm.rawImport.collectAsStateWithLifecycle()
+                RawImageImportDialog(
+                    state = rawImport,
+                    onPickSystem = vm::pickSystemImage,
+                    onPickVendor = vm::pickVendorImage,
+                    onClearVendor = vm::clearVendorImage,
+                    onRemoveOriginals = vm::setRemoveOriginals,
+                    onStart = vm::startRawImport,
+                    onClose = vm::closeRawImport,
+                )
                 ROMsScreen(
                     roms = uiState.roms,
                     downloadProgress = uiState.downloadProgress,
@@ -188,6 +199,7 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
                     onDeleteROM = vm::delete,
                     onROMDetail = { navController.navigate(Screen.ROMDetail.createRoute(it.id)) },
                     onImportRom = vm::importLocalRom,
+                    onImportSystemImage = vm::openRawImport,
                     importError = importError,
                     onImportErrorShown = vm::clearImportError,
                     isLoading = uiState.isLoading,
