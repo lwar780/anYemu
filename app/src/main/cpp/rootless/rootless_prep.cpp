@@ -2483,42 +2483,6 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
         }
     }
-    // Guest camera app (Open Camera, net.sourceforge.opencamera) for OEM GSIs
-    // that ship no camera app. Fetched in CI by scripts/rootless/fetch-camera.sh;
-    // installed as a user app post-boot (same OneUI allow-list reason as the browser).
-    {
-        std::vector<std::string> candidates = {
-            l.instance + "/debug/OpenCamera.apk",
-            o.lib_dir + "/libvine_camera_app.so",
-        };
-        if (!o.rom_profiles_path.empty()) {
-            const size_t slash = o.rom_profiles_path.find_last_of('/');
-            if (slash != std::string::npos) {
-                candidates.push_back(o.rom_profiles_path.substr(0, slash) + "/camera/OpenCamera.apk");
-            }
-        }
-        std::string camera_src;
-        for (const auto& c : candidates) {
-            if (is_regular_file(c)) { camera_src = c; break; }
-        }
-        if (!camera_src.empty()) {
-            struct stat product_st{};
-            const bool product_is_dir =
-                (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode));
-            const std::string dst_dir =
-                (product_is_dir ? (R + "/product") : (R + "/system")) + "/app/OpenCamera";
-            const std::string dst_apk = dst_dir + "/OpenCamera.apk";
-            struct stat src_st{}, dst_st{};
-            const bool same_size =
-                stat(camera_src.c_str(), &src_st) == 0 &&
-                stat(dst_apk.c_str(), &dst_st) == 0 &&
-                src_st.st_size == dst_st.st_size;
-            if (!same_size) {
-                if (!mkdirs_or_fail(dst_dir, error)) return false;
-                if (!copy_mode(camera_src, dst_apk, 0644, error)) return false;
-            }
-        }
-    }
     keep_guest_awake(l);
     reset_coloros_boot_monitor_mode(l);
     return mkdirs_or_fail(l.run + "/pulse", error);
