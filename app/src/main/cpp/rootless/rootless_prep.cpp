@@ -72,6 +72,39 @@ bool mkdirs_or_fail(const std::string& path, std::string* error) {
     return mkdirs(path) || fail(error, "could not create " + path);
 }
 
+// Idempotently ensure `spec` (format: "SRC:DST[:ro]", no leading "-b") is
+// present in <instance>/debug/extra_binds without clobbering existing entries.
+// Instance::launch_init reads this file line-by-line after binds(layout_) (which
+// already mounts /sys:/sys) and passes "-b <line>" to libtawcroot.so.
+bool ensure_extra_bind(const Layout& l, const std::string& spec, std::string* error) {
+    const std::string debug_dir = l.instance + "/debug";
+    if (!mkdirs_or_fail(debug_dir, error)) return false;
+    const std::string path = debug_dir + "/extra_binds";
+    const std::string existing = read_file(path).value_or("");
+    size_t pos = 0;
+    while (pos < existing.size()) {
+        const size_t nl = existing.find('\n', pos);
+        std::string line = (nl == std::string::npos)
+                               ? existing.substr(pos)
+                               : existing.substr(pos, nl - pos);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) {
+            line.pop_back();
+        }
+        if (!line.empty() && line[0] != '#') {
+            if (line == spec || line.compare(0, spec.size() + 1, spec + ":") == 0) {
+                return true;
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    std::string out = existing;
+    if (!out.empty() && out.back() != '\n') out.push_back('\n');
+    out += spec;
+    out.push_back('\n');
+    return write_mode(path, out, 0644, error);
+}
+
 // `rc` with `option` added to `service`'s definition (after its
 // backslash-continued first line); unchanged if it has no such service
 std::string with_service_option(const std::string& rc, const std::string& service, const std::string& option) {
@@ -1139,9 +1172,11 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (!strip_reboot_on_failure(R, error)) return false;
 
     if (!remove_if_exists(l.binderfs, error)) return false;
-    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, l.instance + "/shared"}) {
+    const std::string battery_dir = l.work + "/battery";
+    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, battery_dir, l.instance + "/shared"}) {
         if (!mkdirs_or_fail(dir, error)) return false;
     }
+    if (!ensure_extra_bind(l, battery_dir + ":/sys/class/power_supply", error)) return false;
     if (!mkdirs_or_fail(R + "/system/etc/selinux/perms_shadow", error)) return false;
     precreate_app_data_subdirs(l.data);
 
