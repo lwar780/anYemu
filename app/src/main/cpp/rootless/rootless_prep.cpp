@@ -194,13 +194,16 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    override\n"
         "\n"
         // Guest-side hardware bridge: mirrors host /run/user/1000/telephony.json
-        // into gsm.* props, publishes a guest-only Luhn-valid IMEI derived from
-        // ro.product.* identity (persist.vine.imei), and writes dial.req via --dial.
+        // into gsm.* props, mirrors location.json into vine.location.* and injects
+        // fixes via `cmd location` mock providers (VINE_LOCATION_INJECT=1),
+        // publishes a guest-only Luhn-valid IMEI derived from ro.product.* identity
+        // (persist.vine.imei), and writes dial.req via --dial.
         "service vine_host_bridge /system/bin/vine_host_bridge\n"
         "    class core\n"
         "    user root\n"
         "    group root system\n"
         "    socket vine_dial stream 0666 system system\n"
+        "    setenv VINE_LOCATION_INJECT 1\n"
         "\n"
         // No keychords: init would open the input FIFOs and block until
         // the hwcomposer writes one

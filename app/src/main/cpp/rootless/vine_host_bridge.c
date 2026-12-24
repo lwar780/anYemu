@@ -127,7 +127,8 @@ static int json_field(const char *j, const char *key, char *out, size_t outn)
         out[n] = 0;
         return 1;
     }
-    while (*p && *p != ',' && *p != '}' && *p != ' ' && n + 1 < outn) out[n++] = *p++;
+    while (*p && *p != ',' && *p != '}' && *p != ' ' && *p != '\t' &&
+           *p != '\n' && *p != '\r' && n + 1 < outn) out[n++] = *p++;
     out[n] = 0;
     return 1;
 }
@@ -736,6 +737,10 @@ static void print_sensors(const char *j)
  * Location state mirror & optional mock-provider injection (location.json)
  * ------------------------------------------------------------------------- */
 
+#define LOCATION_KEEPALIVE_MS 15000ULL
+#define LOCATION_POLL_MS 500ULL
+#define LOCATION_DEFAULT_ACCURACY_M 5.0
+
 struct vine_location_fix {
     int enabled;
     int permission_granted;
@@ -748,7 +753,19 @@ struct vine_location_fix {
     double accuracy;
     double bearing;
     double speed;
+    int has_altitude;
+    int has_accuracy;
+    int has_bearing;
+    int has_speed;
     int64_t time_ms;
+};
+
+struct vine_location_inject_state {
+    int appops_attempted;
+    int gps_ready;
+    int fused_ready;
+    /* 0 = unknown (probe once), 1 = supported, -1 = unsupported (skip ext flags) */
+    int ext_fields_support;
 };
 
 static int parse_location_json(const char *j, struct vine_location_fix *loc)
@@ -768,16 +785,43 @@ static int parse_location_json(const char *j, struct vine_location_fix *loc)
     if (loc->has_fix) {
         if (json_field(j, "latitude", v, sizeof v)) loc->latitude = strtod(v, NULL);
         if (json_field(j, "longitude", v, sizeof v)) loc->longitude = strtod(v, NULL);
-        if (json_field(j, "altitude", v, sizeof v)) loc->altitude = strtod(v, NULL);
-        if (json_field(j, "accuracy", v, sizeof v)) loc->accuracy = strtod(v, NULL);
-        if (json_field(j, "bearing", v, sizeof v)) loc->bearing = strtod(v, NULL);
-        if (json_field(j, "speed", v, sizeof v)) loc->speed = strtod(v, NULL);
+        if (json_field(j, "altitude", v, sizeof v)) {
+            loc->altitude = strtod(v, NULL);
+            loc->has_altitude = isfinite(loc->altitude);
+        }
+        if (json_field(j, "accuracy", v, sizeof v)) {
+            loc->accuracy = strtod(v, NULL);
+            loc->has_accuracy = isfinite(loc->accuracy) && loc->accuracy > 0.0;
+        }
+        if (json_field(j, "bearing", v, sizeof v)) {
+            loc->bearing = strtod(v, NULL);
+            loc->has_bearing = isfinite(loc->bearing);
+        }
+        if (json_field(j, "speed", v, sizeof v)) {
+            loc->speed = strtod(v, NULL);
+            loc->has_speed = isfinite(loc->speed);
+        }
         if (json_field(j, "time_ms", v, sizeof v)) loc->time_ms = (int64_t)strtoll(v, NULL, 10);
-        if (!isfinite(loc->latitude) || !isfinite(loc->longitude)) {
+        if (!isfinite(loc->latitude) || !isfinite(loc->longitude) ||
+            loc->latitude < -90.0 || loc->latitude > 90.0 ||
+            loc->longitude < -180.0 || loc->longitude > 180.0) {
             loc->has_fix = 0;
         }
     }
     return loc->has_fix;
+}
+
+static int location_fix_equal(const struct vine_location_fix *a, const struct vine_location_fix *b)
+{
+    if (!a || !b) return 0;
+    if (a->has_fix != b->has_fix) return 0;
+    if (a->time_ms != b->time_ms) return 0;
+    if (a->latitude != b->latitude || a->longitude != b->longitude) return 0;
+    if (a->has_altitude != b->has_altitude || (a->has_altitude && a->altitude != b->altitude)) return 0;
+    if (a->has_accuracy != b->has_accuracy || (a->has_accuracy && a->accuracy != b->accuracy)) return 0;
+    if (a->has_bearing != b->has_bearing || (a->has_bearing && a->bearing != b->bearing)) return 0;
+    if (a->has_speed != b->has_speed || (a->has_speed && a->speed != b->speed)) return 0;
+    return 1;
 }
 
 static void apply_location(const char *j, int print_only, struct vine_location_fix *out_loc)
@@ -796,11 +840,13 @@ static void apply_location(const char *j, int print_only, struct vine_location_f
     }
     if (!loc.has_fix) return;
 
-    char lat[32], lon[32], alt[32], acc[32], tms[32];
+    char lat[32], lon[32], alt[32], acc[32], brg[32], spd[32], tms[32];
     snprintf(lat, sizeof lat, "%.7f", loc.latitude);
     snprintf(lon, sizeof lon, "%.7f", loc.longitude);
-    snprintf(alt, sizeof alt, "%.2f", isfinite(loc.altitude) ? loc.altitude : 0.0);
-    snprintf(acc, sizeof acc, "%.2f", isfinite(loc.accuracy) ? loc.accuracy : 0.0);
+    snprintf(alt, sizeof alt, "%.2f", loc.has_altitude ? loc.altitude : 0.0);
+    snprintf(acc, sizeof acc, "%.2f", loc.has_accuracy ? loc.accuracy : 0.0);
+    snprintf(brg, sizeof brg, "%.2f", loc.has_bearing ? loc.bearing : 0.0);
+    snprintf(spd, sizeof spd, "%.2f", loc.has_speed ? loc.speed : 0.0);
     snprintf(tms, sizeof tms, "%lld", (long long)loc.time_ms);
 
     if (print_only) {
@@ -808,12 +854,16 @@ static void apply_location(const char *j, int print_only, struct vine_location_f
         printf("vine.location.lon=%s\n", lon);
         printf("vine.location.alt=%s\n", alt);
         printf("vine.location.acc=%s\n", acc);
+        printf("vine.location.bearing=%s\n", brg);
+        printf("vine.location.speed=%s\n", spd);
         printf("vine.location.time_ms=%s\n", tms);
     } else {
         set_prop("vine.location.lat", lat);
         set_prop("vine.location.lon", lon);
         set_prop("vine.location.alt", alt);
         set_prop("vine.location.acc", acc);
+        set_prop("vine.location.bearing", brg);
+        set_prop("vine.location.speed", spd);
         set_prop("vine.location.time_ms", tms);
     }
 }
@@ -833,58 +883,306 @@ static void print_location(const char *j)
     printf("\n");
 }
 
-static int run_exec_quiet(char *const argv[])
+/* Executes argv via fork/execvp (no shell). On non-zero exit, logs a concise
+ * diagnostic line with exit status and captured stderr snippet when log_err!=0. */
+static int run_exec_cmd(char *const argv[], int log_err)
 {
+    int err_pipe[2] = {-1, -1};
+    if (log_err && pipe(err_pipe) != 0) {
+        err_pipe[0] = err_pipe[1] = -1;
+    }
+
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (err_pipe[1] >= 0) close(err_pipe[1]);
+        return -1;
+    }
     if (pid == 0) {
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             dup2(devnull, STDOUT_FILENO);
-            dup2(devnull, STDERR_FILENO);
+            if (err_pipe[1] < 0) dup2(devnull, STDERR_FILENO);
             close(devnull);
+        }
+        if (err_pipe[0] >= 0) close(err_pipe[0]);
+        if (err_pipe[1] >= 0) {
+            dup2(err_pipe[1], STDERR_FILENO);
+            close(err_pipe[1]);
         }
         execvp(argv[0], argv);
         _exit(127);
     }
+
+    char err_buf[256];
+    size_t err_len = 0;
+    err_buf[0] = '\0';
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
+    if (err_pipe[0] >= 0) {
+        while (err_len + 1 < sizeof err_buf) {
+            ssize_t r = read(err_pipe[0], err_buf + err_len, sizeof err_buf - 1 - err_len);
+            if (r > 0) err_len += (size_t)r;
+            else if (r < 0 && errno == EINTR) continue;
+            else break;
+        }
+        close(err_pipe[0]);
+        err_buf[err_len] = '\0';
+        for (size_t i = 0; i < err_len; ++i) {
+            if (err_buf[i] == '\n' || err_buf[i] == '\r') err_buf[i] = ' ';
+        }
+    }
+
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return -1;
     }
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    int rc = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (rc != 0 && log_err) {
+        fprintf(stderr, "vine_host_bridge: cmd failed (rc=%d):", rc);
+        for (int i = 0; argv[i]; ++i) fprintf(stderr, " %s", argv[i]);
+        if (err_buf[0]) fprintf(stderr, " | stderr: %s", err_buf);
+        fprintf(stderr, "\n");
+    }
+    return rc;
+}
+
+static size_t build_location_add_provider_argv(const char *provider, char **argv, size_t cap)
+{
+    if (!provider || cap < 12) return 0;
+    size_t n = 0;
+    argv[n++] = (char *)"/system/bin/cmd";
+    argv[n++] = (char *)"location";
+    argv[n++] = (char *)"providers";
+    argv[n++] = (char *)"add-test-provider";
+    argv[n++] = (char *)provider;
+    argv[n++] = (char *)"--supportsAltitude";
+    argv[n++] = (char *)"--supportsSpeed";
+    argv[n++] = (char *)"--supportsBearing";
+    argv[n++] = (char *)"--powerRequirement";
+    argv[n++] = (char *)"1";
+    argv[n++] = (char *)"--accuracy";
+    argv[n++] = (char *)"1";
+    argv[n] = NULL;
+    return n;
+}
+
+static size_t build_location_enable_provider_argv(const char *provider, char **argv, size_t cap)
+{
+    if (!provider || cap < 8) return 0;
+    size_t n = 0;
+    argv[n++] = (char *)"/system/bin/cmd";
+    argv[n++] = (char *)"location";
+    argv[n++] = (char *)"providers";
+    argv[n++] = (char *)"set-test-provider-enabled";
+    argv[n++] = (char *)provider;
+    argv[n++] = (char *)"true";
+    argv[n] = NULL;
+    return n;
+}
+
+struct vine_location_fmt_bufs {
+    char coords[64];
+    char acc[32];
+    char alt[32];
+    char brg[32];
+    char spd[32];
+};
+
+static size_t build_location_set_argv(const struct vine_location_fix *loc,
+                                      const char *provider,
+                                      int include_ext,
+                                      struct vine_location_fmt_bufs *bufs,
+                                      char **argv,
+                                      size_t cap)
+{
+    if (!loc || !loc->has_fix || !provider || !bufs || cap < 16) return 0;
+    double acc_val = loc->has_accuracy ? loc->accuracy : LOCATION_DEFAULT_ACCURACY_M;
+    snprintf(bufs->coords, sizeof bufs->coords, "%.7f,%.7f", loc->latitude, loc->longitude);
+    snprintf(bufs->acc, sizeof bufs->acc, "%.2f", acc_val);
+
+    size_t n = 0;
+    argv[n++] = (char *)"/system/bin/cmd";
+    argv[n++] = (char *)"location";
+    argv[n++] = (char *)"providers";
+    argv[n++] = (char *)"set-test-provider-location";
+    argv[n++] = (char *)provider;
+    argv[n++] = (char *)"--location";
+    argv[n++] = bufs->coords;
+    argv[n++] = (char *)"--accuracy";
+    argv[n++] = bufs->acc;
+    if (include_ext) {
+        if (loc->has_altitude) {
+            snprintf(bufs->alt, sizeof bufs->alt, "%.2f", loc->altitude);
+            argv[n++] = (char *)"--altitude";
+            argv[n++] = bufs->alt;
+        }
+        if (loc->has_bearing) {
+            snprintf(bufs->brg, sizeof bufs->brg, "%.2f", loc->bearing);
+            argv[n++] = (char *)"--bearing";
+            argv[n++] = bufs->brg;
+        }
+        if (loc->has_speed) {
+            snprintf(bufs->spd, sizeof bufs->spd, "%.2f", loc->speed);
+            argv[n++] = (char *)"--speed";
+            argv[n++] = bufs->spd;
+        }
+    }
+    argv[n] = NULL;
+    return n;
+}
+
+static void print_argv_line(char *const argv[])
+{
+    for (int i = 0; argv[i]; ++i) {
+        if (i > 0) putchar(' ');
+        fputs(argv[i], stdout);
+    }
+    putchar('\n');
+}
+
+static void print_location_cmds(const struct vine_location_fix *loc)
+{
+    char *appop_uid_argv[] = {
+        (char *)"/system/bin/cmd", (char *)"appops", (char *)"set",
+        (char *)"--uid", (char *)"0", (char *)"android:mock_location", (char *)"allow", NULL
+    };
+    char *loc_en_argv[] = {
+        (char *)"/system/bin/cmd", (char *)"location",
+        (char *)"set-location-enabled", (char *)"true", NULL
+    };
+    char *mode_argv[] = {
+        (char *)"/system/bin/settings", (char *)"put",
+        (char *)"secure", (char *)"location_mode", (char *)"3", NULL
+    };
+    print_argv_line(appop_uid_argv);
+    print_argv_line(loc_en_argv);
+    print_argv_line(mode_argv);
+
+    const char *providers[] = {"gps", "fused"};
+    for (size_t i = 0; i < 2; ++i) {
+        char *add_argv[16];
+        char *en_argv[16];
+        if (build_location_add_provider_argv(providers[i], add_argv, 16) > 0)
+            print_argv_line(add_argv);
+        if (build_location_enable_provider_argv(providers[i], en_argv, 16) > 0)
+            print_argv_line(en_argv);
+    }
+    if (loc && loc->has_fix) {
+        struct vine_location_fmt_bufs bufs;
+        char *set_argv[20];
+        if (build_location_set_argv(loc, "gps", 1, &bufs, set_argv, 20) > 0)
+            print_argv_line(set_argv);
+        if (build_location_set_argv(loc, "gps", 0, &bufs, set_argv, 20) > 0)
+            print_argv_line(set_argv);
+        if (build_location_set_argv(loc, "fused", 0, &bufs, set_argv, 20) > 0)
+            print_argv_line(set_argv);
+    }
+}
+
+static void ensure_mock_location_prereqs(struct vine_location_inject_state *st)
+{
+    /* Grant android:mock_location to UID 0 (root) so LocationManagerService
+     * allows addTestProvider/setTestProviderLocation from this service. */
+    char *appop_uid_argv[] = {
+        (char *)"/system/bin/cmd", (char *)"appops", (char *)"set",
+        (char *)"--uid", (char *)"0", (char *)"android:mock_location", (char *)"allow", NULL
+    };
+    if (run_exec_cmd(appop_uid_argv, !st->appops_attempted) != 0) {
+        char *appop_root_argv[] = {
+            (char *)"/system/bin/cmd", (char *)"appops", (char *)"set",
+            (char *)"root", (char *)"android:mock_location", (char *)"allow", NULL
+        };
+        (void)run_exec_cmd(appop_root_argv, !st->appops_attempted);
+    }
+    /* Ensure master location toggle is enabled and mode is High Accuracy (3). */
+    char *loc_en_argv[] = {
+        (char *)"/system/bin/cmd", (char *)"location",
+        (char *)"set-location-enabled", (char *)"true", NULL
+    };
+    (void)run_exec_cmd(loc_en_argv, !st->appops_attempted);
+    char *mode_argv[] = {
+        (char *)"/system/bin/settings", (char *)"put",
+        (char *)"secure", (char *)"location_mode", (char *)"3", NULL
+    };
+    (void)run_exec_cmd(mode_argv, !st->appops_attempted);
+    st->appops_attempted = 1;
+}
+
+static int ensure_test_provider(const char *provider, int log_add_err)
+{
+    char *add_argv[16];
+    char *en_argv[16];
+    if (build_location_add_provider_argv(provider, add_argv, 16) == 0) return -1;
+    /* Ignore add failure because the provider may already exist. */
+    (void)run_exec_cmd(add_argv, log_add_err);
+    if (build_location_enable_provider_argv(provider, en_argv, 16) == 0) return -1;
+    return run_exec_cmd(en_argv, 1);
+}
+
+static int inject_one_provider(const struct vine_location_fix *loc,
+                               const char *provider,
+                               struct vine_location_inject_state *st)
+{
+    struct vine_location_fmt_bufs bufs;
+    char *set_argv[20];
+    int has_ext = (loc->has_altitude || loc->has_bearing || loc->has_speed);
+
+    if (has_ext && st->ext_fields_support >= 0) {
+        if (build_location_set_argv(loc, provider, 1, &bufs, set_argv, 20) > 0) {
+            int rc = run_exec_cmd(set_argv, st->ext_fields_support == 1);
+            if (rc == 0) {
+                st->ext_fields_support = 1;
+                return 0;
+            }
+            if (st->ext_fields_support == 0) {
+                /* Stock AOSP LocationShellCommand does not accept
+                 * --altitude/--bearing/--speed; remember and fall back. */
+                st->ext_fields_support = -1;
+            } else {
+                return rc;
+            }
+        }
+    }
+    if (build_location_set_argv(loc, provider, 0, &bufs, set_argv, 20) == 0) return -1;
+    return run_exec_cmd(set_argv, 1);
 }
 
 /* Uses `cmd location` mock-provider API via fork/execvp (no shell).
- * Requires root or shell UID with mock location permitted. */
-static int inject_location_cmd(const struct vine_location_fix *loc, int *provider_ready)
+ * Grants mock_location appop to root, enables high-accuracy location mode,
+ * registers/enables gps (required) and fused (best-effort), and recovers
+ * automatically if system_server restarts and drops the test providers. */
+static int inject_location_cmd(const struct vine_location_fix *loc,
+                               struct vine_location_inject_state *st)
 {
-    if (!loc || !loc->has_fix) return 1;
-    if (provider_ready && !*provider_ready) {
-        char *add_argv[] = {
-            (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
-            (char *)"add-test-provider", (char *)"gps",
-            (char *)"--supportsAltitude", (char *)"--supportsSpeed",
-            (char *)"--supportsBearing", NULL
-        };
-        (void)run_exec_quiet(add_argv);
-        char *en_argv[] = {
-            (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
-            (char *)"set-test-provider-enabled", (char *)"gps", (char *)"true", NULL
-        };
-        if (run_exec_quiet(en_argv) == 0) {
-            *provider_ready = 1;
+    if (!loc || !loc->has_fix || !st) return 1;
+
+    if (!st->gps_ready || !st->fused_ready) {
+        ensure_mock_location_prereqs(st);
+    }
+    if (!st->gps_ready) {
+        if (ensure_test_provider("gps", 0) == 0) {
+            st->gps_ready = 1;
         }
     }
-    char coords[64];
-    char acc[32];
-    snprintf(coords, sizeof coords, "%.7f,%.7f", loc->latitude, loc->longitude);
-    snprintf(acc, sizeof acc, "%.2f", isfinite(loc->accuracy) ? loc->accuracy : 5.0);
-    char *set_argv[] = {
-        (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
-        (char *)"set-test-provider-location", (char *)"gps",
-        (char *)"--location", coords, (char *)"--accuracy", acc, NULL
-    };
-    return run_exec_quiet(set_argv);
+    if (!st->fused_ready) {
+        if (ensure_test_provider("fused", 0) == 0) {
+            st->fused_ready = 1;
+        }
+    }
+
+    int gps_rc = inject_one_provider(loc, "gps", st);
+    if (gps_rc != 0) {
+        /* system_server may have restarted and dropped test providers. */
+        st->gps_ready = 0;
+        st->fused_ready = 0;
+        return gps_rc;
+    }
+    if (st->fused_ready) {
+        if (inject_one_provider(loc, "fused", st) != 0) {
+            st->fused_ready = 0;
+        }
+    }
+    return 0;
 }
 
 static void print_usage(void)
@@ -900,6 +1198,7 @@ static void print_usage(void)
         "  vine_host_bridge --dial-ipc <number|tel:uri>              send DIAL over vine_dial socket\n"
         "  vine_host_bridge --sensors                                print parsed sensors.json state\n"
         "  vine_host_bridge --location                               print parsed location.json state\n"
+        "  vine_host_bridge --location-cmds                          print cmd location argv lines\n"
         "  vine_host_bridge --location-inject                        inject location.json via cmd location\n"
     );
 }
@@ -966,6 +1265,18 @@ int main(int argc, char **argv)
             free(j);
             return 0;
         }
+        if (strcmp(argv[1], "--location-cmds") == 0) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/location.json", state_dir);
+            char *j = read_all(path, NULL);
+            if (!j) return 1;
+            struct vine_location_fix loc;
+            int has_fix = parse_location_json(j, &loc);
+            free(j);
+            if (!has_fix) return 1;
+            print_location_cmds(&loc);
+            return 0;
+        }
         if (strcmp(argv[1], "--location-inject") == 0) {
             char path[512];
             snprintf(path, sizeof path, "%s/location.json", state_dir);
@@ -975,16 +1286,22 @@ int main(int argc, char **argv)
             int has_fix = parse_location_json(j, &loc);
             free(j);
             if (!has_fix) return 1;
-            int ready = 0;
-            return inject_location_cmd(&loc, &ready) == 0 ? 0 : 1;
+            struct vine_location_inject_state st;
+            memset(&st, 0, sizeof st);
+            return inject_location_cmd(&loc, &st) == 0 ? 0 : 1;
         }
     }
 
     const int once = argc > 1 && strcmp(argv[1], "--once") == 0;
     const char *inject_env = getenv("VINE_LOCATION_INJECT");
     const int inject_location = (!once && inject_env && strcmp(inject_env, "1") == 0);
-    int location_provider_ready = 0;
-    int64_t last_injected_time_ms = -1;
+    struct vine_location_inject_state loc_inject_state;
+    memset(&loc_inject_state, 0, sizeof loc_inject_state);
+    struct vine_location_fix last_injected_loc;
+    memset(&last_injected_loc, 0, sizeof last_injected_loc);
+    int have_injected_loc = 0;
+    uint64_t last_injected_mono_ms = 0;
+    const uint64_t loop_interval_ms = inject_location ? LOCATION_POLL_MS : 1000ULL;
     int dial_sock = -1;
     if (!once) {
         signal(SIGPIPE, SIG_IGN);
@@ -1014,19 +1331,29 @@ int main(int argc, char **argv)
         if (lj) {
             struct vine_location_fix loc;
             apply_location(lj, once, &loc);
-            if (inject_location && loc.has_fix && loc.time_ms != last_injected_time_ms) {
-                if (inject_location_cmd(&loc, &location_provider_ready) == 0) {
-                    last_injected_time_ms = loc.time_ms;
+            if (inject_location && loc.has_fix) {
+                uint64_t now_mono = monotonic_ms();
+                int changed = !have_injected_loc || !location_fix_equal(&loc, &last_injected_loc);
+                int due_keepalive = (now_mono - last_injected_mono_ms) >= LOCATION_KEEPALIVE_MS;
+                if (changed || due_keepalive) {
+                    if (inject_location_cmd(&loc, &loc_inject_state) == 0) {
+                        last_injected_loc = loc;
+                        have_injected_loc = 1;
+                        last_injected_mono_ms = now_mono;
+                    }
                 }
             }
             free(lj);
         }
         if (once) break;
         if (dial_sock < 0) {
-            struct timespec ts = {1, 0};
+            struct timespec ts = {
+                (time_t)(loop_interval_ms / 1000ULL),
+                (long)((loop_interval_ms % 1000ULL) * 1000000ULL)
+            };
             nanosleep(&ts, NULL);
         } else {
-            uint64_t deadline = monotonic_ms() + 1000ULL;
+            uint64_t deadline = monotonic_ms() + loop_interval_ms;
             for (;;) {
                 uint64_t now = monotonic_ms();
                 if (now >= deadline) break;

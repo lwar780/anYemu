@@ -110,6 +110,88 @@ def main() -> int:
                 proc.kill()
                 proc.wait(timeout=3.0)
 
+        # 4. Location JSON parsing and command-line construction.
+        loc_path = os.path.join(td, "location.json")
+        with open(loc_path, "w", encoding="utf-8") as f:
+            f.write(
+                "{\n"
+                '  "timestamp_ms": 1735000000500,\n'
+                '  "enabled": true,\n'
+                '  "permission_granted": true,\n'
+                '  "provider": "fused",\n'
+                '  "has_fix": true,\n'
+                '  "latitude": 37.7749295,\n'
+                '  "longitude": -122.4194155,\n'
+                '  "altitude": 15.25,\n'
+                '  "accuracy": 4.5,\n'
+                '  "bearing": 182.75,\n'
+                '  "speed": 1.25,\n'
+                '  "time_ms": 1735000000123\n'
+                "}\n"
+            )
+        loc_out = subprocess.check_output([binary, "--location"], env=env, text=True).strip()
+        assert "enabled=1 permission_granted=1 has_fix=1 provider=fused" in loc_out, loc_out
+        assert "lat=37.7749295 lon=-122.4194155" in loc_out, loc_out
+        assert "alt=15.25 acc=4.50 bearing=182.75 speed=1.25 time_ms=1735000000123" in loc_out, loc_out
+
+        cmds = subprocess.check_output([binary, "--location-cmds"], env=env, text=True).strip().splitlines()
+        assert "/system/bin/cmd appops set --uid 0 android:mock_location allow" in cmds, cmds
+        assert "/system/bin/cmd location set-location-enabled true" in cmds, cmds
+        assert "/system/bin/settings put secure location_mode 3" in cmds, cmds
+        assert (
+            "/system/bin/cmd location providers add-test-provider gps "
+            "--supportsAltitude --supportsSpeed --supportsBearing --powerRequirement 1 --accuracy 1"
+        ) in cmds, cmds
+        assert "/system/bin/cmd location providers set-test-provider-enabled gps true" in cmds, cmds
+        assert (
+            "/system/bin/cmd location providers add-test-provider fused "
+            "--supportsAltitude --supportsSpeed --supportsBearing --powerRequirement 1 --accuracy 1"
+        ) in cmds, cmds
+        assert "/system/bin/cmd location providers set-test-provider-enabled fused true" in cmds, cmds
+        assert (
+            "/system/bin/cmd location providers set-test-provider-location gps "
+            "--location 37.7749295,-122.4194155 --accuracy 4.50 "
+            "--altitude 15.25 --bearing 182.75 --speed 1.25"
+        ) in cmds, cmds
+        assert (
+            "/system/bin/cmd location providers set-test-provider-location gps "
+            "--location 37.7749295,-122.4194155 --accuracy 4.50"
+        ) in cmds, cmds
+        assert (
+            "/system/bin/cmd location providers set-test-provider-location fused "
+            "--location 37.7749295,-122.4194155 --accuracy 4.50"
+        ) in cmds, cmds
+
+        # --once mirrors bearing and speed props too.
+        once_out = subprocess.check_output([binary, "--once"], env=env, text=True)
+        assert "vine.location.has_fix=1" in once_out, once_out
+        assert "vine.location.bearing=182.75" in once_out, once_out
+        assert "vine.location.speed=1.25" in once_out, once_out
+
+        # Missing optional fields: accuracy defaults to 5.00, no ext flags emitted.
+        with open(loc_path, "w", encoding="utf-8") as f:
+            f.write('{"enabled":true,"permission_granted":true,"has_fix":true,"provider":"gps","latitude":-33.8688,"longitude":151.2093}')
+        cmds_min = subprocess.check_output([binary, "--location-cmds"], env=env, text=True).strip().splitlines()
+        assert (
+            "/system/bin/cmd location providers set-test-provider-location gps "
+            "--location -33.8688000,151.2093000 --accuracy 5.00"
+        ) in cmds_min, cmds_min
+        assert all("--altitude" not in c and "--bearing" not in c and "--speed" not in c for c in cmds_min), cmds_min
+
+        # Out-of-range latitude rejected as has_fix=0.
+        with open(loc_path, "w", encoding="utf-8") as f:
+            f.write('{"enabled":true,"permission_granted":true,"has_fix":true,"latitude":120.0,"longitude":0.0}')
+        bad_loc = subprocess.check_output([binary, "--location"], env=env, text=True).strip()
+        assert "has_fix=0" in bad_loc, bad_loc
+        assert subprocess.call([binary, "--location-cmds"], env=env) == 1
+
+        # No-fix payload reports reason and skips --location-cmds.
+        with open(loc_path, "w", encoding="utf-8") as f:
+            f.write('{"enabled":false,"permission_granted":false,"has_fix":false,"reason":"permission_missing"}')
+        nofix_out = subprocess.check_output([binary, "--location"], env=env, text=True).strip()
+        assert "has_fix=0" in nofix_out and "reason=permission_missing" in nofix_out, nofix_out
+        assert subprocess.call([binary, "--location-cmds"], env=env) == 1
+
     print("vine_host_bridge selftest: ALL PASSED")
     return 0
 
