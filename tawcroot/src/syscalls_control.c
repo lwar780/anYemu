@@ -589,6 +589,21 @@ static long handle_sched_setscheduler(const tawcroot_syscall_args *a, ucontext_t
 
 
 
+/* The *_ALARM clocks need CAP_WAKE_ALARM, which no app has. Give the guest
+ * the same clock without the wakeup: Android's Bluetooth stack aborts when
+ * it gets no timer, and the host decides when the phone sleeps anyway. */
+static long handle_timerfd_create(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	(void)uc;
+	long rv = TAWC_RAW(TAWC_SYS_timerfd_create, args->a, args->b, 0, 0, 0, 0);
+	if (rv != TAWC_EPERM) return rv;
+	int clock = (int)args->a;
+	if (clock == 8 /* CLOCK_REALTIME_ALARM */) clock = 0; /* CLOCK_REALTIME */
+	else if (clock == 9 /* CLOCK_BOOTTIME_ALARM */) clock = 7; /* CLOCK_BOOTTIME */
+	else return rv;
+	return TAWC_RAW(TAWC_SYS_timerfd_create, clock, args->b, 0, 0, 0, 0);
+}
+
 void tawcroot_control_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_set_robust_list, handle_set_robust_list);
@@ -672,6 +687,7 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
 	tawcroot_dispatch_install(TAWC_SYS_setns,           handle_setns_fake);
 	tawcroot_dispatch_install(TAWC_SYS_bpf,             handle_bpf_fake);
+	tawcroot_dispatch_install(TAWC_SYS_timerfd_create,  handle_timerfd_create);
 	tawcroot_dispatch_install(TAWC_SYS_sched_setscheduler, handle_sched_setscheduler);
 
 }

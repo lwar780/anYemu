@@ -219,3 +219,29 @@ messages"). So SF is never started by init; system_server loops "Waited one seco
 SurfaceFlingerAIDL". Manual SF with env runs and lives ~10 s then disappears (no tombstone/log).
 System_server (14507) healthy, 56 threads, waiting for SF AIDL. Vold spin-loop (netlink socket EACCES,
 193% CPU, log flood) still open.
+
+## OneUI 9.5 MILESTONE (build-171, commit a8be75f): sys.boot_completed=1, SecSetupWizard focused
+
+Blockers fixed after the above notes (all in prep now):
+- **init stalled after `class_start hal`** = init's keychord watcher (only exists when a service has `keycodes`;
+  OneUI's `system/etc/init/dumpstate.rc` `keycodes 114 115 116`) opens every FIFO in /dev/input with blocking
+  open(O_RDONLY); the hwcomposer creates `/dev/input/wl_touch_events`, `wl_keyboard_events` → init main thread
+  sleeps in wait_for_partner (syscall 56 on `/dev/input/wl_keyboard_events`), never runs class_start core.
+  Fix: `drop_keychords()` strips `keycodes` lines from rc files. (The earlier `interface aidl SurfaceFlingerAIDL`
+  rc edit was unrelated and removed.)
+- **SurfaceFlinger hang in GraphicBufferAllocator** (watchdog SIGSEGV on null Scheduler): manifest still declared
+  `@4.0::IAllocator/default` while no such service exists (we disable minigbm allocator@4.0). Fix: allocator
+  install block now calls `drop_manifest_hal_fqnames(manifest, "android.hardware.graphics.allocator", {"@3.0::","@4.0::"})`.
+- **hwcomposer null-handle patch**: earlier commit had the branch computed from cave+8 but written at cave+4;
+  fixed in a8be75f (expected md5 of patched so: dec449e633b4304217c91ec3a2eb86e4 for this vendor build).
+- **Samsung fs netlink** (proto 28, vold FsHandlerThread): stubbed in socket() fallback for init sessions;
+  unconnected stubs accept sendto/sendmsg and return the byte count instead of ENOTCONN.
+
+Remaining after boot:
+- Bluetooth (`com.android.bluetooth`) aborts: `Alarm: cannot create timerfd: Operation not permitted`
+  (CLOCK_BOOTTIME_ALARM/REALTIME_ALARM needs CAP_WAKE_ALARM). Fix added to tawcroot
+  (`handle_timerfd_create`: retry with non-alarm clock on EPERM) — built, pending CI build.
+- NetworkStack (`com.google.android.networkstack.process`) dies with
+  `JNI_ERR returned from JNI_OnLoad in libnetworkstackutilsjni.so` → system_server "Lost network stack" crash
+  loop at setup (ConnectivityModuleConnector). Needs investigation.
+- vold FsHandlerThread may still loop if the sec-fs netlink setsockopt/bind path fails (verify after next boot).
