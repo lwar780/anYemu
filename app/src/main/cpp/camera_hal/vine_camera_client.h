@@ -3,7 +3,7 @@
  * bridge over the unified vine_bridge (VBRG v1) Unix-domain transport.
  *
  * Used by both the guest AIDL ICameraProvider daemon (camera_provider_main.cpp)
- * and the host unit test (test_camera_client.cpp).
+ * and the host unit tests (test_camera_client.cpp, test_camera_hal_unit.cpp).
  */
 #pragma once
 
@@ -13,12 +13,80 @@
 
 namespace vine::camera {
 
+struct CameraStreamEntry {
+    std::string format;           // "RAW_SENSOR" | "YUV_420_888" | "JPEG"
+    int32_t width = 0;
+    int32_t height = 0;
+    int64_t min_frame_duration_ns = 0;
+    int64_t stall_duration_ns = 0;
+};
+
+struct RawStaticInfo {
+    bool has_color_filter_arrangement = false;
+    int32_t color_filter_arrangement = 0;  // 0=RGGB,1=GRBG,2=GBRG,3=BGGR,4=RGB,5=MONO,6=NIR
+    bool has_white_level = false;
+    int32_t white_level = 0;
+    std::vector<int32_t> black_level_pattern;  // 4 ints (RGGB order)
+    bool has_ref_illuminant1 = false;
+    int32_t reference_illuminant1 = 0;
+    bool has_ref_illuminant2 = false;
+    int32_t reference_illuminant2 = 0;
+    std::vector<int32_t> color_transform1;       // 9 rationals = 18 ints [num,den,...]
+    std::vector<int32_t> color_transform2;       // 9 rationals = 18 ints
+    std::vector<int32_t> forward_matrix1;        // 9 rationals = 18 ints
+    std::vector<int32_t> forward_matrix2;        // 9 rationals = 18 ints
+    std::vector<int32_t> calibration_transform1; // 9 rationals = 18 ints
+    std::vector<int32_t> calibration_transform2; // 9 rationals = 18 ints
+    std::vector<double> noise_profile;           // 2*N doubles (S, O per channel)
+};
+
 struct CameraInfo {
     std::string camera_id;
     std::string facing;           // "front" | "back" | "external" | "unknown"
     std::string hardware_level;   // "limited" | "full" | "legacy" | "level_3" | "external" | "unknown"
     int32_t sensor_orientation = 0;
     bool flash_available = false;
+
+    // Static geometry / optics
+    std::vector<int32_t> active_array;         // [left, top, width, height]
+    std::vector<int32_t> pixel_array;          // [width, height]
+    std::vector<float> physical_size_mm;       // [w, h]
+    std::vector<float> focal_lengths;
+    std::vector<float> apertures;
+    float minimum_focus_distance = 0.0f;
+
+    // Capabilities (string names from host, e.g. "backward_compatible", "raw", "manual_sensor")
+    std::vector<std::string> capabilities;
+    std::vector<uint8_t> capability_ids;
+
+    // Stream configurations
+    std::vector<CameraStreamEntry> streams;
+    int32_t jpeg_max_size = 0;
+
+    // AE / AF / AWB / Control modes and ranges
+    std::vector<uint8_t> ae_available_modes;
+    std::vector<uint8_t> ae_available_antibanding_modes;
+    std::vector<int32_t> fps_ranges;           // flattened [min, max, ...]
+    std::vector<int32_t> ae_compensation_range; // [min, max]
+    bool has_ae_compensation_step = false;
+    int32_t ae_compensation_step_num = 1;
+    int32_t ae_compensation_step_den = 1;
+    std::vector<uint8_t> af_available_modes;
+    std::vector<uint8_t> awb_available_modes;
+    std::vector<uint8_t> available_effects;
+    std::vector<uint8_t> available_scene_modes;
+    std::vector<int32_t> max_regions;          // [AE, AWB, AF]
+    float max_digital_zoom = 1.0f;
+
+    // Sensor ranges
+    std::vector<int32_t> sensitivity_range;    // [min, max]
+    std::vector<int64_t> exposure_time_range;  // [min_ns, max_ns]
+    int64_t max_frame_duration_ns = 0;
+    uint8_t timestamp_source = 0;              // 0=UNKNOWN, 1=REALTIME
+
+    // RAW static metadata (only advertised when capability + required keys are present)
+    RawStaticInfo raw;
+
     std::string raw_json;         // preserved object JSON for lossless inspection
 };
 
@@ -34,6 +102,11 @@ struct CaptureRequest {
     int64_t exposure_time_ns = -1;
     int32_t sensitivity = -1;
     int32_t jpeg_quality = -1;
+    int32_t ae_mode = -1;         // -1 = unset
+    int32_t af_mode = -1;         // -1 = unset
+    float focus_distance = -1.0f; // < 0 = unset
+    int32_t flash_mode = -1;      // -1 = unset
+    bool repeating = false;
 };
 
 struct PlaneInfo {
@@ -50,6 +123,11 @@ struct CapturedFrame {
     int64_t timestamp_ns = 0;
     int64_t exposure_time_ns = 0;
     int32_t sensitivity = 0;
+    int32_t ae_state = -1;
+    int32_t af_state = -1;
+    int32_t flash_state = -1;
+    float focus_distance = -1.0f;
+    int64_t frame_number = -1;
     uint32_t total_bytes = 0;
     std::vector<PlaneInfo> planes;
     int memfd = -1;               // owned SCM_RIGHTS fd; closed by reset()/dtor

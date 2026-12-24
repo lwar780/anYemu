@@ -229,6 +229,9 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     # libvine_camera.so over vine_bridge (/run/user/1000/vine_camera.sock).
     add_executable(vine_camera_provider
         camera_hal/camera_provider_main.cpp
+        camera_hal/camera_metadata_builder.cpp
+        camera_hal/buffer_copy.cpp
+        camera_hal/torch_control.cpp
         camera_hal/vine_camera_client.cpp
         bridge/vine_bridge.cpp)
     target_include_directories(vine_camera_provider PRIVATE
@@ -239,7 +242,7 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_compile_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30)
     target_link_libraries(vine_camera_provider PRIVATE binder_ndk log)
     target_link_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30
-        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384)
     # Copied into the guest as vendor.vine.sensors-service: AIDL
     # android.hardware.sensors.ISensors/default reading host
     # /run/user/1000/sensors.json.

@@ -14,107 +14,366 @@
 #include <unistd.h>
 
 namespace vine::camera {
+
 namespace {
 
-bool extract_json_string(const std::string& obj, const char* key, std::string& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = obj.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = obj.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    if (pos >= obj.size() || obj[pos] != '"') return false;
-    ++pos;
-    std::string val;
-    while (pos < obj.size() && obj[pos] != '"') {
-        if (obj[pos] == '\\' && pos + 1 < obj.size()) {
-            ++pos;
-            switch (obj[pos]) {
-                case '"':  val.push_back('"'); break;
-                case '\\': val.push_back('\\'); break;
-                case 'n':  val.push_back('\n'); break;
-                case 'r':  val.push_back('\r'); break;
-                case 't':  val.push_back('\t'); break;
-                default:   val.push_back(obj[pos]); break;
-            }
-        } else {
-            val.push_back(obj[pos]);
-        }
-        ++pos;
-    }
-    if (pos >= obj.size()) return false;
-    out = std::move(val);
-    return true;
+void skip_ws(const std::string& s, size_t& i) {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
 }
 
-bool extract_json_int64(const std::string& obj, const char* key, int64_t& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = obj.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = obj.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    if (pos >= obj.size()) return false;
+bool parse_json_string(const std::string& s, size_t& i, std::string& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '"') return false;
+    ++i;
+    out.clear();
+    while (i < s.size()) {
+        const char c = s[i++];
+        if (c == '"') return true;
+        if (c == '\\' && i < s.size()) {
+            const char e = s[i++];
+            switch (e) {
+                case '"': out.push_back('"'); break;
+                case '\\': out.push_back('\\'); break;
+                case '/': out.push_back('/'); break;
+                case 'b': out.push_back('\b'); break;
+                case 'f': out.push_back('\f'); break;
+                case 'n': out.push_back('\n'); break;
+                case 'r': out.push_back('\r'); break;
+                case 't': out.push_back('\t'); break;
+                default: out.push_back(e); break;
+            }
+        } else {
+            out.push_back(c);
+        }
+    }
+    return false;
+}
+
+bool parse_json_int64(const std::string& s, size_t& i, int64_t& out) {
+    skip_ws(s, i);
+    if (i >= s.size()) return false;
+    const char* start = s.c_str() + i;
     char* end = nullptr;
     errno = 0;
-    const long long v = std::strtoll(obj.c_str() + pos, &end, 10);
-    if (end == obj.c_str() + pos || errno == ERANGE) return false;
+    const long long v = std::strtoll(start, &end, 10);
+    if (end == start || errno != 0) return false;
+    i = static_cast<size_t>(end - s.c_str());
     out = static_cast<int64_t>(v);
     return true;
 }
 
-bool extract_json_bool(const std::string& obj, const char* key, bool& out) {
-    const std::string needle = std::string("\"") + key + "\"";
-    size_t pos = obj.find(needle);
-    if (pos == std::string::npos) return false;
-    pos = obj.find(':', pos + needle.size());
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < obj.size() && std::isspace(static_cast<unsigned char>(obj[pos]))) ++pos;
-    if (obj.compare(pos, 4, "true") == 0) { out = true; return true; }
-    if (obj.compare(pos, 5, "false") == 0) { out = false; return true; }
+bool parse_json_double(const std::string& s, size_t& i, double& out) {
+    skip_ws(s, i);
+    if (i >= s.size()) return false;
+    const char* start = s.c_str() + i;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(start, &end);
+    if (end == start || errno != 0) return false;
+    i = static_cast<size_t>(end - s.c_str());
+    out = v;
+    return true;
+}
+
+bool parse_json_bool(const std::string& s, size_t& i, bool& out) {
+    skip_ws(s, i);
+    if (s.compare(i, 4, "true") == 0) {
+        i += 4;
+        out = true;
+        return true;
+    }
+    if (s.compare(i, 5, "false") == 0) {
+        i += 5;
+        out = false;
+        return true;
+    }
     return false;
 }
 
-// Extracts top-level JSON objects inside a JSON array `[ {...}, {...} ]`.
-bool split_json_array_objects(const std::string& arr, std::vector<std::string>& out) {
-    out.clear();
-    size_t pos = arr.find('[');
-    if (pos == std::string::npos) return false;
-    ++pos;
-    while (pos < arr.size()) {
-        while (pos < arr.size() && (std::isspace(static_cast<unsigned char>(arr[pos])) || arr[pos] == ',')) {
-            ++pos;
-        }
-        if (pos >= arr.size()) return false;
-        if (arr[pos] == ']') return true;
-        if (arr[pos] != '{') return false;
-        const size_t start = pos;
-        int depth = 0;
+bool skip_json_value(const std::string& s, size_t& i) {
+    skip_ws(s, i);
+    if (i >= s.size()) return false;
+    const char c = s[i];
+    if (c == '"') {
+        std::string tmp;
+        return parse_json_string(s, i, tmp);
+    }
+    if (c == '{' || c == '[') {
+        const char open = c;
+        const char close = (c == '{') ? '}' : ']';
+        int depth = 1;
+        ++i;
         bool in_str = false;
-        bool esc = false;
-        for (; pos < arr.size(); ++pos) {
-            const char c = arr[pos];
+        while (i < s.size() && depth > 0) {
+            const char ch = s[i++];
             if (in_str) {
-                if (esc) { esc = false; }
-                else if (c == '\\') { esc = true; }
-                else if (c == '"') { in_str = false; }
-                continue;
-            }
-            if (c == '"') { in_str = true; }
-            else if (c == '{') { ++depth; }
-            else if (c == '}') {
-                --depth;
-                if (depth == 0) {
-                    out.push_back(arr.substr(start, pos - start + 1));
-                    ++pos;
-                    break;
-                }
+                if (ch == '\\' && i < s.size()) ++i;
+                else if (ch == '"') in_str = false;
+            } else {
+                if (ch == '"') in_str = true;
+                else if (ch == open) ++depth;
+                else if (ch == close) --depth;
             }
         }
-        if (depth != 0) return false;
+        return depth == 0;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' &&
+           !std::isspace(static_cast<unsigned char>(s[i]))) {
+        ++i;
+    }
+    return true;
+}
+
+bool parse_json_int32_array(const std::string& s, size_t& i, std::vector<int32_t>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        int64_t v = 0;
+        if (!parse_json_int64(s, i, v)) return false;
+        out.push_back(static_cast<int32_t>(v));
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool parse_json_int64_array(const std::string& s, size_t& i, std::vector<int64_t>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        int64_t v = 0;
+        if (!parse_json_int64(s, i, v)) return false;
+        out.push_back(v);
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool parse_json_u8_array(const std::string& s, size_t& i, std::vector<uint8_t>& out) {
+    std::vector<int32_t> tmp;
+    if (!parse_json_int32_array(s, i, tmp)) return false;
+    out.clear();
+    out.reserve(tmp.size());
+    for (int32_t v : tmp) out.push_back(static_cast<uint8_t>(v));
+    return true;
+}
+
+bool parse_json_float_array(const std::string& s, size_t& i, std::vector<float>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        double v = 0.0;
+        if (!parse_json_double(s, i, v)) return false;
+        out.push_back(static_cast<float>(v));
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool parse_json_double_array(const std::string& s, size_t& i, std::vector<double>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        double v = 0.0;
+        if (!parse_json_double(s, i, v)) return false;
+        out.push_back(v);
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool parse_json_string_array(const std::string& s, size_t& i, std::vector<std::string>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        std::string v;
+        if (!parse_json_string(s, i, v)) return false;
+        out.push_back(std::move(v));
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+// Parses [[min, max], [min, max], ...] into flattened [min, max, ...]
+bool parse_json_fps_ranges(const std::string& s, size_t& i, std::vector<int32_t>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        std::vector<int32_t> pair;
+        if (!parse_json_int32_array(s, i, pair)) return false;
+        if (pair.size() >= 2) {
+            out.push_back(pair[0]);
+            out.push_back(pair[1]);
+        }
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+// Parses [{"format":..., "width":..., "height":..., "min_frame_duration_ns":..., "stall_duration_ns":...}, ...]
+bool parse_json_streams(const std::string& s, size_t& i, std::vector<CameraStreamEntry>& out) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '[') return false;
+    ++i;
+    out.clear();
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == ']') { ++i; return true; }
+    while (i < s.size()) {
+        skip_ws(s, i);
+        if (i >= s.size() || s[i] != '{') return false;
+        ++i;
+        CameraStreamEntry entry;
+        skip_ws(s, i);
+        if (i < s.size() && s[i] == '}') {
+            ++i;
+        } else {
+            while (i < s.size()) {
+                std::string k;
+                if (!parse_json_string(s, i, k)) return false;
+                skip_ws(s, i);
+                if (i >= s.size() || s[i] != ':') return false;
+                ++i;
+                if (k == "format") {
+                    if (!parse_json_string(s, i, entry.format)) return false;
+                } else if (k == "width") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(s, i, v)) return false;
+                    entry.width = static_cast<int32_t>(v);
+                } else if (k == "height") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(s, i, v)) return false;
+                    entry.height = static_cast<int32_t>(v);
+                } else if (k == "min_frame_duration_ns") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(s, i, v)) return false;
+                    entry.min_frame_duration_ns = v;
+                } else if (k == "stall_duration_ns") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(s, i, v)) return false;
+                    entry.stall_duration_ns = v;
+                } else {
+                    if (!skip_json_value(s, i)) return false;
+                }
+                skip_ws(s, i);
+                if (i >= s.size()) return false;
+                if (s[i] == '}') { ++i; break; }
+                if (s[i] == ',') { ++i; continue; }
+                return false;
+            }
+        }
+        out.push_back(std::move(entry));
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == ']') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
+    }
+    return false;
+}
+
+bool parse_json_raw_info(const std::string& s, size_t& i, RawStaticInfo& raw) {
+    skip_ws(s, i);
+    if (i >= s.size() || s[i] != '{') return false;
+    ++i;
+    skip_ws(s, i);
+    if (i < s.size() && s[i] == '}') { ++i; return true; }
+    while (i < s.size()) {
+        std::string k;
+        if (!parse_json_string(s, i, k)) return false;
+        skip_ws(s, i);
+        if (i >= s.size() || s[i] != ':') return false;
+        ++i;
+        if (k == "color_filter_arrangement" || k == "cfa") {
+            int64_t v = 0;
+            if (!parse_json_int64(s, i, v)) return false;
+            raw.color_filter_arrangement = static_cast<int32_t>(v);
+            raw.has_color_filter_arrangement = true;
+        } else if (k == "white_level") {
+            int64_t v = 0;
+            if (!parse_json_int64(s, i, v)) return false;
+            raw.white_level = static_cast<int32_t>(v);
+            raw.has_white_level = true;
+        } else if (k == "black_level_pattern") {
+            if (!parse_json_int32_array(s, i, raw.black_level_pattern)) return false;
+        } else if (k == "reference_illuminant1") {
+            int64_t v = 0;
+            if (!parse_json_int64(s, i, v)) return false;
+            raw.reference_illuminant1 = static_cast<int32_t>(v);
+            raw.has_ref_illuminant1 = true;
+        } else if (k == "reference_illuminant2") {
+            int64_t v = 0;
+            if (!parse_json_int64(s, i, v)) return false;
+            raw.reference_illuminant2 = static_cast<int32_t>(v);
+            raw.has_ref_illuminant2 = true;
+        } else if (k == "color_transform1") {
+            if (!parse_json_int32_array(s, i, raw.color_transform1)) return false;
+        } else if (k == "color_transform2") {
+            if (!parse_json_int32_array(s, i, raw.color_transform2)) return false;
+        } else if (k == "forward_matrix1") {
+            if (!parse_json_int32_array(s, i, raw.forward_matrix1)) return false;
+        } else if (k == "forward_matrix2") {
+            if (!parse_json_int32_array(s, i, raw.forward_matrix2)) return false;
+        } else if (k == "calibration_transform1") {
+            if (!parse_json_int32_array(s, i, raw.calibration_transform1)) return false;
+        } else if (k == "calibration_transform2") {
+            if (!parse_json_int32_array(s, i, raw.calibration_transform2)) return false;
+        } else if (k == "noise_profile") {
+            if (!parse_json_double_array(s, i, raw.noise_profile)) return false;
+        } else {
+            if (!skip_json_value(s, i)) return false;
+        }
+        skip_ws(s, i);
+        if (i >= s.size()) return false;
+        if (s[i] == '}') { ++i; return true; }
+        if (s[i] == ',') { ++i; continue; }
+        return false;
     }
     return false;
 }
@@ -123,29 +382,27 @@ std::string json_escape(const std::string& s) {
     std::string out;
     out.reserve(s.size());
     for (char c : s) {
-        switch (c) {
-            case '"':  out += "\\\""; break;
-            case '\\': out += "\\\\"; break;
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:   out.push_back(c); break;
+        if (c == '"' || c == '\\') {
+            out.push_back('\\');
+            out.push_back(c);
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            out += "\\r";
+        } else if (c == '\t') {
+            out += "\\t";
+        } else {
+            out.push_back(c);
         }
     }
     return out;
 }
 
-std::string decode_error_payload(const std::string& payload) {
-    if (payload.size() >= sizeof(int32_t)) {
-        int32_t neg_errno = 0;
-        std::memcpy(&neg_errno, payload.data(), sizeof(int32_t));
-        std::string msg = payload.substr(sizeof(int32_t));
-        std::ostringstream oss;
-        oss << "bridge error " << neg_errno;
-        if (!msg.empty()) oss << ": " << msg;
-        return oss.str();
+std::string extract_error_msg(const std::string& payload) {
+    if (payload.size() > 4) {
+        return std::string(payload.data() + 4, payload.size() - 4);
     }
-    return "bridge error";
+    return "remote error";
 }
 
 }  // namespace
@@ -157,6 +414,11 @@ CapturedFrame::CapturedFrame(CapturedFrame&& other) noexcept
       timestamp_ns(other.timestamp_ns),
       exposure_time_ns(other.exposure_time_ns),
       sensitivity(other.sensitivity),
+      ae_state(other.ae_state),
+      af_state(other.af_state),
+      flash_state(other.flash_state),
+      focus_distance(other.focus_distance),
+      frame_number(other.frame_number),
       total_bytes(other.total_bytes),
       planes(std::move(other.planes)),
       memfd(other.memfd) {
@@ -172,6 +434,11 @@ CapturedFrame& CapturedFrame::operator=(CapturedFrame&& other) noexcept {
         timestamp_ns = other.timestamp_ns;
         exposure_time_ns = other.exposure_time_ns;
         sensitivity = other.sensitivity;
+        ae_state = other.ae_state;
+        af_state = other.af_state;
+        flash_state = other.flash_state;
+        focus_distance = other.focus_distance;
+        frame_number = other.frame_number;
         total_bytes = other.total_bytes;
         planes = std::move(other.planes);
         memfd = other.memfd;
@@ -180,40 +447,42 @@ CapturedFrame& CapturedFrame::operator=(CapturedFrame&& other) noexcept {
     return *this;
 }
 
-CapturedFrame::~CapturedFrame() {
-    reset();
-}
+CapturedFrame::~CapturedFrame() { reset(); }
 
 void CapturedFrame::reset() {
     if (memfd >= 0) {
         ::close(memfd);
         memfd = -1;
     }
-    planes.clear();
-    width = height = 0;
-    timestamp_ns = exposure_time_ns = 0;
-    sensitivity = 0;
-    total_bytes = 0;
     format.clear();
+    width = 0;
+    height = 0;
+    timestamp_ns = 0;
+    exposure_time_ns = 0;
+    sensitivity = 0;
+    ae_state = -1;
+    af_state = -1;
+    flash_state = -1;
+    focus_distance = -1.0f;
+    frame_number = -1;
+    total_bytes = 0;
+    planes.clear();
 }
 
 VineCameraClient::VineCameraClient(std::string socket_path)
     : socket_path_(std::move(socket_path)) {}
 
-VineCameraClient::~VineCameraClient() {
-    disconnect();
-}
+VineCameraClient::~VineCameraClient() { disconnect(); }
 
 bool VineCameraClient::connect(std::string* err) {
     disconnect();
-    const int fd = vine_bridge_connect(socket_path_.c_str());
-    if (fd < 0) {
+    fd_ = vine_bridge_connect(socket_path_.c_str());
+    if (fd_ < 0) {
         if (err) {
-            *err = "vine_bridge_connect(" + socket_path_ + "): " + std::strerror(errno);
+            *err = "vine_bridge_connect(" + socket_path_ + ") failed: " + std::strerror(errno);
         }
         return false;
     }
-    fd_ = fd;
     return true;
 }
 
@@ -234,52 +503,41 @@ bool VineCameraClient::transact(uint16_t subsys, uint16_t opcode,
                                 std::string& resp_payload,
                                 int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
                                 std::string* err) {
-    if (out_nfds) *out_nfds = 0;
     if (!ensure_connected(err)) return false;
 
     const uint32_t seq = next_seq_++;
     if (vine_bridge_send(fd_, subsys, opcode, 0, seq, req_payload, req_len, nullptr, 0) != 0) {
-        if (err) *err = std::string("vine_bridge_send: ") + std::strerror(errno);
+        if (err) *err = std::string("vine_bridge_send failed: ") + std::strerror(errno);
         disconnect();
         return false;
     }
 
-    std::vector<char> buf(VINE_BRIDGE_MAX_PAYLOAD);
+    std::string buf(VINE_BRIDGE_MAX_PAYLOAD, '\0');
     vine_bridge_hdr_t hdr{};
-    int fds[VINE_BRIDGE_MAX_FDS];
-    for (int& f : fds) f = -1;
-
     const int rc = vine_bridge_recv(fd_, &hdr, buf.data(),
                                     static_cast<unsigned int>(buf.size()),
-                                    fds, VINE_BRIDGE_MAX_FDS);
+                                    resp_fds, resp_fd_cap);
     if (rc <= 0) {
         if (err) {
-            *err = (rc == 0) ? "vine_bridge peer closed connection"
-                             : std::string("vine_bridge_recv: ") + std::strerror(errno);
+            *err = (rc == 0) ? "vine_bridge server closed connection"
+                             : std::string("vine_bridge_recv failed: ") + std::strerror(errno);
         }
         disconnect();
         return false;
     }
+    buf.resize(hdr.payload_len);
+    if (out_nfds) *out_nfds = hdr.fd_count;
 
-    resp_payload.assign(buf.data(), hdr.payload_len);
-
-    if (hdr.flags & VINE_FLAG_ERROR) {
-        vine_bridge_close_fds(fds, hdr.fd_count);
-        if (err) *err = decode_error_payload(resp_payload);
+    if ((hdr.flags & VINE_FLAG_ERROR) != 0) {
+        if (resp_fds && hdr.fd_count > 0) {
+            vine_bridge_close_fds(resp_fds, hdr.fd_count);
+            if (out_nfds) *out_nfds = 0;
+        }
+        if (err) *err = extract_error_msg(buf);
         return false;
     }
 
-    if (resp_fds && resp_fd_cap > 0) {
-        const uint16_t copy_n = (hdr.fd_count < resp_fd_cap) ? hdr.fd_count : resp_fd_cap;
-        for (uint16_t i = 0; i < copy_n; ++i) resp_fds[i] = fds[i];
-        for (uint16_t i = copy_n; i < hdr.fd_count; ++i) {
-            if (fds[i] >= 0) ::close(fds[i]);
-        }
-        if (out_nfds) *out_nfds = copy_n;
-    } else {
-        vine_bridge_close_fds(fds, hdr.fd_count);
-    }
-
+    resp_payload = std::move(buf);
     return true;
 }
 
@@ -288,11 +546,9 @@ bool VineCameraClient::hello(uint32_t* out_subsys_mask, std::string* err) {
     if (!transact(VINE_SUBSYS_CTRL, VINE_CTRL_HELLO, nullptr, 0, resp, nullptr, 0, nullptr, err)) {
         return false;
     }
-    if (out_subsys_mask) {
+    if (out_subsys_mask && resp.size() >= sizeof(uint32_t)) {
         uint32_t mask = 0;
-        if (resp.size() >= sizeof(uint32_t)) {
-            std::memcpy(&mask, resp.data(), sizeof(uint32_t));
-        }
+        std::memcpy(&mask, resp.data(), sizeof(mask));
         *out_subsys_mask = mask;
     }
     return true;
@@ -330,9 +586,11 @@ bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* o
     std::ostringstream oss;
     oss << "{\"width\":" << req.width
         << ",\"height\":" << req.height
-        << ",\"format\":\"" << json_escape(req.format)
-        << "\",\"fps\":" << req.fps << '}';
+        << ",\"format\":\"" << json_escape(req.format) << "\"";
+    if (req.fps > 0) oss << ",\"fps\":" << req.fps;
+    oss << '}';
     const std::string body = oss.str();
+
     std::string resp;
     if (!transact(VINE_SUBSYS_CAMERA, VINE_CAM_CONFIGURE,
                   body.data(), static_cast<uint32_t>(body.size()),
@@ -349,39 +607,77 @@ bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* o
 bool VineCameraClient::capture_one(const CaptureRequest& req, CapturedFrame& out_frame,
                                    std::string* err) {
     out_frame.reset();
+
     std::ostringstream oss;
     oss << '{';
     bool first = true;
-    auto sep = [&]() { if (!first) oss << ','; first = false; };
+    auto comma = [&] {
+        if (!first) oss << ',';
+        first = false;
+    };
     if (!req.template_name.empty()) {
-        sep(); oss << "\"template\":\"" << json_escape(req.template_name) << '"';
+        comma();
+        oss << "\"template\":\"" << json_escape(req.template_name) << '"';
     }
-    if (req.exposure_time_ns >= 0) {
-        sep(); oss << "\"exposure_time_ns\":" << req.exposure_time_ns;
+    if (req.exposure_time_ns > 0) {
+        comma();
+        oss << "\"exposure_time_ns\":" << req.exposure_time_ns;
     }
-    if (req.sensitivity >= 0) {
-        sep(); oss << "\"sensitivity\":" << req.sensitivity;
+    if (req.sensitivity > 0) {
+        comma();
+        oss << "\"sensitivity\":" << req.sensitivity;
     }
-    if (req.jpeg_quality >= 0) {
-        sep(); oss << "\"jpeg_quality\":" << req.jpeg_quality;
+    if (req.jpeg_quality >= 1 && req.jpeg_quality <= 100) {
+        comma();
+        oss << "\"jpeg_quality\":" << req.jpeg_quality;
+    }
+    if (req.ae_mode >= 0) {
+        comma();
+        oss << "\"ae_mode\":" << req.ae_mode;
+    }
+    if (req.af_mode >= 0) {
+        comma();
+        oss << "\"af_mode\":" << req.af_mode;
+    }
+    if (req.focus_distance >= 0.0f) {
+        comma();
+        oss << "\"focus_distance\":" << req.focus_distance;
+    }
+    if (req.flash_mode >= 0) {
+        comma();
+        oss << "\"flash_mode\":" << req.flash_mode;
+    }
+    if (req.repeating) {
+        comma();
+        oss << "\"repeating\":true";
     }
     oss << '}';
     const std::string body = oss.str();
 
     std::string resp;
-    int fds[1] = {-1};
+    int fds[VINE_BRIDGE_MAX_FDS]{};
+    for (int& f : fds) f = -1;
     uint16_t nfds = 0;
     if (!transact(VINE_SUBSYS_CAMERA, VINE_CAM_CAPTURE,
                   body.data(), static_cast<uint32_t>(body.size()),
-                  resp, fds, 1, &nfds, err)) {
+                  resp, fds, VINE_BRIDGE_MAX_FDS, &nfds, err)) {
         return false;
     }
+    if (nfds < 1 || fds[0] < 0) {
+        vine_bridge_close_fds(fds, nfds);
+        if (err) *err = "VINE_CAM_CAPTURE response missing frame memfd";
+        return false;
+    }
+    if (nfds > 1) {
+        vine_bridge_close_fds(fds + 1, static_cast<unsigned short>(nfds - 1));
+    }
+
     if (!parse_frame_metadata_json(resp, out_frame)) {
-        if (nfds > 0 && fds[0] >= 0) ::close(fds[0]);
+        ::close(fds[0]);
         if (err) *err = "failed to parse VINE_CAM_CAPTURE metadata JSON";
         return false;
     }
-    if (nfds > 0) out_frame.memfd = fds[0];
+    out_frame.memfd = fds[0];
     return true;
 }
 
@@ -393,71 +689,295 @@ bool VineCameraClient::close_camera(std::string* err) {
 bool VineCameraClient::parse_camera_list_json(const std::string& json,
                                               std::vector<CameraInfo>& out_cameras) {
     out_cameras.clear();
-    std::vector<std::string> objects;
-    if (!split_json_array_objects(json, objects)) return false;
-    for (const auto& obj : objects) {
+    size_t i = 0;
+    skip_ws(json, i);
+    if (i >= json.size() || json[i] != '[') return false;
+    ++i;
+    skip_ws(json, i);
+    if (i < json.size() && json[i] == ']') return true;
+
+    while (i < json.size()) {
+        skip_ws(json, i);
+        if (i >= json.size() || json[i] != '{') return false;
+        const size_t obj_start = i;
+        ++i;
+
         CameraInfo info;
-        if (!extract_json_string(obj, "camera_id", info.camera_id)) continue;
-        extract_json_string(obj, "facing", info.facing);
-        extract_json_string(obj, "hardware_level", info.hardware_level);
-        int64_t orient = 0;
-        if (extract_json_int64(obj, "sensor_orientation", orient)) {
-            info.sensor_orientation = static_cast<int32_t>(orient);
+        skip_ws(json, i);
+        if (i < json.size() && json[i] == '}') {
+            ++i;
+        } else {
+            while (i < json.size()) {
+                std::string key;
+                if (!parse_json_string(json, i, key)) return false;
+                skip_ws(json, i);
+                if (i >= json.size() || json[i] != ':') return false;
+                ++i;
+
+                if (key == "camera_id") {
+                    if (!parse_json_string(json, i, info.camera_id)) return false;
+                } else if (key == "facing") {
+                    if (!parse_json_string(json, i, info.facing)) return false;
+                } else if (key == "hardware_level") {
+                    if (!parse_json_string(json, i, info.hardware_level)) return false;
+                } else if (key == "sensor_orientation") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(json, i, v)) return false;
+                    info.sensor_orientation = static_cast<int32_t>(v);
+                } else if (key == "flash_available") {
+                    bool b = false;
+                    if (!parse_json_bool(json, i, b)) return false;
+                    info.flash_available = b;
+                } else if (key == "active_array") {
+                    if (!parse_json_int32_array(json, i, info.active_array)) return false;
+                } else if (key == "pixel_array") {
+                    if (!parse_json_int32_array(json, i, info.pixel_array)) return false;
+                } else if (key == "physical_size_mm") {
+                    if (!parse_json_float_array(json, i, info.physical_size_mm)) return false;
+                } else if (key == "focal_lengths") {
+                    if (!parse_json_float_array(json, i, info.focal_lengths)) return false;
+                } else if (key == "apertures") {
+                    if (!parse_json_float_array(json, i, info.apertures)) return false;
+                } else if (key == "minimum_focus_distance") {
+                    double v = 0.0;
+                    if (!parse_json_double(json, i, v)) return false;
+                    info.minimum_focus_distance = static_cast<float>(v);
+                } else if (key == "capabilities") {
+                    if (!parse_json_string_array(json, i, info.capabilities)) return false;
+                } else if (key == "capability_ids") {
+                    if (!parse_json_u8_array(json, i, info.capability_ids)) return false;
+                } else if (key == "streams") {
+                    if (!parse_json_streams(json, i, info.streams)) return false;
+                } else if (key == "jpeg_max_size") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(json, i, v)) return false;
+                    info.jpeg_max_size = static_cast<int32_t>(v);
+                } else if (key == "ae_available_modes") {
+                    if (!parse_json_u8_array(json, i, info.ae_available_modes)) return false;
+                } else if (key == "ae_available_antibanding_modes") {
+                    if (!parse_json_u8_array(json, i, info.ae_available_antibanding_modes)) return false;
+                } else if (key == "fps_ranges") {
+                    if (!parse_json_fps_ranges(json, i, info.fps_ranges)) return false;
+                } else if (key == "ae_compensation_range") {
+                    if (!parse_json_int32_array(json, i, info.ae_compensation_range)) return false;
+                } else if (key == "ae_compensation_step") {
+                    std::vector<int32_t> frac;
+                    if (!parse_json_int32_array(json, i, frac)) return false;
+                    if (frac.size() >= 2 && frac[1] != 0) {
+                        info.has_ae_compensation_step = true;
+                        info.ae_compensation_step_num = frac[0];
+                        info.ae_compensation_step_den = frac[1];
+                    }
+                } else if (key == "af_available_modes") {
+                    if (!parse_json_u8_array(json, i, info.af_available_modes)) return false;
+                } else if (key == "awb_available_modes") {
+                    if (!parse_json_u8_array(json, i, info.awb_available_modes)) return false;
+                } else if (key == "available_effects") {
+                    if (!parse_json_u8_array(json, i, info.available_effects)) return false;
+                } else if (key == "available_scene_modes") {
+                    if (!parse_json_u8_array(json, i, info.available_scene_modes)) return false;
+                } else if (key == "max_regions") {
+                    if (!parse_json_int32_array(json, i, info.max_regions)) return false;
+                } else if (key == "max_digital_zoom") {
+                    double v = 1.0;
+                    if (!parse_json_double(json, i, v)) return false;
+                    info.max_digital_zoom = static_cast<float>(v);
+                } else if (key == "sensitivity_range") {
+                    if (!parse_json_int32_array(json, i, info.sensitivity_range)) return false;
+                } else if (key == "exposure_time_range") {
+                    if (!parse_json_int64_array(json, i, info.exposure_time_range)) return false;
+                } else if (key == "max_frame_duration_ns") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(json, i, v)) return false;
+                    info.max_frame_duration_ns = v;
+                } else if (key == "timestamp_source") {
+                    int64_t v = 0;
+                    if (!parse_json_int64(json, i, v)) return false;
+                    info.timestamp_source = static_cast<uint8_t>(v);
+                } else if (key == "raw") {
+                    if (!parse_json_raw_info(json, i, info.raw)) return false;
+                } else {
+                    if (!skip_json_value(json, i)) return false;
+                }
+
+                skip_ws(json, i);
+                if (i >= json.size()) return false;
+                if (json[i] == '}') { ++i; break; }
+                if (json[i] == ',') { ++i; continue; }
+                return false;
+            }
         }
-        extract_json_bool(obj, "flash_available", info.flash_available);
-        info.raw_json = obj;
+        info.raw_json = json.substr(obj_start, i - obj_start);
         out_cameras.push_back(std::move(info));
+
+        skip_ws(json, i);
+        if (i >= json.size()) return false;
+        if (json[i] == ']') return true;
+        if (json[i] == ',') { ++i; continue; }
+        return false;
     }
-    return true;
+    return false;
 }
 
 bool VineCameraClient::parse_stream_config_json(const std::string& json, StreamConfig& out_cfg) {
-    int64_t w = 0, h = 0, fps = 0;
-    std::string fmt;
-    if (!extract_json_int64(json, "width", w) ||
-        !extract_json_int64(json, "height", h) ||
-        !extract_json_string(json, "format", fmt)) {
+    out_cfg = StreamConfig{};
+    size_t i = 0;
+    skip_ws(json, i);
+    if (i >= json.size() || json[i] != '{') return false;
+    ++i;
+    skip_ws(json, i);
+    if (i < json.size() && json[i] == '}') return true;
+
+    while (i < json.size()) {
+        std::string key;
+        if (!parse_json_string(json, i, key)) return false;
+        skip_ws(json, i);
+        if (i >= json.size() || json[i] != ':') return false;
+        ++i;
+
+        if (key == "width") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_cfg.width = static_cast<int32_t>(v);
+        } else if (key == "height") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_cfg.height = static_cast<int32_t>(v);
+        } else if (key == "fps") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_cfg.fps = static_cast<int32_t>(v);
+        } else if (key == "format") {
+            if (!parse_json_string(json, i, out_cfg.format)) return false;
+        } else {
+            if (!skip_json_value(json, i)) return false;
+        }
+
+        skip_ws(json, i);
+        if (i >= json.size()) return false;
+        if (json[i] == '}') return true;
+        if (json[i] == ',') { ++i; continue; }
         return false;
     }
-    extract_json_int64(json, "fps", fps);
-    out_cfg.width = static_cast<int32_t>(w);
-    out_cfg.height = static_cast<int32_t>(h);
-    out_cfg.format = std::move(fmt);
-    out_cfg.fps = static_cast<int32_t>(fps);
-    return true;
+    return false;
 }
 
 bool VineCameraClient::parse_frame_metadata_json(const std::string& json, CapturedFrame& out_frame) {
-    int64_t w = 0, h = 0, ts = 0, exp = 0, sens = 0, total = 0;
-    if (!extract_json_string(json, "format", out_frame.format) ||
-        !extract_json_int64(json, "width", w) ||
-        !extract_json_int64(json, "height", h)) {
+    out_frame.planes.clear();
+    size_t i = 0;
+    skip_ws(json, i);
+    if (i >= json.size() || json[i] != '{') return false;
+    ++i;
+    skip_ws(json, i);
+    if (i < json.size() && json[i] == '}') return true;
+
+    while (i < json.size()) {
+        std::string key;
+        if (!parse_json_string(json, i, key)) return false;
+        skip_ws(json, i);
+        if (i >= json.size() || json[i] != ':') return false;
+        ++i;
+
+        if (key == "format") {
+            if (!parse_json_string(json, i, out_frame.format)) return false;
+        } else if (key == "width") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.width = static_cast<int32_t>(v);
+        } else if (key == "height") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.height = static_cast<int32_t>(v);
+        } else if (key == "timestamp_ns") {
+            if (!parse_json_int64(json, i, out_frame.timestamp_ns)) return false;
+        } else if (key == "exposure_time_ns") {
+            if (!parse_json_int64(json, i, out_frame.exposure_time_ns)) return false;
+        } else if (key == "sensitivity") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.sensitivity = static_cast<int32_t>(v);
+        } else if (key == "ae_state") {
+            int64_t v = -1;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.ae_state = static_cast<int32_t>(v);
+        } else if (key == "af_state") {
+            int64_t v = -1;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.af_state = static_cast<int32_t>(v);
+        } else if (key == "flash_state") {
+            int64_t v = -1;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.flash_state = static_cast<int32_t>(v);
+        } else if (key == "focus_distance") {
+            double v = -1.0;
+            if (!parse_json_double(json, i, v)) return false;
+            out_frame.focus_distance = static_cast<float>(v);
+        } else if (key == "frame_number") {
+            if (!parse_json_int64(json, i, out_frame.frame_number)) return false;
+        } else if (key == "total_bytes") {
+            int64_t v = 0;
+            if (!parse_json_int64(json, i, v)) return false;
+            out_frame.total_bytes = static_cast<uint32_t>(v);
+        } else if (key == "planes") {
+            skip_ws(json, i);
+            if (i >= json.size() || json[i] != '[') return false;
+            ++i;
+            skip_ws(json, i);
+            if (i < json.size() && json[i] == ']') {
+                ++i;
+            } else {
+                while (i < json.size()) {
+                    skip_ws(json, i);
+                    if (i >= json.size() || json[i] != '{') return false;
+                    ++i;
+                    PlaneInfo p;
+                    skip_ws(json, i);
+                    if (i < json.size() && json[i] == '}') {
+                        ++i;
+                    } else {
+                        while (i < json.size()) {
+                            std::string pk;
+                            if (!parse_json_string(json, i, pk)) return false;
+                            skip_ws(json, i);
+                            if (i >= json.size() || json[i] != ':') return false;
+                            ++i;
+                            int64_t pv = 0;
+                            if (pk == "offset" || pk == "length" ||
+                                pk == "row_stride" || pk == "pixel_stride") {
+                                if (!parse_json_int64(json, i, pv)) return false;
+                                if (pk == "offset") p.offset = static_cast<uint32_t>(pv);
+                                else if (pk == "length") p.length = static_cast<uint32_t>(pv);
+                                else if (pk == "row_stride") p.row_stride = static_cast<int32_t>(pv);
+                                else if (pk == "pixel_stride") p.pixel_stride = static_cast<int32_t>(pv);
+                            } else {
+                                if (!skip_json_value(json, i)) return false;
+                            }
+                            skip_ws(json, i);
+                            if (i >= json.size()) return false;
+                            if (json[i] == '}') { ++i; break; }
+                            if (json[i] == ',') { ++i; continue; }
+                            return false;
+                        }
+                    }
+                    out_frame.planes.push_back(p);
+                    skip_ws(json, i);
+                    if (i >= json.size()) return false;
+                    if (json[i] == ']') { ++i; break; }
+                    if (json[i] == ',') { ++i; continue; }
+                    return false;
+                }
+            }
+        } else {
+            if (!skip_json_value(json, i)) return false;
+        }
+
+        skip_ws(json, i);
+        if (i >= json.size()) return false;
+        if (json[i] == '}') return true;
+        if (json[i] == ',') { ++i; continue; }
         return false;
     }
-    out_frame.width = static_cast<int32_t>(w);
-    out_frame.height = static_cast<int32_t>(h);
-    if (extract_json_int64(json, "timestamp_ns", ts)) out_frame.timestamp_ns = ts;
-    if (extract_json_int64(json, "exposure_time_ns", exp)) out_frame.exposure_time_ns = exp;
-    if (extract_json_int64(json, "sensitivity", sens)) out_frame.sensitivity = static_cast<int32_t>(sens);
-    if (extract_json_int64(json, "total_bytes", total)) out_frame.total_bytes = static_cast<uint32_t>(total);
-
-    out_frame.planes.clear();
-    const size_t ppos = json.find("\"planes\"");
-    if (ppos != std::string::npos) {
-        std::vector<std::string> plane_objs;
-        if (split_json_array_objects(json.substr(ppos), plane_objs)) {
-            for (const auto& po : plane_objs) {
-                PlaneInfo pi;
-                int64_t v = 0;
-                if (extract_json_int64(po, "offset", v)) pi.offset = static_cast<uint32_t>(v);
-                if (extract_json_int64(po, "length", v)) pi.length = static_cast<uint32_t>(v);
-                if (extract_json_int64(po, "row_stride", v)) pi.row_stride = static_cast<int32_t>(v);
-                if (extract_json_int64(po, "pixel_stride", v)) pi.pixel_stride = static_cast<int32_t>(v);
-                out_frame.planes.push_back(pi);
-            }
-        }
-    }
-    return true;
+    return false;
 }
 
 }  // namespace vine::camera

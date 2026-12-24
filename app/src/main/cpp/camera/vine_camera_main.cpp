@@ -184,6 +184,30 @@ bool json_get_string(const std::string& json, const char* key, std::string& out)
     return true;
 }
 
+bool json_get_double(const std::string& json, const char* key, double& out) {
+    size_t pos = 0;
+    if (!json_find_value(json, key, pos)) return false;
+    char* end = nullptr;
+    const double val = std::strtod(json.c_str() + pos, &end);
+    if (end == json.c_str() + pos) return false;
+    out = val;
+    return true;
+}
+
+bool json_get_bool(const std::string& json, const char* key, bool& out) {
+    size_t pos = 0;
+    if (!json_find_value(json, key, pos)) return false;
+    if (json.compare(pos, 4, "true") == 0) {
+        out = true;
+        return true;
+    }
+    if (json.compare(pos, 5, "false") == 0) {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
 const char* format_to_name(int32_t fmt) {
     switch (fmt) {
         case AIMAGE_FORMAT_RAW16:  return "RAW_SENSOR";
@@ -263,6 +287,11 @@ struct CapturedFrame {
     int64_t timestamp_ns = 0;
     int64_t exposure_time_ns = 0;
     int32_t sensitivity = 0;
+    int32_t ae_state = -1;
+    int32_t af_state = -1;
+    int32_t flash_state = -1;
+    float focus_distance = -1.0f;
+    int64_t frame_number = -1;
     std::vector<CapturedPlane> planes;
     std::string error;
 
@@ -280,6 +309,11 @@ struct CapturedFrame {
         timestamp_ns = 0;
         exposure_time_ns = 0;
         sensitivity = 0;
+        ae_state = -1;
+        af_state = -1;
+        flash_state = -1;
+        focus_distance = -1.0f;
+        frame_number = -1;
         planes.clear();
         error.clear();
     }
@@ -306,7 +340,19 @@ struct CameraBridge {
     bool session_ready = false;
     bool capture_waiting = false;
     bool metadata_ready = false;
+    bool repeating_active = false;
+    int64_t frame_counter = 0;
+    int64_t last_exposure_ns = 0;
+    int32_t last_sensitivity = 0;
+    int32_t last_ae_state = -1;
+    int32_t last_af_state = -1;
+    int32_t last_flash_state = -1;
+    float last_focus_distance = -1.0f;
+    std::string last_repeating_key;
     CapturedFrame pending_frame;
+    CapturedFrame latest_frame;
+    ACaptureRequest* repeating_req = nullptr;
+    ACameraOutputTarget* repeating_target = nullptr;
 
     ~CameraBridge() {
         close_device();
@@ -325,7 +371,29 @@ struct CameraBridge {
         return true;
     }
 
+    void stop_repeating() {
+        if (session && repeating_active) {
+            ACameraCaptureSession_stopRepeating(session);
+        }
+        if (repeating_req && repeating_target) {
+            ACaptureRequest_removeTarget(repeating_req, repeating_target);
+        }
+        if (repeating_target) {
+            ACameraOutputTarget_free(repeating_target);
+            repeating_target = nullptr;
+        }
+        if (repeating_req) {
+            ACaptureRequest_free(repeating_req);
+            repeating_req = nullptr;
+        }
+        std::lock_guard<std::mutex> lk(mu);
+        repeating_active = false;
+        last_repeating_key.clear();
+        latest_frame.reset();
+    }
+
     void close_stream() {
+        stop_repeating();
         if (session) {
             ACameraCaptureSession_close(session);
             session = nullptr;
@@ -438,6 +506,140 @@ struct CameraBridge {
                     }
                     oss << ']';
                 }
+                auto emit_u8_array = [&](const char* key, acamera_metadata_tag_t tag) {
+                    if (ACameraMetadata_getConstEntry(meta, tag, &e) == ACAMERA_OK && e.count > 0) {
+                        oss << ",\"" << key << "\":[";
+                        for (uint32_t j = 0; j < e.count; ++j) {
+                            if (j > 0) oss << ',';
+                            oss << static_cast<int>(e.data.u8[j]);
+                        }
+                        oss << ']';
+                    }
+                };
+                auto emit_i32_array = [&](const char* key, acamera_metadata_tag_t tag) {
+                    if (ACameraMetadata_getConstEntry(meta, tag, &e) == ACAMERA_OK && e.count > 0) {
+                        oss << ",\"" << key << "\":[";
+                        for (uint32_t j = 0; j < e.count; ++j) {
+                            if (j > 0) oss << ',';
+                            oss << e.data.i32[j];
+                        }
+                        oss << ']';
+                    }
+                };
+                auto emit_i64_array = [&](const char* key, acamera_metadata_tag_t tag) {
+                    if (ACameraMetadata_getConstEntry(meta, tag, &e) == ACAMERA_OK && e.count > 0) {
+                        oss << ",\"" << key << "\":[";
+                        for (uint32_t j = 0; j < e.count; ++j) {
+                            if (j > 0) oss << ',';
+                            oss << e.data.i64[j];
+                        }
+                        oss << ']';
+                    }
+                };
+                auto emit_rational_array = [&](const char* key, acamera_metadata_tag_t tag) {
+                    if (ACameraMetadata_getConstEntry(meta, tag, &e) == ACAMERA_OK && e.count > 0) {
+                        oss << ",\"" << key << "\":[";
+                        for (uint32_t j = 0; j < e.count; ++j) {
+                            if (j > 0) oss << ',';
+                            oss << e.data.r[j].numerator << ',' << e.data.r[j].denominator;
+                        }
+                        oss << ']';
+                    }
+                };
+
+                // Capabilities + strict RAW gating (capability AND all required RAW keys)
+                bool has_raw_cap = false;
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_REQUEST_AVAILABLE_CAPABILITIES, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"capability_ids\":[";
+                    for (uint32_t j = 0; j < e.count; ++j) {
+                        if (j > 0) oss << ',';
+                        oss << static_cast<int>(e.data.u8[j]);
+                        if (e.data.u8[j] == ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_RAW) {
+                            has_raw_cap = true;
+                        }
+                    }
+                    oss << ']';
+                    oss << ",\"capabilities\":[";
+                    bool first_cap = true;
+                    for (uint32_t j = 0; j < e.count; ++j) {
+                        const char* cname = nullptr;
+                        switch (e.data.u8[j]) {
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE: cname = "backward_compatible"; break;
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR: cname = "manual_sensor"; break;
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_MANUAL_POST_PROCESSING: cname = "manual_post_processing"; break;
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_RAW: cname = "raw"; break;
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_READ_SENSOR_SETTINGS: cname = "read_sensor_settings"; break;
+                            case ACAMERA_REQUEST_AVAILABLE_CAPABILITIES_BURST_CAPTURE: cname = "burst_capture"; break;
+                            default: break;
+                        }
+                        if (cname) {
+                            if (!first_cap) oss << ',';
+                            first_cap = false;
+                            oss << '"' << cname << '"';
+                        }
+                    }
+                    oss << ']';
+                }
+
+                ACameraMetadata_const_entry e_cfa{}, e_wl{}, e_bl{}, e_ri1{}, e_ct1{}, e_cal1{}, e_fm1{}, e_np{};
+                const bool has_raw_keys = has_raw_cap &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_COLOR_FILTER_ARRANGEMENT, &e_cfa) == ACAMERA_OK && e_cfa.count > 0 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_WHITE_LEVEL, &e_wl) == ACAMERA_OK && e_wl.count > 0 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_BLACK_LEVEL_PATTERN, &e_bl) == ACAMERA_OK && e_bl.count >= 4 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_REFERENCE_ILLUMINANT1, &e_ri1) == ACAMERA_OK && e_ri1.count > 0 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_COLOR_TRANSFORM1, &e_ct1) == ACAMERA_OK && e_ct1.count >= 9 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_CALIBRATION_TRANSFORM1, &e_cal1) == ACAMERA_OK && e_cal1.count >= 9 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_FORWARD_MATRIX1, &e_fm1) == ACAMERA_OK && e_fm1.count >= 9 &&
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_NOISE_PROFILE, &e_np) == ACAMERA_OK && e_np.count >= 2;
+
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"minimum_focus_distance\":" << e.data.f[0];
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_JPEG_MAX_SIZE, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"jpeg_max_size\":" << e.data.i32[0];
+                }
+
+                emit_u8_array("ae_available_modes", ACAMERA_CONTROL_AE_AVAILABLE_MODES);
+                emit_u8_array("ae_available_antibanding_modes", ACAMERA_CONTROL_AE_AVAILABLE_ANTIBANDING_MODES);
+                emit_i32_array("ae_compensation_range", ACAMERA_CONTROL_AE_COMPENSATION_RANGE);
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_CONTROL_AE_COMPENSATION_STEP, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"ae_compensation_step\":[" << e.data.r[0].numerator << ',' << e.data.r[0].denominator << ']';
+                }
+                emit_u8_array("af_available_modes", ACAMERA_CONTROL_AF_AVAILABLE_MODES);
+                emit_u8_array("awb_available_modes", ACAMERA_CONTROL_AWB_AVAILABLE_MODES);
+                emit_u8_array("available_effects", ACAMERA_CONTROL_AVAILABLE_EFFECTS);
+                emit_u8_array("available_scene_modes", ACAMERA_CONTROL_AVAILABLE_SCENE_MODES);
+                emit_i32_array("max_regions", ACAMERA_CONTROL_MAX_REGIONS);
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"max_digital_zoom\":" << e.data.f[0];
+                }
+                emit_i32_array("sensitivity_range", ACAMERA_SENSOR_INFO_SENSITIVITY_RANGE);
+                emit_i64_array("exposure_time_range", ACAMERA_SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_MAX_FRAME_DURATION, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"max_frame_duration_ns\":" << e.data.i64[0];
+                }
+                if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_INFO_TIMESTAMP_SOURCE, &e) == ACAMERA_OK && e.count > 0) {
+                    oss << ",\"timestamp_source\":" << static_cast<int>(e.data.u8[0]);
+                }
+
+                // Helper lookup for min frame duration & stall duration
+                ACameraMetadata_const_entry e_min_dur{}, e_stall_dur{};
+                const bool have_min_dur =
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, &e_min_dur) == ACAMERA_OK && e_min_dur.count >= 4;
+                const bool have_stall_dur =
+                    ACameraMetadata_getConstEntry(meta, ACAMERA_SCALER_AVAILABLE_STALL_DURATIONS, &e_stall_dur) == ACAMERA_OK && e_stall_dur.count >= 4;
+                auto lookup_dur = [](const ACameraMetadata_const_entry& ent, bool ok, int32_t fmt, int32_t w, int32_t h) -> int64_t {
+                    if (!ok) return 0;
+                    for (uint32_t k = 0; k + 3 < ent.count; k += 4) {
+                        if (static_cast<int32_t>(ent.data.i64[k]) == fmt &&
+                            static_cast<int32_t>(ent.data.i64[k + 1]) == w &&
+                            static_cast<int32_t>(ent.data.i64[k + 2]) == h) {
+                            return ent.data.i64[k + 3];
+                        }
+                    }
+                    return 0;
+                };
+
                 if (ACameraMetadata_getConstEntry(meta, ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS, &e) == ACAMERA_OK && e.count >= 4) {
                     oss << ",\"streams\":[";
                     bool first = true;
@@ -447,6 +649,7 @@ struct CameraBridge {
                         const int32_t h = e.data.i32[j + 2];
                         const int32_t is_input = e.data.i32[j + 3];
                         if (is_input != ACAMERA_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_OUTPUT) continue;
+                        if (fmt == AIMAGE_FORMAT_RAW16 && !has_raw_keys) continue;
                         if (fmt != AIMAGE_FORMAT_RAW16 &&
                             fmt != AIMAGE_FORMAT_YUV_420_888 &&
                             fmt != AIMAGE_FORMAT_JPEG) {
@@ -456,9 +659,37 @@ struct CameraBridge {
                         first = false;
                         oss << "{\"format\":\"" << format_to_name(fmt)
                             << "\",\"width\":" << w
-                            << ",\"height\":" << h << '}';
+                            << ",\"height\":" << h
+                            << ",\"min_frame_duration_ns\":" << lookup_dur(e_min_dur, have_min_dur, fmt, w, h)
+                            << ",\"stall_duration_ns\":" << lookup_dur(e_stall_dur, have_stall_dur, fmt, w, h)
+                            << '}';
                     }
                     oss << ']';
+                }
+
+                if (has_raw_keys) {
+                    oss << ",\"raw\":{"
+                        << "\"color_filter_arrangement\":" << static_cast<int>(e_cfa.data.u8[0])
+                        << ",\"white_level\":" << e_wl.data.i32[0]
+                        << ",\"black_level_pattern\":["
+                        << e_bl.data.i32[0] << ',' << e_bl.data.i32[1] << ','
+                        << e_bl.data.i32[2] << ',' << e_bl.data.i32[3] << ']'
+                        << ",\"reference_illuminant1\":" << static_cast<int>(e_ri1.data.u8[0]);
+                    if (ACameraMetadata_getConstEntry(meta, ACAMERA_SENSOR_REFERENCE_ILLUMINANT2, &e) == ACAMERA_OK && e.count > 0) {
+                        oss << ",\"reference_illuminant2\":" << static_cast<int>(e.data.u8[0]);
+                    }
+                    emit_rational_array("color_transform1", ACAMERA_SENSOR_COLOR_TRANSFORM1);
+                    emit_rational_array("color_transform2", ACAMERA_SENSOR_COLOR_TRANSFORM2);
+                    emit_rational_array("calibration_transform1", ACAMERA_SENSOR_CALIBRATION_TRANSFORM1);
+                    emit_rational_array("calibration_transform2", ACAMERA_SENSOR_CALIBRATION_TRANSFORM2);
+                    emit_rational_array("forward_matrix1", ACAMERA_SENSOR_FORWARD_MATRIX1);
+                    emit_rational_array("forward_matrix2", ACAMERA_SENSOR_FORWARD_MATRIX2);
+                    oss << ",\"noise_profile\":[";
+                    for (uint32_t j = 0; j < e_np.count; ++j) {
+                        if (j > 0) oss << ',';
+                        oss << e_np.data.d[j];
+                    }
+                    oss << "]}";
                 }
                 ACameraMetadata_free(meta);
             }
@@ -570,6 +801,30 @@ struct CameraBridge {
         AImage_delete(img);
 
         std::lock_guard<std::mutex> lk(self->mu);
+        if (self->repeating_active && !self->capture_waiting) {
+            if (!copy_err.empty()) {
+                if (mfd >= 0) ::close(mfd);
+                return;
+            }
+            self->latest_frame.reset();
+            self->latest_frame.ready = true;
+            self->latest_frame.memfd = mfd;
+            self->latest_frame.total_bytes = total;
+            self->latest_frame.width = w;
+            self->latest_frame.height = h;
+            self->latest_frame.format = fmt;
+            self->latest_frame.timestamp_ns = ts;
+            self->latest_frame.exposure_time_ns = self->last_exposure_ns;
+            self->latest_frame.sensitivity = self->last_sensitivity;
+            self->latest_frame.ae_state = self->last_ae_state;
+            self->latest_frame.af_state = self->last_af_state;
+            self->latest_frame.flash_state = self->last_flash_state;
+            self->latest_frame.focus_distance = self->last_focus_distance;
+            self->latest_frame.frame_number = ++self->frame_counter;
+            self->latest_frame.planes = std::move(planes);
+            self->cv.notify_all();
+            return;
+        }
         if (!self->capture_waiting) {
             if (mfd >= 0) ::close(mfd);
             return;
@@ -589,6 +844,7 @@ struct CameraBridge {
             self->pending_frame.height = h;
             self->pending_frame.format = fmt;
             self->pending_frame.timestamp_ns = ts;
+            self->pending_frame.frame_number = ++self->frame_counter;
             self->pending_frame.planes = std::move(planes);
         }
         self->cv.notify_all();
@@ -599,6 +855,10 @@ struct CameraBridge {
         auto* self = static_cast<CameraBridge*>(ctx);
         int64_t exposure_ns = 0;
         int32_t iso = 0;
+        int32_t ae_state = -1;
+        int32_t af_state = -1;
+        int32_t flash_state = -1;
+        float focus_dist = -1.0f;
         if (result) {
             ACameraMetadata_const_entry e{};
             if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_EXPOSURE_TIME, &e) == ACAMERA_OK && e.count > 0) {
@@ -607,10 +867,32 @@ struct CameraBridge {
             if (ACameraMetadata_getConstEntry(result, ACAMERA_SENSOR_SENSITIVITY, &e) == ACAMERA_OK && e.count > 0) {
                 iso = e.data.i32[0];
             }
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_CONTROL_AE_STATE, &e) == ACAMERA_OK && e.count > 0) {
+                ae_state = static_cast<int32_t>(e.data.u8[0]);
+            }
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_CONTROL_AF_STATE, &e) == ACAMERA_OK && e.count > 0) {
+                af_state = static_cast<int32_t>(e.data.u8[0]);
+            }
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_FLASH_STATE, &e) == ACAMERA_OK && e.count > 0) {
+                flash_state = static_cast<int32_t>(e.data.u8[0]);
+            }
+            if (ACameraMetadata_getConstEntry(result, ACAMERA_LENS_FOCUS_DISTANCE, &e) == ACAMERA_OK && e.count > 0) {
+                focus_dist = e.data.f[0];
+            }
         }
         std::lock_guard<std::mutex> lk(self->mu);
+        self->last_exposure_ns = exposure_ns;
+        self->last_sensitivity = iso;
+        self->last_ae_state = ae_state;
+        self->last_af_state = af_state;
+        self->last_flash_state = flash_state;
+        self->last_focus_distance = focus_dist;
         self->pending_frame.exposure_time_ns = exposure_ns;
         self->pending_frame.sensitivity = iso;
+        self->pending_frame.ae_state = ae_state;
+        self->pending_frame.af_state = af_state;
+        self->pending_frame.flash_state = flash_state;
+        self->pending_frame.focus_distance = focus_dist;
         self->metadata_ready = true;
         self->cv.notify_all();
     }
@@ -787,6 +1069,32 @@ struct CameraBridge {
             ACaptureRequest_setEntry_i32(req, ACAMERA_SENSOR_SENSITIVITY, 1, &iso);
         }
 
+        int64_t ae_mode = -1;
+        if (json_get_int64(req_json, "ae_mode", ae_mode) && ae_mode >= 0) {
+            const uint8_t m = static_cast<uint8_t>(ae_mode);
+            ACaptureRequest_setEntry_u8(req, ACAMERA_CONTROL_AE_MODE, 1, &m);
+        }
+
+        int64_t af_mode = -1;
+        if (json_get_int64(req_json, "af_mode", af_mode) && af_mode >= 0) {
+            const uint8_t m = static_cast<uint8_t>(af_mode);
+            ACaptureRequest_setEntry_u8(req, ACAMERA_CONTROL_AF_MODE, 1, &m);
+        }
+
+        double focus_distance = -1.0;
+        if (json_get_double(req_json, "focus_distance", focus_distance) && focus_distance >= 0.0) {
+            const uint8_t af_off = ACAMERA_CONTROL_AF_MODE_OFF;
+            const float fd = static_cast<float>(focus_distance);
+            ACaptureRequest_setEntry_u8(req, ACAMERA_CONTROL_AF_MODE, 1, &af_off);
+            ACaptureRequest_setEntry_float(req, ACAMERA_LENS_FOCUS_DISTANCE, 1, &fd);
+        }
+
+        int64_t flash_mode = -1;
+        if (json_get_int64(req_json, "flash_mode", flash_mode) && flash_mode >= 0) {
+            const uint8_t m = static_cast<uint8_t>(flash_mode);
+            ACaptureRequest_setEntry_u8(req, ACAMERA_FLASH_MODE, 1, &m);
+        }
+
         int64_t jpeg_quality = 0;
         if (cfg_format == AIMAGE_FORMAT_JPEG &&
             json_get_int64(req_json, "jpeg_quality", jpeg_quality) &&
@@ -795,17 +1103,72 @@ struct CameraBridge {
             ACaptureRequest_setEntry_u8(req, ACAMERA_JPEG_QUALITY, 1, &q);
         }
 
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            pending_frame.reset();
-            metadata_ready = false;
-            capture_waiting = true;
+        bool want_repeating = (cfg_format == AIMAGE_FORMAT_YUV_420_888 && tmpl == TEMPLATE_PREVIEW);
+        bool explicit_rep = false;
+        if (json_get_bool(req_json, "repeating", explicit_rep)) {
+            want_repeating = explicit_rep;
         }
 
         ACameraCaptureSession_captureCallbacks cap_cbs{};
         cap_cbs.context = this;
         cap_cbs.onCaptureCompleted = on_capture_completed;
         cap_cbs.onCaptureFailed = on_capture_failed;
+
+        if (want_repeating) {
+            bool need_restart = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                need_restart = !repeating_active || last_repeating_key != req_json;
+            }
+            if (need_restart) {
+                stop_repeating();
+                int seq_id = 0;
+                const camera_status_t rst = ACameraCaptureSession_setRepeatingRequest(
+                    session, &cap_cbs, 1, &req, &seq_id);
+                if (rst != ACAMERA_OK) {
+                    ACaptureRequest_removeTarget(req, target);
+                    ACameraOutputTarget_free(target);
+                    ACaptureRequest_free(req);
+                    out_err = "ACameraCaptureSession_setRepeatingRequest failed: " + std::to_string(static_cast<int>(rst));
+                    return -EIO;
+                }
+                std::lock_guard<std::mutex> lk(mu);
+                repeating_req = req;
+                repeating_target = target;
+                repeating_active = true;
+                last_repeating_key = req_json;
+            } else {
+                ACaptureRequest_removeTarget(req, target);
+                ACameraOutputTarget_free(target);
+                ACaptureRequest_free(req);
+            }
+
+            std::unique_lock<std::mutex> lk(mu);
+            const bool ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
+                return latest_frame.ready || device_disconnected || device_error != 0;
+            });
+            if (device_disconnected || device_error != 0) {
+                out_err = "camera device disconnected or errored during repeating preview";
+                latest_frame.reset();
+                return -ENODEV;
+            }
+            if (!ok || !latest_frame.ready) {
+                out_err = "repeating preview timed out waiting for frame";
+                return -ETIMEDOUT;
+            }
+            out_frame = std::move(latest_frame);
+            latest_frame.memfd = -1;
+            latest_frame.reset();
+            return 0;
+        }
+
+        // One-shot capture (still/JPEG/RAW or explicit non-repeating)
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pending_frame.reset();
+            metadata_ready = false;
+            capture_waiting = true;
+        }
 
         int seq_id = 0;
         const camera_status_t cst = ACameraCaptureSession_capture(session, &cap_cbs, 1, &req, &seq_id);
@@ -860,6 +1223,11 @@ std::string frame_metadata_json(const CapturedFrame& f) {
         << ",\"timestamp_ns\":" << f.timestamp_ns
         << ",\"exposure_time_ns\":" << f.exposure_time_ns
         << ",\"sensitivity\":" << f.sensitivity
+        << ",\"ae_state\":" << f.ae_state
+        << ",\"af_state\":" << f.af_state
+        << ",\"flash_state\":" << f.flash_state
+        << ",\"focus_distance\":" << f.focus_distance
+        << ",\"frame_number\":" << f.frame_number
         << ",\"total_bytes\":" << f.total_bytes
         << ",\"planes\":[";
     for (size_t i = 0; i < f.planes.size(); ++i) {
