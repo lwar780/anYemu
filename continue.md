@@ -245,3 +245,14 @@ Remaining after boot:
   `JNI_ERR returned from JNI_OnLoad in libnetworkstackutilsjni.so` → system_server "Lost network stack" crash
   loop at setup (ConnectivityModuleConnector). Needs investigation.
 - vold FsHandlerThread may still loop if the sec-fs netlink setsockopt/bind path fails (verify after next boot).
+
+## OneUI Bring-Up Additions (2026-12-24)
+
+Current OneUI `disable_packages` additions (see also `docs/bringup-rigor.md`):
+- `com.google.android.gms`: GMS crashes `'No apex package name found'` from flattened APEX.
+- `com.android.bluetooth`: Crashed `'Could not open Gatt server'` after timerfd fix.
+- `com.samsung.android.svcagent`: `StringIndexOutOfBoundsException`.
+
+Display-resolution note:
+- OneUI must **not** use `wm size` override; native `1200x2670` works.
+- Seed resolution in the `vm_instances` DB to `NATIVE` or `HIGH` because `568x1280` `BALANCED` triggers the broken override path.
