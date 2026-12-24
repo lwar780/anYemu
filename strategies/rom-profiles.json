@@ -328,7 +328,8 @@
       "init_props": [
         "ro.apex.updatable=false",
         "dalvik.vm.heapsize=512m",
-        "ro.casefolding.adjusted=1"
+        "ro.casefolding.adjusted=1",
+        "is_expressive_design_enabled=0"
       ],
       "init_disable_services": [
         "vendor.atfwd",

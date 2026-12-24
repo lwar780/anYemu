@@ -426,6 +426,12 @@ static int open_dial_ipc_socket(void)
         char *end = NULL;
         long fd = strtol(init_fd_str, &end, 10);
         if (end && *end == '\0' && fd >= 0 && fd <= 1024) {
+            /* init creates and binds the socket; listening is up to us. Without
+             * it every poll() returns POLLHUP at once and no client connects. */
+            if (listen((int)fd, 8) != 0) {
+                fprintf(stderr, "vine_host_bridge: listen(vine_dial): %s\n", strerror(errno));
+                return -1;
+            }
             return (int)fd;
         }
     }
@@ -559,7 +565,7 @@ static uint64_t monotonic_ms(void)
 }
 
 /* -------------------------------------------------------------------------
- * Sensors state mirror (host sensors.json -> persist.vine.sensors.* + dump)
+ * Sensors state mirror (host sensors.json -> vine.sensors.* + dump)
  * ------------------------------------------------------------------------- */
 
 struct vine_sensor_sample {
@@ -700,11 +706,11 @@ static void apply_sensors(const char *j, int print_only)
     snprintf(count_buf, sizeof count_buf, "%d", present_count);
     const char *avail_str = available ? "1" : "0";
     if (print_only) {
-        printf("persist.vine.sensors.available=%s\n", avail_str);
-        printf("persist.vine.sensors.count=%s\n", count_buf);
+        printf("vine.sensors.available=%s\n", avail_str);
+        printf("vine.sensors.count=%s\n", count_buf);
     } else {
-        set_prop("persist.vine.sensors.available", avail_str);
-        set_prop("persist.vine.sensors.count", count_buf);
+        set_prop("vine.sensors.available", avail_str);
+        set_prop("vine.sensors.count", count_buf);
     }
 }
 
@@ -781,12 +787,12 @@ static void apply_location(const char *j, int print_only, struct vine_location_f
     if (out_loc) *out_loc = loc;
 
     const char *fix_str = loc.has_fix ? "1" : "0";
-    if (print_only) printf("persist.vine.location.has_fix=%s\n", fix_str);
-    else set_prop("persist.vine.location.has_fix", fix_str);
+    if (print_only) printf("vine.location.has_fix=%s\n", fix_str);
+    else set_prop("vine.location.has_fix", fix_str);
 
     if (loc.provider[0]) {
-        if (print_only) printf("persist.vine.location.provider=%s\n", loc.provider);
-        else set_prop("persist.vine.location.provider", loc.provider);
+        if (print_only) printf("vine.location.provider=%s\n", loc.provider);
+        else set_prop("vine.location.provider", loc.provider);
     }
     if (!loc.has_fix) return;
 
@@ -798,17 +804,17 @@ static void apply_location(const char *j, int print_only, struct vine_location_f
     snprintf(tms, sizeof tms, "%lld", (long long)loc.time_ms);
 
     if (print_only) {
-        printf("persist.vine.location.lat=%s\n", lat);
-        printf("persist.vine.location.lon=%s\n", lon);
-        printf("persist.vine.location.alt=%s\n", alt);
-        printf("persist.vine.location.acc=%s\n", acc);
-        printf("persist.vine.location.time_ms=%s\n", tms);
+        printf("vine.location.lat=%s\n", lat);
+        printf("vine.location.lon=%s\n", lon);
+        printf("vine.location.alt=%s\n", alt);
+        printf("vine.location.acc=%s\n", acc);
+        printf("vine.location.time_ms=%s\n", tms);
     } else {
-        set_prop("persist.vine.location.lat", lat);
-        set_prop("persist.vine.location.lon", lon);
-        set_prop("persist.vine.location.alt", alt);
-        set_prop("persist.vine.location.acc", acc);
-        set_prop("persist.vine.location.time_ms", tms);
+        set_prop("vine.location.lat", lat);
+        set_prop("vine.location.lon", lon);
+        set_prop("vine.location.alt", alt);
+        set_prop("vine.location.acc", acc);
+        set_prop("vine.location.time_ms", tms);
     }
 }
 
@@ -1036,7 +1042,16 @@ int main(int argc, char **argv)
                         handle_dial_ipc_client(cfd, state_dir);
                         close(cfd);
                     }
+                } else if (pr > 0) {
+                    /* POLLHUP/POLLERR/POLLNVAL never clears: polling again would spin. */
+                    fprintf(stderr, "vine_host_bridge: vine_dial socket lost (revents=0x%x)\n",
+                            (unsigned)pfd.revents);
+                    close(dial_sock);
+                    dial_sock = -1;
+                    break;
                 } else if (pr < 0 && errno != EINTR) {
+                    struct timespec ts = {1, 0};
+                    nanosleep(&ts, NULL);
                     break;
                 }
             }

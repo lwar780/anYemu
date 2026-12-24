@@ -656,6 +656,17 @@ void Instance::poll() {
                 for (const auto& pkg : profile.disable_packages) {
                     if (!pkg.empty()) exec_detached({"pm", "disable-user", pkg});
                 }
+                // OneUI's PackageManager skips system apps outside its allow list
+                // ("Package is not in allowed list"), so install the bundled browser
+                // as a user app. Once only: an uninstall by the user must stick.
+                exec_detached({"sh", "-c",
+                    "m=/data/misc/vine_browser_installed; [ -e $m ] && exit 0; "
+                    "pm path de.baumann.browser >/dev/null 2>&1 && exit 0; "
+                    "for a in /product/app /system/app; do "
+                    "[ -f $a/FossBrowser/FossBrowser.apk ] || continue; "
+                    "cp $a/FossBrowser/FossBrowser.apk /data/local/tmp/vine_browser.apk && "
+                    "pm install -r /data/local/tmp/vine_browser.apk && : > $m; "
+                    "rm -f /data/local/tmp/vine_browser.apk; break; done"});
                 if (profile.sync_timezone) {
 #ifdef __ANDROID__
                     char host_tz[PROP_VALUE_MAX] = {};
