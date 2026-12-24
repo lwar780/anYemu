@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   apk:
-    name: Debug APK (arm64-v8a)
+    name: Release APK (arm64-v8a)
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -149,11 +149,42 @@ jobs:
       - name: Fetch guest browser (FOSS Browser, F-Droid)
         run: bash scripts/rootless/fetch-browser.sh --lib-so
 
-      - name: Build debug APK
+      - name: Configure release signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+            cat > keystore.properties <<PROPS
+          storeFile=${GITHUB_WORKSPACE}/release.keystore
+          storePassword=${RELEASE_KEYSTORE_PASSWORD}
+          keyAlias=${RELEASE_KEY_ALIAS}
+          keyPassword=${RELEASE_KEY_PASSWORD}
+          PROPS
+            echo "Using release signing keystore from repository secrets."
+          else
+            echo "::notice::RELEASE_KEYSTORE_BASE64 secret not set; falling back to ci/test-debug.keystore for release signing."
+            cat > keystore.properties <<PROPS
+          storeFile=${GITHUB_WORKSPACE}/ci/test-debug.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          PROPS
+          fi
+
+      - name: Build release APK
         run: |
           set -o pipefail
           export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
-          ./gradlew :app:assembleDebug --no-daemon --stacktrace --build-cache --max-workers="$(nproc)" 2>&1 | tee build.log
+          ./gradlew :app:assembleRelease --no-daemon --stacktrace --build-cache --max-workers="$(nproc)" 2>&1 | tee build.log
+
+      - name: Clean up signing material
+        if: always()
+        run: rm -f "$GITHUB_WORKSPACE/release.keystore" keystore.properties
 
       - name: Report build errors
         if: failure()
@@ -178,18 +209,30 @@ jobs:
         run: |
           gh release create "fail-${GITHUB_RUN_NUMBER}" build.log             --repo "${{ github.repository }}"             --prerelease             --title "CI failure ${GITHUB_RUN_NUMBER}"             --notes "Build failure log for ${GITHUB_SHA}" || true
 
-      - name: Verify APK exists
+      - name: Verify release APK and enforce size budget
         run: |
+          set -e
           find app/build/outputs/apk -type f -name '*.apk' -ls
-          APK=$(find app/build/outputs/apk/debug -type f -name '*.apk' | head -1)
+          APK=$(find app/build/outputs/apk/release -type f -name '*.apk' | head -1)
           test -n "$APK"
-          cp "$APK" Wayondroid-debug-arm64.apk
-          { sha256sum ci/test-debug.keystore; keytool -printcert -jarfile Wayondroid-debug-arm64.apk || true; } > signing.txt
+          cp "$APK" Wayondroid-release-arm64.apk
+          SIZE_BYTES=$(stat -c%s Wayondroid-release-arm64.apk)
+          MAX_BYTES=$((20 * 1024 * 1024))
+          SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE_BYTES} / 1048576 }")
+          SHA256=$(sha256sum Wayondroid-release-arm64.apk | awk '{print $1}')
+          echo "Release APK: Wayondroid-release-arm64.apk"
+          echo "Size: ${SIZE_MB} MB (${SIZE_BYTES} bytes, limit: ${MAX_BYTES} bytes / 20 MB)"
+          echo "SHA-256: ${SHA256}"
+          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "::error::Release APK exceeds 20 MB limit (${SIZE_MB} MB > 20.00 MB)"
+            exit 1
+          fi
+          { echo "size_bytes=${SIZE_BYTES}"; echo "sha256=${SHA256}"; keytool -printcert -jarfile Wayondroid-release-arm64.apk || true; } > signing.txt
 
       - uses: actions/upload-artifact@v7
         with:
-          name: Wayondroid-debug-arm64
-          path: Wayondroid-debug-arm64.apk
+          name: Wayondroid-release-arm64
+          path: Wayondroid-release-arm64.apk
           if-no-files-found: error
 
       - name: Publish build release
@@ -197,4 +240,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Wayondroid-debug-arm64.apk             --repo "${{ github.repository }}"             --prerelease             --title "anYemu build ${GITHUB_RUN_NUMBER}"             --notes "Automated debug APK (arm64-v8a) from workflow run ${GITHUB_RUN_ID} at ${GITHUB_SHA}."
+          gh release create "$TAG" Wayondroid-release-arm64.apk \
+            --repo "${{ github.repository }}" \
+            --prerelease \
+            --title "anYemu build ${GITHUB_RUN_NUMBER}" \
+            --notes "Automated release APK (arm64-v8a) from workflow run ${GITHUB_RUN_ID} at ${GITHUB_SHA}."

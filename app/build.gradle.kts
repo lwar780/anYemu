@@ -37,7 +37,8 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Xiaomi 15 / universal arm64 phone build (Wayondroid guest is 64-bit only)
+            // Xiaomi 15 / universal arm64 phone build (Wayondroid guest is 64-bit only).
+            // Also filters native libraries pulled in from AAR dependencies at merge time.
             abiFilters += listOf("arm64-v8a")
         }
 
@@ -76,6 +77,7 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            isDebuggable = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -90,6 +92,12 @@ android {
             versionNameSuffix = "-debug"
             isDebuggable = true
         }
+    }
+
+    androidResources {
+        // Only English resources exist in app/src/main/res; strip unused locales from AARs.
+        // (AGP 9 equivalent of defaultConfig.resourceConfigurations += listOf("en").)
+        localeFilters += listOf("en")
     }
 
     compileOptions {
@@ -124,11 +132,14 @@ android {
 
     packaging {
         jniLibs {
-            // libvine_helper.so is an executable that su starts, so it has to be extracted to disk instead of mapped from the APK
+            // libvine_helper.so (plus libtawcroot.so, libbinderd.so, libvine_browser.so) must be
+            // extracted to disk so su/runtime can execute them instead of mapping from the APK.
             useLegacyPackaging = true
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+            excludes += "/META-INF/DEPENDENCIES"
+            excludes += "DebugProbesKt.bin"
         }
     }
 }
@@ -159,7 +170,6 @@ dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.ui.graphics)
-    implementation(libs.compose.ui.tooling.preview)
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
 
@@ -196,6 +206,7 @@ dependencies {
     androidTestImplementation(libs.compose.ui.test.junit4)
 
     debugImplementation(libs.compose.ui.tooling)
+    debugImplementation(libs.compose.ui.tooling.preview)
     debugImplementation(libs.compose.ui.test.manifest)
 }
 
