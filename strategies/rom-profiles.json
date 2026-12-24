@@ -388,7 +388,7 @@
         "com.qualcomm.qti.telephonyservice",
         "com.android.phone"
       ],
-      "notes": "vivo OriginOS 16 (V2505A AxisGSI) profile: strip unsatisfiable casefolding/apexd/keystore/odsign/bpf/kcmdline/memtag/kcmdlinemodprobe init waits and set casefolding/apex/heapsize props. Unverified on device (no OriginOS image/device available yet).",
+      "notes": "vivo OriginOS 16 (V2505A / PD2505 AxisGSI) profile: strip unsatisfiable casefolding/apexd/keystore/odsign/bpf/kcmdline/memtag/kcmdlinemodprobe init waits and set casefolding/apex/heapsize props. Match verified on device against OneUI, NothingOS, ColorOS, and OriginOS build.prop files (instance 22222222-3333-4444-8555-666666666666).",
       "init_strip_waits": [
         "ro.casefolding.adjusted",
         "apexd.status",

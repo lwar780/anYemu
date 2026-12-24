@@ -8,8 +8,7 @@
     "any": [
       { "prop": "ro.vivo.os.build.display.id", "contains": "OriginOS 6" },
       { "prop": "ro.vivo.product.release.name", "equals": "PD2505" },
-      { "prop": "ro.build.version.incremental", "contains": "compiler260720222102" },
-      { "prop": "ro.build.display.id", "contains": "Ported.by.AxisGSI" }
+      { "prop": "ro.build.version.incremental", "contains": "compiler260720222102" }
     ]
   },
   "patches": [
