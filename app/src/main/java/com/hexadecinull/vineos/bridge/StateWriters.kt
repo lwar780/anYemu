@@ -92,6 +92,36 @@ object StateWriters {
     }
 
     /**
+     * Lists all `*.req` regular files in [runDir] (ignoring hidden temp/processing dotfiles),
+     * sorted deterministically by file name.
+     */
+    fun listRequestFiles(runDir: File): List<File> {
+        if (!runDir.isDirectory) return emptyList()
+        val children = runDir.listFiles() ?: return emptyList()
+        return children
+            .asSequence()
+            .filter { it.isFile && !it.name.startsWith('.') && it.name.endsWith(".req") }
+            .sortedBy { it.name }
+            .toList()
+    }
+
+    /**
+     * Atomically claims and consumes all `*.req` files currently present in [runDir].
+     *
+     * Returns `(fileName, trimmedPayload)` pairs in deterministic sorted name order.
+     */
+    fun consumeAllRequestFiles(runDir: File): List<Pair<String, String>> {
+        val files = listRequestFiles(runDir)
+        if (files.isEmpty()) return emptyList()
+        return buildList {
+            for (file in files) {
+                val payload = consumeRequestFile(file) ?: continue
+                add(file.name to payload)
+            }
+        }
+    }
+
+    /**
      * Writes a power_supply directory's individual sysfs attribute files plus a `uevent` file
      * formatted with `POWER_SUPPLY_*` keys for Android healthd.
      */
