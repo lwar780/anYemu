@@ -343,7 +343,9 @@ def main():
             ipc = f.read()
         check(ipc.startswith(b"\0\0\0\3\0\x0cipAssignment\0\x06STATIC\0\x0blinkAddress\0\x0910.0.2.15\0\0\0\x18") and
               ipc.endswith(b"\0\x02id\0\x04eth0\0\x03eos"), "ethernet ipconfig: " + repr(ipc))
-    check(os.readlink(os.path.join(R, "dev/binder")) == "binderfs/binder", "binder symlink")
+    check(all(os.readlink(os.path.join(R, "dev/" + b)) == "/vendor/zygote_whitelist/" + b and
+              os.path.isfile(os.path.join(R, "vendor/zygote_whitelist/" + b))
+              for b in ("binder", "hwbinder", "vndbinder")), "binder symlink")
     check(os.readlink(os.path.join(R, "apex/com.android.art")) == "/system/apex/com.android.art", "apex symlink")
     check(os.path.isdir(os.path.join(R, "dev/input")) and os.path.isfile(os.path.join(R, "dev/kmsg")), "dev dirs")
     check(os.path.getsize(os.path.join(W, "tawcroot/owners")) > 0, "ownership table")

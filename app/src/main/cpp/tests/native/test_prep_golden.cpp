@@ -212,6 +212,106 @@ bool test_props_64bit_only() {
     return local_failures == 0;
 }
 
+bool test_provide_samsung_audio_effects_config(const std::string& tmp) {
+    int local_failures = 0;
+    std::string err;
+    const std::string src_xml =
+        "<audio_effects_conf version=\"2.0\">\n"
+        "  <libraries>\n"
+        "    <library name=\"bundle\" path=\"libbundlewrapper.so\"/>\n"
+        "  </libraries>\n"
+        "</audio_effects_conf>\n";
+
+    // Non-Samsung ROM without libeffectsconfig.so: does nothing.
+    {
+        const std::string R = tmp + "/sec_missing_lib";
+        CHECK(mkdir_p(R + "/vendor/etc"));
+        CHECK(write_bytes(R + "/vendor/etc/audio_effects.xml", src_xml));
+        CHECK(vine::rootless::provide_samsung_audio_effects_config(R, &err));
+        CHECK(access((R + "/vendor/etc/audio_effects_sec.xml").c_str(), F_OK) != 0);
+    }
+
+    // Non-Samsung ROM whose libeffectsconfig.so does not name audio_effects_sec.xml: does nothing.
+    {
+        const std::string R = tmp + "/sec_other_rom";
+        CHECK(mkdir_p(R + "/system/lib64"));
+        CHECK(mkdir_p(R + "/vendor/etc"));
+        CHECK(write_bytes(R + "/system/lib64/libeffectsconfig.so", "audio_effects.xml"));
+        CHECK(write_bytes(R + "/vendor/etc/audio_effects.xml", src_xml));
+        CHECK(vine::rootless::provide_samsung_audio_effects_config(R, &err));
+        CHECK(access((R + "/vendor/etc/audio_effects_sec.xml").c_str(), F_OK) != 0);
+    }
+
+    // Samsung ROM with no audio_effects_sec.xml: creates /vendor/etc/audio_effects_sec.xml.
+    {
+        const std::string R = tmp + "/sec_create";
+        CHECK(mkdir_p(R + "/system/lib64"));
+        CHECK(mkdir_p(R + "/vendor/etc"));
+        CHECK(write_bytes(R + "/system/lib64/libeffectsconfig.so", "audio_effects_sec.xml"));
+        CHECK(write_bytes(R + "/vendor/etc/audio_effects.xml", src_xml));
+        CHECK(vine::rootless::provide_samsung_audio_effects_config(R, &err));
+        CHECK(read_bytes(R + "/vendor/etc/audio_effects_sec.xml") == src_xml);
+    }
+
+    // Samsung ROM where audio_effects_sec.xml already exists in /odm/etc: does not create a copy.
+    {
+        const std::string R = tmp + "/sec_existing_odm";
+        CHECK(mkdir_p(R + "/system/lib64"));
+        CHECK(mkdir_p(R + "/vendor/etc"));
+        CHECK(mkdir_p(R + "/odm/etc"));
+        CHECK(write_bytes(R + "/system/lib64/libeffectsconfig.so", "audio_effects_sec.xml"));
+        CHECK(write_bytes(R + "/vendor/etc/audio_effects.xml", src_xml));
+        CHECK(write_bytes(R + "/odm/etc/audio_effects_sec.xml", "<existing/>\n"));
+        CHECK(vine::rootless::provide_samsung_audio_effects_config(R, &err));
+        CHECK(read_bytes(R + "/odm/etc/audio_effects_sec.xml") == "<existing/>\n");
+        CHECK(access((R + "/vendor/etc/audio_effects_sec.xml").c_str(), F_OK) != 0);
+    }
+
+    return local_failures == 0;
+}
+
+bool test_sanitize_audio_effects_config(const std::string& tmp) {
+    int local_failures = 0;
+    std::string err;
+    const std::string R = tmp + "/sanitize_effects";
+    CHECK(mkdir_p(R + "/vendor/etc"));
+    CHECK(mkdir_p(R + "/vendor/lib64/soundfx"));
+    CHECK(mkdir_p(R + "/system/lib64/soundfx"));
+    CHECK(write_bytes(R + "/vendor/lib64/soundfx/libpresent_vendor.so", "so"));
+    CHECK(write_bytes(R + "/system/lib64/soundfx/libpresent_sys.so", "so"));
+
+    const std::string xml =
+        "<audio_effects_conf version=\"2.0\">\n"
+        "  <libraries>\n"
+        "    <library name=\"present_vendor\" path=\"libpresent_vendor.so\"/>\n"
+        "    <library name=\"missing_fx\" path=\"libmissing_fx.so\"/>\n"
+        "    <library name=\"present_sys\" path=\"libpresent_sys.so\"/>\n"
+        "  </libraries>\n"
+        "  <effects>\n"
+        "    <effect name=\"bassboost\" library=\"present_vendor\" uuid=\"0000\"/>\n"
+        "  </effects>\n"
+        "</audio_effects_conf>\n";
+    const std::string sec_xml =
+        "<audio_effects_conf version=\"2.0\">\n"
+        "  <libraries>\n"
+        "    <library name=\"present_vendor\" path=\"libpresent_vendor.so\"/>\n"
+        "  </libraries>\n"
+        "</audio_effects_conf>\n";
+
+    CHECK(write_bytes(R + "/vendor/etc/audio_effects.xml", xml));
+    CHECK(write_bytes(R + "/vendor/etc/audio_effects_sec.xml", sec_xml));
+    CHECK(vine::rootless::sanitize_audio_effects_config(R, &err));
+
+    const std::string after = read_bytes(R + "/vendor/etc/audio_effects.xml");
+    CHECK(after.find("libpresent_vendor.so") != std::string::npos);
+    CHECK(after.find("libpresent_sys.so") != std::string::npos);
+    CHECK(after.find("libmissing_fx.so") == std::string::npos);
+    CHECK(after.find("<effect name=\"bassboost\"") != std::string::npos);
+    CHECK(read_bytes(R + "/vendor/etc/audio_effects_sec.xml") == sec_xml);
+
+    return local_failures == 0;
+}
+
 void rm_rf(const std::string& path) {
     const std::string cmd = "rm -rf '" + path + "'";
     (void)std::system(cmd.c_str());
@@ -237,6 +337,9 @@ int main() {
     report("drop_keychords", test_drop_keychords(tmp));
     report("drop_manifest_hal_fqnames", test_drop_manifest_hal_fqnames());
     report("props_64bit_only", test_props_64bit_only());
+    report("provide_samsung_audio_effects_config",
+           test_provide_samsung_audio_effects_config(tmp));
+    report("sanitize_audio_effects_config", test_sanitize_audio_effects_config(tmp));
 
     rm_rf(tmp);
     std::printf("TOTAL failures=%d\n", g_failures);
