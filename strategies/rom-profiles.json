@@ -257,7 +257,7 @@
       "display": {
         "logical_size": "1080x2340",
         "logical_density": 480,
-        "override_below_width": 720,
+        "override_below_width": 0,
         "refresh_hz": 0
       },
       "waits": {

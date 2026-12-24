@@ -666,6 +666,11 @@ void Instance::poll() {
                     exec_detached({"wm", "size", std::to_string(profile.logical_width) + "x" +
                                                std::to_string(profile.logical_height)});
                     exec_detached({"wm", "density", std::to_string(profile.logical_density)});
+                } else {
+                    // wm size/density overrides persist in the guest's settings; a
+                    // previous boot's override would otherwise survive a profile change.
+                    exec_detached({"wm", "size", "reset"});
+                    exec_detached({"wm", "density", "reset"});
                 }
             }
         }
