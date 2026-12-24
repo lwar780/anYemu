@@ -30,7 +30,9 @@
 #include <android/log.h>
 
 #include <atomic>
+#include <map>
 #include <cerrno>
+#include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -192,10 +194,14 @@ bool read_byte_array(const AParcel* in, std::vector<uint8_t>& out) {
 }
 
 binder_status_t write_service_error(AParcel* out, int32_t code, const char* msg) {
+    // Wire format expected by binder Status::readFromParcel for EX_SERVICE_SPECIFIC:
+    //   int32 exceptionCode (EX_SERVICE_SPECIFIC)
+    //   String message
+    //   int32 remoteStackTraceHeaderSize (0 = none)
+    //   int32 serviceSpecificErrorCode
     AParcel_writeInt32(out, EX_SERVICE_SPECIFIC);
     AParcel_writeString(out, msg ? msg : "", msg ? static_cast<int32_t>(std::strlen(msg)) : 0);
-    // For EX_SERVICE_SPECIFIC, header is written by AParcel_writeStatusHeader or raw ints
-    // depending on binder version; keep consistent with existing provider convention:
+    AParcel_writeInt32(out, 0);
     return AParcel_writeInt32(out, code);
 }
 
@@ -233,10 +239,21 @@ bool read_camera_metadata_parcel(const AParcel* in, std::vector<uint8_t>& out_bl
 }
 
 int create_fmq_backing_fd(size_t bytes) {
-    char tmpl[] = "/tmp/vine_cam_fmq_XXXXXX";
-    const int fd = ::mkstemp(tmpl);
+    const char* tmpls[] = {
+        "/data/local/tmp/vine_cam_fmq_XXXXXX",
+        "/tmp/vine_cam_fmq_XXXXXX",
+    };
+    int fd = -1;
+    for (const char* t : tmpls) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "%s", t);
+        fd = ::mkstemp(buf);
+        if (fd >= 0) {
+            ::unlink(buf);
+            break;
+        }
+    }
     if (fd < 0) return -1;
-    ::unlink(tmpl);
     if (::ftruncate(fd, static_cast<off_t>(bytes)) != 0) {
         ::close(fd);
         return -1;
@@ -246,7 +263,36 @@ int create_fmq_backing_fd(size_t bytes) {
 
 // Writes a valid android.hardware.common.fmq.MQDescriptor<byte, SynchronizedReadWrite>
 // backed by a real fd (even when fmqSettingsSize/fmqResultSize == 0 for inline metadata).
-binder_status_t write_mq_descriptor(AParcel* out, int fd, int32_t quantum, int64_t flags) {
+void write_empty_native_handle(AParcel* out) {
+    AParcel_writeInt32(out, 1);  // non-null NativeHandle
+    const int32_t h_start = AParcel_getDataPosition(out);
+    AParcel_writeInt32(out, 0);
+    AParcel_writeInt32(out, 0);  // fds.size()
+    AParcel_writeInt32(out, 0);  // ints.size()
+    const int32_t h_end = AParcel_getDataPosition(out);
+    AParcel_setDataPosition(out, h_start);
+    AParcel_writeInt32(out, h_end - h_start);
+    AParcel_setDataPosition(out, h_end);
+}
+
+void write_empty_stream_buffer(AParcel* out) {
+    AParcel_writeInt32(out, 1);  // non-null StreamBuffer
+    const int32_t b_start = AParcel_getDataPosition(out);
+    AParcel_writeInt32(out, 0);
+    AParcel_writeInt32(out, -1);  // streamId = NO_STREAM
+    AParcel_writeInt64(out, 0);   // bufferId
+    write_empty_native_handle(out);
+    AParcel_writeInt32(out, kBufferStatusOk);
+    write_empty_native_handle(out);  // acquireFence
+    write_empty_native_handle(out);  // releaseFence
+    const int32_t b_end = AParcel_getDataPosition(out);
+    AParcel_setDataPosition(out, b_start);
+    AParcel_writeInt32(out, b_end - b_start);
+    AParcel_setDataPosition(out, b_end);
+}
+
+binder_status_t write_mq_descriptor(AParcel* out, int fd, int32_t quantum, int32_t flags) {
+    AParcel_writeInt32(out, 1);  // non-null MQDescriptor
     const int32_t start = AParcel_getDataPosition(out);
     AParcel_writeInt32(out, 0);  // parcelable size
 
@@ -284,7 +330,7 @@ binder_status_t write_mq_descriptor(AParcel* out, int fd, int32_t quantum, int64
     AParcel_setDataPosition(out, h_end);
 
     AParcel_writeInt32(out, quantum);
-    AParcel_writeInt64(out, flags);
+    AParcel_writeInt32(out, flags);  // MQDescriptor.aidl: int flags
 
     const int32_t end = AParcel_getDataPosition(out);
     AParcel_setDataPosition(out, start);
@@ -404,10 +450,19 @@ struct SessionContext {
     std::vector<ConfiguredStream> streams;
     vine::camera::StreamConfig active_cfg;
     std::atomic<bool> flushed{false};
+    std::map<std::pair<int32_t, int64_t>, int> buffer_cache;
     int req_fmq_fd = -1;
     int res_fmq_fd = -1;
 
+    void clear_buffer_cache() {
+        for (auto& kv : buffer_cache) {
+            if (kv.second >= 0) ::close(kv.second);
+        }
+        buffer_cache.clear();
+    }
+
     ~SessionContext() {
+        clear_buffer_cache();
         if (callback) {
             AIBinder_decStrong(callback);
             callback = nullptr;
@@ -425,10 +480,8 @@ void send_shutter_notify(AIBinder* cb, int32_t frame_number, int64_t timestamp_n
     if (AIBinder_prepareTransaction(cb, &in) != STATUS_OK || !in) return;
 
     AParcel_writeInt32(in, 1);  // msgs.size()
-    // NotifyMsg union (non-null)
+    // NotifyMsg union (non-null; AIDL unions have NO parcelable size header)
     AParcel_writeInt32(in, 1);
-    const int32_t m_start = AParcel_getDataPosition(in);
-    AParcel_writeInt32(in, 0);
     AParcel_writeInt32(in, kNotifyTagShutter);
     // ShutterMsg parcelable
     AParcel_writeInt32(in, 1);
@@ -442,11 +495,6 @@ void send_shutter_notify(AIBinder* cb, int32_t frame_number, int64_t timestamp_n
     AParcel_writeInt32(in, s_end - s_start);
     AParcel_setDataPosition(in, s_end);
 
-    const int32_t m_end = AParcel_getDataPosition(in);
-    AParcel_setDataPosition(in, m_start);
-    AParcel_writeInt32(in, m_end - m_start);
-    AParcel_setDataPosition(in, m_end);
-
     AIBinder_transact(cb, TX_DEV_CB_NOTIFY, &in, &out, 0);
     if (out) AParcel_delete(out);
 }
@@ -458,9 +506,8 @@ void send_error_notify(AIBinder* cb, int32_t frame_number, int32_t error_stream_
     if (AIBinder_prepareTransaction(cb, &in) != STATUS_OK || !in) return;
 
     AParcel_writeInt32(in, 1);  // msgs.size()
+    // NotifyMsg union (non-null; AIDL unions have NO parcelable size header)
     AParcel_writeInt32(in, 1);
-    const int32_t m_start = AParcel_getDataPosition(in);
-    AParcel_writeInt32(in, 0);
     AParcel_writeInt32(in, kNotifyTagError);
     // ErrorMsg parcelable
     AParcel_writeInt32(in, 1);
@@ -473,11 +520,6 @@ void send_error_notify(AIBinder* cb, int32_t frame_number, int32_t error_stream_
     AParcel_setDataPosition(in, e_start);
     AParcel_writeInt32(in, e_end - e_start);
     AParcel_setDataPosition(in, e_end);
-
-    const int32_t m_end = AParcel_getDataPosition(in);
-    AParcel_setDataPosition(in, m_start);
-    AParcel_writeInt32(in, m_end - m_start);
-    AParcel_setDataPosition(in, m_end);
 
     AIBinder_transact(cb, TX_DEV_CB_NOTIFY, &in, &out, 0);
     if (out) AParcel_delete(out);
@@ -516,20 +558,12 @@ void send_capture_result(AIBinder* cb, int32_t frame_number,
         AParcel_writeInt32(in, b.stream_id);
         AParcel_writeInt64(in, b.buffer_id);
         // Empty NativeHandle (buffer already held by framework via bufferId)
-        AParcel_writeInt32(in, 1);
-        const int32_t h_start = AParcel_getDataPosition(in);
-        AParcel_writeInt32(in, 0);
-        AParcel_writeInt32(in, 0);
-        AParcel_writeInt32(in, 0);
-        const int32_t h_end = AParcel_getDataPosition(in);
-        AParcel_setDataPosition(in, h_start);
-        AParcel_writeInt32(in, h_end - h_start);
-        AParcel_setDataPosition(in, h_end);
+        write_empty_native_handle(in);
 
         AParcel_writeInt32(in, b.status);
-        // Null acquireFence / empty releaseFence
-        AParcel_writeInt32(in, 0);
-        AParcel_writeInt32(in, 0);
+        // StreamBuffer.aidl: acquireFence and releaseFence are non-nullable NativeHandle
+        write_empty_native_handle(in);
+        write_empty_native_handle(in);
 
         const int32_t b_end = AParcel_getDataPosition(in);
         AParcel_setDataPosition(in, b_start);
@@ -537,8 +571,8 @@ void send_capture_result(AIBinder* cb, int32_t frame_number,
         AParcel_setDataPosition(in, b_end);
     }
 
-    // inputBuffer (empty)
-    AParcel_writeInt32(in, 0);
+    // CaptureResult.aidl: inputBuffer is non-nullable StreamBuffer
+    write_empty_stream_buffer(in);
     AParcel_writeInt32(in, 1);  // partialResult = 1
     AParcel_writeInt32(in, 0);  // physicalCameraMetadata[] empty
 
@@ -663,6 +697,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     AIBinder_decStrong(ctx->callback);
                     ctx->callback = nullptr;
                 }
+                ctx->clear_buffer_cache();
                 ctx->streams.clear();
             }
             return AParcel_writeInt32(out, EX_NONE);
@@ -755,13 +790,19 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 AParcel_writeInt32(out, 1);
                 const int32_t h_start = AParcel_getDataPosition(out);
                 AParcel_writeInt32(out, 0);
+                // HalStream.aidl field order:
+                //   id, overrideFormat, producerUsage, consumerUsage,
+                //   maxBuffers, overrideDataSpace, physicalCameraId, supportOffline,
+                //   enableHalBufferManager
                 AParcel_writeInt32(out, s.id);
                 AParcel_writeInt32(out, s.format);
                 AParcel_writeInt64(out, s.usage | kUsageCameraOutput | kUsageSwWriteOften | kUsageSwReadOften);
+                AParcel_writeInt64(out, 0);   // consumerUsage
                 AParcel_writeInt32(out, 4);   // maxBuffers
-                write_string(out, "");        // physicalCameraId
                 AParcel_writeInt32(out, -1);  // overrideDataSpace
-                AParcel_writeInt32(out, 0);   // supportOffline = false
+                write_string(out, "");        // physicalCameraId
+                AParcel_writeBool(out, false);  // supportOffline
+                AParcel_writeBool(out, false);  // enableHalBufferManager
                 const int32_t h_end = AParcel_getDataPosition(out);
                 AParcel_setDataPosition(out, h_start);
                 AParcel_writeInt32(out, h_end - h_start);
@@ -828,7 +869,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 std::vector<uint8_t> settings_blob;
                 read_camera_metadata_parcel(in, settings_blob);
 
-                // Skip inputBuffer (nullable)
+                // Skip inputBuffer (StreamBuffer)
                 int32_t has_input = 0;
                 AParcel_readInt32(in, &has_input);
                 if (has_input != 0) {
@@ -837,6 +878,12 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     AParcel_readInt32(in, &i_size);
                     if (i_size >= 4) AParcel_setDataPosition(in, i_start + i_size);
                 }
+
+                // CaptureRequest.aidl: inputWidth and inputHeight precede outputBuffers[]
+                int32_t input_width = 0;
+                int32_t input_height = 0;
+                AParcel_readInt32(in, &input_width);
+                AParcel_readInt32(in, &input_height);
 
                 // Read outputBuffers[]
                 int32_t num_bufs = 0;
@@ -864,11 +911,25 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         AParcel_readInt32(in, &nfds);
                         if (nfds > 0) {
                             int pfd = -1;
-                            if (AParcel_readParcelFileDescriptor(in, &pfd) == STATUS_OK) {
+                            if (AParcel_readParcelFileDescriptor(in, &pfd) == STATUS_OK && pfd >= 0) {
+                                std::lock_guard<std::mutex> slk(ctx->session_mu);
+                                const auto key = std::make_pair(ref.stream_id, ref.buffer_id);
+                                auto it = ctx->buffer_cache.find(key);
+                                if (it != ctx->buffer_cache.end() && it->second >= 0) {
+                                    ::close(it->second);
+                                }
+                                ctx->buffer_cache[key] = pfd;
                                 ref.fd = pfd;
                             }
                         }
                         if (h_size >= 4) AParcel_setDataPosition(in, h_start + h_size);
+                    }
+                    if (ref.fd < 0 && ref.buffer_id != 0) {
+                        std::lock_guard<std::mutex> slk(ctx->session_mu);
+                        auto it = ctx->buffer_cache.find(std::make_pair(ref.stream_id, ref.buffer_id));
+                        if (it != ctx->buffer_cache.end()) {
+                            ref.fd = it->second;
+                        }
                     }
                     if (b_size >= 4) AParcel_setDataPosition(in, b_start + b_size);
                     bufs.push_back(ref);
@@ -906,7 +967,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     LOGW("capture_one frame=%d failed: %s", frame_number, cap_err.c_str());
                     for (auto& b : bufs) {
                         b.status = kBufferStatusError;
-                        if (b.fd >= 0) { ::close(b.fd); b.fd = -1; }
+                        b.fd = -1;  // fd remains owned by ctx->buffer_cache
                     }
                     send_error_notify(cb, frame_number, -1, kErrorRequest);
                     send_capture_result(cb, frame_number, {}, bufs);
@@ -937,15 +998,36 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         b.status = kBufferStatusError;
                         send_error_notify(cb, frame_number, b.stream_id, kErrorBuffer);
                     }
-                    if (b.fd >= 0) {
-                        ::close(b.fd);
-                        b.fd = -1;
-                    }
+                    b.fd = -1;  // fd remains owned by ctx->buffer_cache
                 }
 
                 const auto res_meta = vine::camera::build_capture_result_metadata(frame, cap_req, ctx->info);
                 send_capture_result(cb, frame_number, res_meta, bufs);
                 ++processed;
+            }
+
+            // Read BufferCache[] cachesToRemove and evict closed fds
+            int32_t num_remove = 0;
+            if (AParcel_readInt32(in, &num_remove) == STATUS_OK && num_remove > 0) {
+                std::lock_guard<std::mutex> slk(ctx->session_mu);
+                for (int32_t i = 0; i < num_remove; ++i) {
+                    int32_t cn = 0;
+                    if (AParcel_readInt32(in, &cn) != STATUS_OK) break;
+                    if (cn == 0) continue;
+                    const int32_t c_start = AParcel_getDataPosition(in);
+                    int32_t c_size = 0;
+                    AParcel_readInt32(in, &c_size);
+                    int32_t stream_id = -1;
+                    int64_t buffer_id = 0;
+                    AParcel_readInt32(in, &stream_id);
+                    AParcel_readInt64(in, &buffer_id);
+                    auto it = ctx->buffer_cache.find(std::make_pair(stream_id, buffer_id));
+                    if (it != ctx->buffer_cache.end()) {
+                        if (it->second >= 0) ::close(it->second);
+                        ctx->buffer_cache.erase(it);
+                    }
+                    if (c_size >= 4) AParcel_setDataPosition(in, c_start + c_size);
+                }
             }
 
             if (cb) AIBinder_decStrong(cb);
@@ -954,6 +1036,9 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
         }
 
         case TX_SESSION_SIGNAL_STREAM_FLUSH:
+            // oneway method: must not write a status/reply header to out parcel
+            return STATUS_OK;
+
         case TX_SESSION_REPEATING_REQUEST_END:
             return AParcel_writeInt32(out, EX_NONE);
 

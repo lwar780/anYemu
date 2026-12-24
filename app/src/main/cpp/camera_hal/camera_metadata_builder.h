@@ -70,7 +70,7 @@ enum CameraMetadataTag : uint32_t {
     TAG_CONTROL_AE_STATE                     = 0x0001001fu,
     TAG_CONTROL_AF_STATE                     = 0x00010020u,
     TAG_CONTROL_AWB_STATE                    = 0x00010022u,
-    TAG_CONTROL_AVAILABLE_MODES              = 0x00010024u,
+    TAG_CONTROL_AVAILABLE_MODES              = 0x00010026u,
 
     // ANDROID_FLASH (section 4 << 16)
     TAG_FLASH_MODE                           = 0x00040002u,
@@ -100,8 +100,8 @@ enum CameraMetadataTag : uint32_t {
 
     // ANDROID_REQUEST (section 12 << 16)
     TAG_REQUEST_MAX_NUM_OUTPUT_STREAMS       = 0x000c0006u,
-    TAG_REQUEST_PIPELINE_MAX_DEPTH           = 0x000c0009u,
-    TAG_REQUEST_PARTIAL_RESULT_COUNT         = 0x000c000au,
+    TAG_REQUEST_PIPELINE_MAX_DEPTH           = 0x000c000au,
+    TAG_REQUEST_PARTIAL_RESULT_COUNT         = 0x000c000bu,
     TAG_REQUEST_AVAILABLE_CAPABILITIES       = 0x000c000cu,
     TAG_REQUEST_AVAILABLE_REQUEST_KEYS       = 0x000c000du,
     TAG_REQUEST_AVAILABLE_RESULT_KEYS        = 0x000c000eu,
@@ -109,7 +109,7 @@ enum CameraMetadataTag : uint32_t {
 
     // ANDROID_SCALER (section 13 << 16)
     TAG_SCALER_CROP_REGION                   = 0x000d0000u,
-    TAG_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM    = 0x000d0003u,
+    TAG_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM    = 0x000d0004u,
     TAG_SCALER_AVAILABLE_STREAM_CONFIGURATIONS = 0x000d000au,
     TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS = 0x000d000bu,
     TAG_SCALER_AVAILABLE_STALL_DURATIONS     = 0x000d000cu,
@@ -129,8 +129,8 @@ enum CameraMetadataTag : uint32_t {
     TAG_SENSOR_FORWARD_MATRIX2               = 0x000e000au,
     TAG_SENSOR_BLACK_LEVEL_PATTERN           = 0x000e000cu,
     TAG_SENSOR_TIMESTAMP                     = 0x000e0010u,
-    TAG_SENSOR_ORIENTATION                   = 0x000e0012u,
-    TAG_SENSOR_NOISE_PROFILE                 = 0x000e001bu,
+    TAG_SENSOR_ORIENTATION                   = 0x000e000eu,
+    TAG_SENSOR_NOISE_PROFILE                 = 0x000e0013u,
 
     // ANDROID_SENSOR_INFO (section 15 << 16)
     TAG_SENSOR_INFO_ACTIVE_ARRAY_SIZE        = 0x000f0000u,
@@ -152,7 +152,7 @@ enum CameraMetadataTag : uint32_t {
     TAG_SYNC_MAX_LATENCY                     = 0x00170001u,
 
     // ANDROID_INFO (section 24 << 16)
-    TAG_INFO_SUPPORTED_HARDWARE_LEVEL        = 0x00180000u,
+    TAG_INFO_SUPPORTED_HARDWARE_LEVEL        = 0x00150000u,
 };
 
 // Android image format constants used in SCALER_AVAILABLE_STREAM_CONFIGURATIONS

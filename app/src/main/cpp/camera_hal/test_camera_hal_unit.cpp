@@ -425,6 +425,58 @@ void test_extended_json_parsing() {
     std::printf("[PASS] test_extended_json_parsing\n");
 }
 
+
+void test_aosp_tag_ids_and_camera_info_keys() {
+    // Verify exact AOSP camera_metadata_tags.h (android-16.0.0_r1) numeric IDs
+    // for every tag that was previously misaligned or mis-sectioned.
+    assert(TAG_CONTROL_AVAILABLE_MODES           == 0x00010026u);
+    assert(TAG_REQUEST_PIPELINE_MAX_DEPTH        == 0x000c000au);
+    assert(TAG_REQUEST_PARTIAL_RESULT_COUNT      == 0x000c000bu);
+    assert(TAG_REQUEST_AVAILABLE_CAPABILITIES    == 0x000c000cu);
+    assert(TAG_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM == 0x000d0004u);
+    assert(TAG_SENSOR_ORIENTATION                == 0x000e000eu);
+    assert(TAG_SENSOR_NOISE_PROFILE              == 0x000e0013u);
+    assert(TAG_INFO_SUPPORTED_HARDWARE_LEVEL     == 0x00150000u);
+    assert(TAG_LENS_FACING                       == 0x00080005u);
+
+    CameraInfo info;
+    info.camera_id = "0";
+    info.facing = "back";
+    info.sensor_orientation = 90;
+    info.hardware_level = "limited";
+    info.capability_ids = {0};  // BACKWARD_COMPATIBLE
+    const auto blob = build_characteristics_metadata(info);
+    assert(validate_camera_metadata(blob.data(), blob.size()));
+
+    ParsedMetadataEntry e;
+    // DeviceInfo3::getCameraInfo() required keys
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x00080005u, e));
+    assert(e.count == 1 && e.type == TYPE_BYTE);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x000e000eu, e));
+    assert(e.count == 1 && e.type == TYPE_INT32 && read_i32(e) == 90);
+
+    // Other previously broken tag IDs
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x00150000u, e));
+    assert(e.count == 1 && e.type == TYPE_BYTE);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000cu, e));
+    assert(e.count >= 1 && e.type == TYPE_BYTE && read_u8(e) == 0);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000au, e));
+    assert(e.count == 1 && e.type == TYPE_BYTE);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000bu, e));
+    assert(e.count == 1 && e.type == TYPE_INT32 && read_i32(e) == 1);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x00010026u, e));
+    assert(e.count >= 1 && e.type == TYPE_BYTE);
+    assert(find_metadata_entry(blob.data(), blob.size(), 0x000d0004u, e));
+    assert(e.count == 1 && e.type == TYPE_FLOAT);
+
+    // Ensure old bogus tag IDs are no longer emitted
+    assert(!find_metadata_entry(blob.data(), blob.size(), 0x000e0012u, e));
+    assert(!find_metadata_entry(blob.data(), blob.size(), 0x00180000u, e));
+    assert(!find_metadata_entry(blob.data(), blob.size(), 0x000c0009u, e));
+
+    std::printf("[PASS] test_aosp_tag_ids_and_camera_info_keys\n");
+}
+
 }  // namespace
 
 int main() {
@@ -434,6 +486,7 @@ int main() {
     test_yuv_raw_jpeg_copy();
     test_torch_atomic_write();
     test_extended_json_parsing();
+    test_aosp_tag_ids_and_camera_info_keys();
     std::printf("ALL CAMERA HAL UNIT TESTS PASSED\n");
     return 0;
 }
