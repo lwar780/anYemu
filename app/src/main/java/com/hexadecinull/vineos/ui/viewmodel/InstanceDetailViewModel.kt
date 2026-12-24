@@ -7,13 +7,17 @@ import com.hexadecinull.vineos.data.models.VMInstance
 import com.hexadecinull.vineos.data.models.VMStatus
 import com.hexadecinull.vineos.data.repository.AppPreferences
 import com.hexadecinull.vineos.data.repository.InstanceRepository
+import com.hexadecinull.vineos.domain.InstancePropValidator
+import com.hexadecinull.vineos.domain.InstancePropsStore
 import com.hexadecinull.vineos.domain.VineVMManager
 import com.hexadecinull.vineos.helper.SnapshotInfo
+import com.hexadecinull.vineos.ui.screens.InstancePropsUiState
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,7 +26,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-
+import kotlinx.coroutines.withContext
 data class InstanceDetailUiState(val instance: VMInstance? = null, val diagnostics: String = "")
 
 data class SnapshotsUiState(val items: List<SnapshotInfo> = emptyList(), val busy: String? = null, val message: String? = null)
@@ -45,8 +49,63 @@ class InstanceDetailViewModel @Inject constructor(
         InstanceDetailUiState(instance = all.find { it.id == id }, diagnostics = diagnostics)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(), InstanceDetailUiState())
 
+    private val propsFlow = MutableStateFlow(InstancePropsUiState())
+    val props: StateFlow<InstancePropsUiState> = propsFlow.asStateFlow()
+    private var loadedPropsPath: String? = null
+
     fun load(id: String) {
         instanceIdFlow.value = id
+    }
+
+    fun ensurePropsLoaded(storagePath: String) {
+        if (storagePath.isBlank() || loadedPropsPath == storagePath) return
+        loadedPropsPath = storagePath
+        viewModelScope.launch {
+            val (userProps, report) = withContext(Dispatchers.IO) {
+                InstancePropsStore.readUserProps(storagePath) to InstancePropsStore.readAppliedReport(storagePath)
+            }
+            propsFlow.value = InstancePropsUiState(
+                profileName = report.profileName,
+                profileProps = report.profileProps,
+                userProps = userProps,
+            )
+        }
+    }
+
+    fun setUserProp(key: String, value: String) {
+        val validation = InstancePropValidator.validate(key, value)
+        if (!validation.isValid) {
+            propsFlow.update { it.copy(error = validation.error) }
+            return
+        }
+        applyUserProps(mapOf(key to value))
+    }
+
+    fun applyUserProps(updates: Map<String, String>) {
+        val storagePath = loadedPropsPath ?: uiState.value.instance?.storagePath ?: return
+        for ((k, v) in updates) {
+            val validation = InstancePropValidator.validate(k, v)
+            if (!validation.isValid) {
+                propsFlow.update { it.copy(error = validation.error) }
+                return
+            }
+        }
+        val next = LinkedHashMap(propsFlow.value.userProps)
+        next.putAll(updates)
+        propsFlow.update { it.copy(userProps = next, error = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            InstancePropsStore.writeUserProps(storagePath, next)
+        }
+    }
+
+    fun removeUserProp(key: String) {
+        val storagePath = loadedPropsPath ?: uiState.value.instance?.storagePath ?: return
+        val next = LinkedHashMap(propsFlow.value.userProps)
+        if (next.remove(key) == null) return
+        propsFlow.update { it.copy(userProps = next, error = null) }
+        viewModelScope.launch(Dispatchers.IO) {
+            InstancePropsStore.writeUserProps(storagePath, next)
+        }
     }
 
     // What an instance without its own resolution gets

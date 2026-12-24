@@ -1778,8 +1778,186 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                                                     l.instance + "/debug/rom-profile.json");
         append_disabled_services(&rc, profile.init_disable_services);
         if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rc, 0644, error)) return false;
+        auto starts_with_c = [](const std::string& s, const char* prefix) {
+            const size_t n = std::strlen(prefix);
+            return s.size() >= n && s.compare(0, n, prefix) == 0;
+        };
+        auto is_valid_user_prop = [&](const std::string& k, const std::string& v) {
+            if (k.empty()) return false;
+            for (unsigned char c : k) {
+                if (c <= 0x20 || c == 0x7F || c == '=') return false;
+            }
+            for (unsigned char c : v) {
+                if (c == '\r' || c == '\n' || c == '\0') return false;
+            }
+            if (starts_with_c(k, "vine.") || starts_with_c(k, "gsm.") || starts_with_c(k, "persist.vine.")) {
+                return false;
+            }
+            if (starts_with_c(k, "ro.")) return k.size() > 3;
+            if (starts_with_c(k, "persist.")) return k.size() > 8;
+            if (starts_with_c(k, "dalvik.vm.")) return k.size() > 10;
+            return false;
+        };
+        auto set_prop_line = [](std::string* dst, const std::string& k, const std::string& v) {
+            const std::string needle = k + "=";
+            std::string out;
+            out.reserve(dst->size() + k.size() + v.size() + 2);
+            bool replaced = false;
+            size_t pos = 0;
+            while (pos < dst->size()) {
+                const size_t nl = dst->find('\n', pos);
+                const std::string line = dst->substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+                if (line.size() >= needle.size() && line.compare(0, needle.size(), needle) == 0) {
+                    if (!replaced) {
+                        out += needle + v + "\n";
+                        replaced = true;
+                    }
+                } else if (!line.empty()) {
+                    out += line + "\n";
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            if (!replaced) out += needle + v + "\n";
+            *dst = std::move(out);
+        };
+        auto parse_flat_json_object = [](const std::string& text) -> std::vector<std::pair<std::string, std::string>> {
+            std::vector<std::pair<std::string, std::string>> entries;
+            size_t i = 0;
+            auto skip_ws = [&]() {
+                while (i < text.size() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r' || text[i] == '\n')) ++i;
+            };
+            auto parse_str = [&](std::string* out) -> bool {
+                if (i >= text.size() || text[i] != '"') return false;
+                ++i;
+                out->clear();
+                while (i < text.size()) {
+                    char c = text[i++];
+                    if (c == '"') return true;
+                    if (c == '\\') {
+                        if (i >= text.size()) return false;
+                        char e = text[i++];
+                        switch (e) {
+                            case '"': case '\\': case '/': out->push_back(e); break;
+                            case 'b': out->push_back('\b'); break;
+                            case 'f': out->push_back('\f'); break;
+                            case 'n': out->push_back('\n'); break;
+                            case 'r': out->push_back('\r'); break;
+                            case 't': out->push_back('\t'); break;
+                            case 'u': {
+                                if (i + 4 > text.size()) return false;
+                                uint32_t cp = 0;
+                                for (int k = 0; k < 4; ++k) {
+                                    char h = text[i++];
+                                    cp <<= 4;
+                                    if (h >= '0' && h <= '9') cp |= uint32_t(h - '0');
+                                    else if (h >= 'a' && h <= 'f') cp |= uint32_t(h - 'a' + 10);
+                                    else if (h >= 'A' && h <= 'F') cp |= uint32_t(h - 'A' + 10);
+                                    else return false;
+                                }
+                                if (cp < 0x80) {
+                                    out->push_back(char(cp));
+                                } else if (cp < 0x800) {
+                                    out->push_back(char(0xC0 | (cp >> 6)));
+                                    out->push_back(char(0x80 | (cp & 0x3F)));
+                                } else {
+                                    out->push_back(char(0xE0 | (cp >> 12)));
+                                    out->push_back(char(0x80 | ((cp >> 6) & 0x3F)));
+                                    out->push_back(char(0x80 | (cp & 0x3F)));
+                                }
+                                break;
+                            }
+                            default: return false;
+                        }
+                    } else {
+                        out->push_back(c);
+                    }
+                }
+                return false;
+            };
+            skip_ws();
+            if (i >= text.size() || text[i] != '{') return entries;
+            ++i;
+            skip_ws();
+            if (i < text.size() && text[i] == '}') return entries;
+            while (i < text.size()) {
+                std::string k, v;
+                skip_ws();
+                if (!parse_str(&k)) return {};
+                skip_ws();
+                if (i >= text.size() || text[i] != ':') return {};
+                ++i;
+                skip_ws();
+                if (!parse_str(&v)) return {};
+                entries.emplace_back(std::move(k), std::move(v));
+                skip_ws();
+                if (i >= text.size()) return {};
+                if (text[i] == '}') return entries;
+                if (text[i] != ',') return {};
+                ++i;
+            }
+            return {};
+        };
+        auto json_escape = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size() + 2);
+            for (unsigned char c : s) {
+                switch (c) {
+                    case '"': out += "\\\""; break;
+                    case '\\': out += "\\\\"; break;
+                    case '\b': out += "\\b"; break;
+                    case '\f': out += "\\f"; break;
+                    case '\n': out += "\\n"; break;
+                    case '\r': out += "\\r"; break;
+                    case '\t': out += "\\t"; break;
+                    default:
+                        if (c < 0x20) {
+                            char buf[8];
+                            std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                            out += buf;
+                        } else {
+                            out.push_back(char(c));
+                        }
+                }
+            }
+            return out;
+        };
+        std::vector<std::pair<std::string, std::string>> profile_props_kv;
         for (const auto& prop : profile.init_props) {
-            if (!prop.empty()) wprop += prop + "\n";
+            if (prop.empty()) continue;
+            const size_t eq = prop.find('=');
+            if (eq != std::string::npos && eq > 0) {
+                const std::string k = prop.substr(0, eq);
+                const std::string v = prop.substr(eq + 1);
+                profile_props_kv.emplace_back(k, v);
+                set_prop_line(&wprop, k, v);
+            } else {
+                wprop += prop + "\n";
+            }
+        }
+        std::vector<std::pair<std::string, std::string>> user_props_kv;
+        if (auto user_json = read_file(l.instance + "/props.json")) {
+            for (const auto& [k, v] : parse_flat_json_object(*user_json)) {
+                if (!is_valid_user_prop(k, v)) continue;
+                user_props_kv.emplace_back(k, v);
+                set_prop_line(&wprop, k, v);
+            }
+        }
+        {
+            std::string report = "{\n  \"profileName\": \"" + json_escape(profile.name) + "\",\n  \"profile\": {";
+            for (size_t idx = 0; idx < profile_props_kv.size(); ++idx) {
+                if (idx > 0) report += ",";
+                report += "\n    \"" + json_escape(profile_props_kv[idx].first) + "\": \"" + json_escape(profile_props_kv[idx].second) + "\"";
+            }
+            report += profile_props_kv.empty() ? "},\n  \"user\": {" : "\n  },\n  \"user\": {";
+            for (size_t idx = 0; idx < user_props_kv.size(); ++idx) {
+                if (idx > 0) report += ",";
+                report += "\n    \"" + json_escape(user_props_kv[idx].first) + "\": \"" + json_escape(user_props_kv[idx].second) + "\"";
+            }
+            report += user_props_kv.empty() ? "}\n}\n" : "\n  }\n}\n";
+            if (mkdirs_or_fail(l.instance + "/debug", nullptr)) {
+                (void)write_file_atomic(l.instance + "/debug/applied-props.json", report, 0644);
+            }
         }
         if (!apply_init_wait_strips_rootfs(R, profile, error))
             return false;

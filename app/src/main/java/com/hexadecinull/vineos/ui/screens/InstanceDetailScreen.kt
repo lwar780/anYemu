@@ -48,6 +48,7 @@ fun InstanceDetailScreen(
 ) {
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val snapshots by vm.snapshots.collectAsStateWithLifecycle()
+    val propsState by vm.props.collectAsStateWithLifecycle()
     val appResolution by vm.appResolution.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -56,6 +57,9 @@ fun InstanceDetailScreen(
     LaunchedEffect(instanceId) {
         vm.load(instanceId)
         vm.loadSnapshots()
+    }
+    LaunchedEffect(uiState.instance?.storagePath) {
+        uiState.instance?.storagePath?.let(vm::ensurePropsLoaded)
     }
     LaunchedEffect(instanceId) { vm.observeSnapshotEvents() }
     LaunchedEffect(snapshots.message) {
@@ -148,6 +152,13 @@ fun InstanceDetailScreen(
                 onResolution = vm::setResolution,
             )
 
+            InstancePropsSection(
+                state = propsState,
+                running = instance.status != VMStatus.STOPPED && instance.status != VMStatus.ERROR,
+                onSetProp = vm::setUserProp,
+                onApplyPreset = vm::applyUserProps,
+                onRemoveProp = vm::removeUserProp,
+            )
             SnapshotsSection(
                 state = snapshots,
                 running = instance.status != VMStatus.STOPPED && instance.status != VMStatus.ERROR,
