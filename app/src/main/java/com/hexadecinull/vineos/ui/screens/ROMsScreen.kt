@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,12 +18,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hexadecinull.vineos.data.models.AbiCompat
 import com.hexadecinull.vineos.data.models.DownloadProgress
 import com.hexadecinull.vineos.data.models.ROMDownloadState
 import com.hexadecinull.vineos.data.models.ROMImage
+import com.hexadecinull.vineos.data.repository.PickedFile
+import com.hexadecinull.vineos.ui.viewmodel.RawImportUiState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -33,6 +37,7 @@ fun ROMsScreen(
     onDeleteROM: (ROMImage) -> Unit,
     onROMDetail: (ROMImage) -> Unit,
     onImportRom: (Uri) -> Unit,
+    onImportSystemImage: () -> Unit,
     importError: String?,
     onImportErrorShown: () -> Unit,
     isLoading: Boolean,
@@ -56,6 +61,7 @@ fun ROMsScreen(
             TopAppBar(
                 title = { Text("ROMs") },
                 actions = {
+                    TextButton(onClick = onImportSystemImage) { Text("Import system.img") }
                     IconButton(onClick = { pickRomLauncher.launch(arrayOf("*/*")) }) {
                         Icon(Icons.Outlined.FileOpen, contentDescription = "Import a .vrom file from storage")
                     }
@@ -332,9 +338,94 @@ private fun ROMsEmptyState(modifier: Modifier = Modifier) {
         )
         Spacer(Modifier.height(8.dp))
         Text(
-            "Check your internet connection, or import a .vrom file from storage using the button above.",
+            "Check your internet connection, or import a .vrom file or a system.img from storage using the buttons above.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+@Composable
+fun RawImageImportDialog(
+    state: RawImportUiState,
+    onPickSystem: (Uri) -> Unit,
+    onPickVendor: (Uri) -> Unit,
+    onClearVendor: () -> Unit,
+    onRemoveOriginals: (Boolean) -> Unit,
+    onStart: () -> Unit,
+    onClose: () -> Unit,
+) {
+    val systemPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(onPickSystem) }
+    val vendorPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(onPickVendor) }
+    if (!state.open) return
+
+    val progress = state.progress
+    AlertDialog(
+        // A tap outside must not throw away minutes of copying
+        onDismissRequest = { if (progress == null) onClose() },
+        title = { Text("Import a system image") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (progress != null) {
+                    LinearProgressIndicator(progress = { progress.fraction }, modifier = Modifier.fillMaxWidth())
+                    Text(
+                        "${progress.step} (${(progress.fraction * 100).toInt()}%)",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    PickedImageRow("system.img", state.system, "Required", onPick = { systemPicker.launch(arrayOf("*/*")) })
+                    PickedImageRow(
+                        "vendor.img",
+                        state.vendor,
+                        "Optional",
+                        onPick = { vendorPicker.launch(arrayOf("*/*")) },
+                        onClear = onClearVendor,
+                    )
+                    Text(
+                        "The image is copied into VineOS, so both copies need space during the import. What happens to the originals after that?",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    OriginalsChoice("Delete them once the copy is checked", "Uses the space once", state.removeOriginals == true) {
+                        onRemoveOriginals(true)
+                    }
+                    OriginalsChoice("Keep them", "Uses the space twice", state.removeOriginals == false) { onRemoveOriginals(false) }
+                    state.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+                }
+            }
+        },
+        confirmButton = {
+            if (progress == null) TextButton(onClick = onStart, enabled = state.canStart) { Text("Import") }
+        },
+        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun PickedImageRow(label: String, file: PickedFile?, placeholder: String, onPick: () -> Unit, onClear: (() -> Unit)? = null) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text(label, style = MaterialTheme.typography.labelLarge)
+            Text(
+                file?.let { f -> f.size?.let { "${f.name}, ${it / (1024 * 1024)} MB" } ?: f.name } ?: placeholder,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (file != null && onClear != null) TextButton(onClick = onClear) { Text("Remove") }
+        TextButton(onClick = onPick) { Text(if (file == null) "Choose" else "Change") }
+    }
+}
+
+@Composable
+private fun OriginalsChoice(title: String, detail: String, selected: Boolean, onSelect: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().selectable(selected = selected, role = Role.RadioButton, onClick = onSelect),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        RadioButton(selected = selected, onClick = null, modifier = Modifier.padding(8.dp))
+        Column {
+            Text(title, style = MaterialTheme.typography.bodyMedium)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
     }
 }

@@ -35,6 +35,14 @@ fun ROMDetailScreen(
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val hostAbis = remember { Build.SUPPORTED_ABIS.toList() }
     LaunchedEffect(romId) { vm.load(romId) }
+    val deleteError by vm.deleteError.collectAsStateWithLifecycle()
+    val snackbarHost = remember { SnackbarHostState() }
+    LaunchedEffect(deleteError) {
+        deleteError?.let {
+            snackbarHost.showSnackbar(it)
+            vm.clearDeleteError()
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -47,6 +55,7 @@ fun ROMDetailScreen(
                 },
             )
         },
+        snackbarHost = { SnackbarHost(snackbarHost) },
         modifier = modifier,
     ) { padding ->
         val rom = uiState.rom

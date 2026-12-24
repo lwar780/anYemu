@@ -11,6 +11,7 @@ import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -51,8 +52,15 @@ class ROMDetailViewModel @Inject constructor(private val romRepo: ROMRepository)
         viewModelScope.launch { romRepo.download(rom, onProgress = {}) }
     }
 
+    private val _deleteError = MutableStateFlow<String?>(null)
+    val deleteError: StateFlow<String?> = _deleteError.asStateFlow()
+
+    fun clearDeleteError() {
+        _deleteError.value = null
+    }
+
     fun delete() {
         val rom = romRepo.getRom(romIdFlow.value) ?: return
-        viewModelScope.launch { romRepo.delete(rom) }
+        viewModelScope.launch { _deleteError.value = romRepo.delete(rom) }
     }
 }

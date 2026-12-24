@@ -27,12 +27,14 @@ import androidx.compose.ui.unit.dp
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hexadecinull.vineos.data.models.GuestResolution
+import com.hexadecinull.vineos.data.models.ROMImage
 import com.hexadecinull.vineos.data.models.VMInstance
 import com.hexadecinull.vineos.data.models.VMStatus
 import com.hexadecinull.vineos.domain.StorageSizing
 import com.hexadecinull.vineos.helper.SnapshotInfo
 import com.hexadecinull.vineos.ui.viewmodel.InstanceDetailViewModel
 import com.hexadecinull.vineos.ui.viewmodel.SnapshotsUiState
+import com.hexadecinull.vineos.ui.viewmodel.SystemImageUiState
 import java.text.DateFormat
 import java.util.Date
 
@@ -49,6 +51,8 @@ fun InstanceDetailScreen(
     val uiState by vm.uiState.collectAsStateWithLifecycle()
     val snapshots by vm.snapshots.collectAsStateWithLifecycle()
     val propsState by vm.props.collectAsStateWithLifecycle()
+    val systemImage by vm.systemImage.collectAsStateWithLifecycle()
+    val replacementRoms by vm.replacementRoms.collectAsStateWithLifecycle()
     val appResolution by vm.appResolution.collectAsStateWithLifecycle()
     val snackbarHost = remember { SnackbarHostState() }
     var showDiagnostics by remember { mutableStateOf(false) }
@@ -66,6 +70,11 @@ fun InstanceDetailScreen(
         val message = snapshots.message ?: return@LaunchedEffect
         snackbarHost.showSnackbar(message)
         vm.clearSnapshotMessage()
+    }
+    LaunchedEffect(systemImage.message) {
+        val message = systemImage.message ?: return@LaunchedEffect
+        snackbarHost.showSnackbar(message)
+        vm.clearSystemImageMessage()
     }
 
     Scaffold(
@@ -159,6 +168,13 @@ fun InstanceDetailScreen(
                 onApplyPreset = vm::applyUserProps,
                 onRemoveProp = vm::removeUserProp,
             )
+            SystemImageSection(
+                state = systemImage,
+                roms = replacementRoms.filter { it.id != instance.romId },
+                running = instance.status != VMStatus.STOPPED && instance.status != VMStatus.ERROR,
+                onReplace = vm::replaceSystemImage,
+            )
+
             SnapshotsSection(
                 state = snapshots,
                 running = instance.status != VMStatus.STOPPED && instance.status != VMStatus.ERROR,
@@ -272,6 +288,56 @@ private fun DisplaySection(
             "Frame rate and resolution apply the next time the instance starts.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun SystemImageSection(state: SystemImageUiState, roms: List<ROMImage>, running: Boolean, onReplace: (ROMImage) -> Unit) {
+    var choosing by remember { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+            Text("System image", style = MaterialTheme.typography.titleSmall)
+            OutlinedButton(onClick = { choosing = true }, enabled = !running && !state.busy) { Text("Replace") }
+        }
+        state.origin?.let { origin ->
+            Text("Made from a raw system image", style = MaterialTheme.typography.bodyMedium)
+            Text("system.img: ${origin.system}", style = MaterialTheme.typography.bodySmall)
+            Text("vendor.img: ${origin.vendor}", style = MaterialTheme.typography.bodySmall)
+        }
+        if (running) {
+            Text(
+                "Stop the instance to replace its system image.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+
+    if (choosing) {
+        AlertDialog(
+            onDismissRequest = { choosing = false },
+            title = { Text("Replace the system image?") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "The instance must stay stopped. Its data and settings are kept, but Android may not start with data from " +
+                            "a newer or different system. If the new ROM has no vendor.img, the current one stays.",
+                    )
+                    if (roms.isEmpty()) Text("There is no other imported system image. Add one with Import system.img in the ROMs tab.")
+                    roms.forEach { rom ->
+                        TextButton(
+                            onClick = {
+                                choosing = false
+                                onReplace(rom)
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) { Text("Use ${rom.displayName} (Android ${rom.androidVersion})") }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { choosing = false }) { Text("Cancel") } },
         )
     }
 }

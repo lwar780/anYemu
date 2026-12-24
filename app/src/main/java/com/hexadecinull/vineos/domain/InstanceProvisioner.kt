@@ -13,13 +13,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 data class ProvisionProgress(val fraction: Float, val step: String)
 
-data class VromManifest(val supportedAbis: List<String>, val sha256: Map<String, String>) {
+data class VromManifest(
+    val supportedAbis: List<String>,
+    val sha256: Map<String, String>,
+    val kind: String? = null,
+    val systemSource: String? = null,
+    val vendorSource: String? = null,
+) {
+    // Made from a picked system.img rather than a .vrom
+    val isRawSystem: Boolean get() = kind == RawRomManifest.KIND
+
     // True when the ROM only has 32-bit ARM userspace
     val isArm32Only: Boolean get() = supportedAbis.isNotEmpty() &&
         supportedAbis.none { it == "arm64-v8a" } &&
@@ -31,12 +41,18 @@ data class VromManifest(val supportedAbis: List<String>, val sha256: Map<String,
             VromManifest(
                 supportedAbis = root["supportedAbis"]?.jsonArray?.map { it.jsonPrimitive.content }.orEmpty(),
                 sha256 = root["sha256"]?.jsonObject?.mapValues { it.value.jsonPrimitive.content }.orEmpty(),
+                kind = root["kind"]?.jsonPrimitive?.contentOrNull,
+                systemSource = root["systemSource"]?.jsonPrimitive?.contentOrNull,
+                vendorSource = root["vendorSource"]?.jsonPrimitive?.contentOrNull,
             )
         }.getOrDefault(VromManifest(emptyList(), emptyMap()))
     }
 }
 
-// Unpacks a .vrom into a new instance directory. The guest's own kernel entry is skipped, guests run on the phone's kernel.
+// What an instance made from a raw system.img runs on, for the UI
+data class RawImageOrigin(val system: String, val vendor: String)
+
+// Unpacks a .vrom into a new instance directory, or links it to the images of a raw ROM. The guest's own kernel entry is skipped, guests run on the phone's kernel.
 @Singleton
 class InstanceProvisioner @Inject constructor(@ApplicationContext private val context: Context) {
     val instancesDir: File = File(context.filesDir, "instances").also { it.mkdirs() }
@@ -49,6 +65,12 @@ class InstanceProvisioner @Inject constructor(@ApplicationContext private val co
         withContext(Dispatchers.IO) {
             val dir = instanceDir(instanceId)
             try {
+                if (RawRomStore.isRawRom(vrom.path)) {
+                    if (dir.exists()) throw IOException("The instance folder already exists")
+                    RawInstance.create(checkNotNull(vrom.parentFile), dir)
+                    onProgress(ProvisionProgress(1f, "Linking the system image"))
+                    return@withContext Result.success(dir)
+                }
                 ZipFile(vrom).use { zip ->
                     val manifestEntry = zip.getEntry(MANIFEST) ?: throw IOException("This ROM file has no manifest.json")
                     val manifestText = zip.getInputStream(manifestEntry).bufferedReader().use { it.readText() }
@@ -107,6 +129,30 @@ class InstanceProvisioner @Inject constructor(@ApplicationContext private val co
     fun readManifest(instanceDir: File): VromManifest {
         val f = File(instanceDir, MANIFEST)
         return if (f.isFile) VromManifest.parse(f.readText()) else VromManifest(emptyList(), emptyMap())
+    }
+
+    // Null for instances made from a .vrom
+    suspend fun rawImageOrigin(instanceDir: File): RawImageOrigin? = withContext(Dispatchers.IO) {
+        val manifest = readManifest(instanceDir).takeIf { it.isRawSystem } ?: return@withContext null
+        RawImageOrigin(
+            system = manifest.systemSource ?: "system.img",
+            vendor = when {
+                !File(instanceDir, "vendor.img").isFile -> "None, only what system.img contains"
+                else -> {
+                    val hash = manifest.sha256["vendor.img"]?.take(8)?.let { " (sha256 $it…)" }.orEmpty()
+                    (manifest.vendorSource ?: "vendor.img of unknown origin") + hash
+                }
+            },
+        )
+    }
+
+    // Points a stopped instance at a raw ROM's images. Everything else in its folder stays.
+    suspend fun replaceSystemImage(instanceDir: File, systemImage: File, running: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            RawInstance.replaceBlocker(instanceDir, running)?.let { throw IOException(it) }
+            if (!RawRomStore.isRawRom(systemImage.path)) throw IOException("Only ROMs imported from a system.img can be used here")
+            RawInstance.replaceSystem(instanceDir, checkNotNull(systemImage.parentFile))
+        }
     }
 
     companion object {
