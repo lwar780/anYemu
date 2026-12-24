@@ -144,6 +144,9 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs zlib1g-dev
           sh app/src/main/cpp/tests/native/run_rootless_tests.sh
 
+      - name: Fetch guest browser (FOSS Browser, F-Droid)
+        run: bash scripts/rootless/fetch-browser.sh --lib-so
+
       - name: Build debug APK
         run: |
           set -o pipefail
