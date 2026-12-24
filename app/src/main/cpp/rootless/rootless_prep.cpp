@@ -1737,6 +1737,25 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char cbnz_loopback[4] = {0x48, 0x0a, 0x00, 0x35};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0x1227c,
                        cbnz_loopback, nop, sizeof nop);
+
+        // OneUI 9.5 (CP4A.261205.008, Android 17) equivalents. Same intent, different offsets:
+        // libservice-connectivity.so: ClatCoordinator JNI_OnLoad BPF/APEX check abort + ringbuf aborts.
+        static const unsigned char oneui_beq_clat[4] = {0x00, 0x0a, 0x00, 0x54};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xbd2c,
+                       oneui_beq_clat, nop, sizeof nop);
+        static const unsigned char oneui_cbnz_ringbuf[4] = {0xe8, 0x01, 0x00, 0x35};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xf340,
+                       oneui_cbnz_ringbuf, nop, sizeof nop);
+        static const unsigned char oneui_cbnz_loopback[4] = {0x88, 0x0a, 0x00, 0x35};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0x11ea0,
+                       oneui_cbnz_loopback, nop, sizeof nop);
+        // OneUI puts the BpfMap JNI in libnet_utils_device_common_bpfjni.so; skip KeySize/ValueSize checks.
+        const std::string oneui_bpfjni =
+            R + "/apex/com.android.tethering/lib64/libnet_utils_device_common_bpfjni.so";
+        static const unsigned char oneui_bne_key[4] = {0x41, 0x0a, 0x00, 0x54};
+        static const unsigned char oneui_bne_val[4] = {0xc1, 0x05, 0x00, 0x54};
+        (void)patch_at(oneui_bpfjni, 0x8624, oneui_bne_key, nop, sizeof nop);
+        (void)patch_at(oneui_bpfjni, 0x86c0, oneui_bne_val, nop, sizeof nop);
     }
     keep_guest_awake(l);
     reset_coloros_boot_monitor_mode(l);
