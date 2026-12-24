@@ -195,7 +195,8 @@
       "disable_packages": [
         "com.qti.phone",
         "com.qualcomm.qti.telephonyservice",
-        "com.android.phone"
+        "com.android.phone",
+        "com.google.android.gms"
       ],
       "notes": "ColorOS 17 (PLG110 GSI): strip unsatisfiable casefolding/apexd/keystore/odsign/bpf/kcmdline/memtag init waits and set casefolding/apex props.",
       "init_strip_waits": [
