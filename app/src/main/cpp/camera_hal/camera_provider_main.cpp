@@ -74,11 +74,10 @@ constexpr const char* kDeviceNamePrefix = "device@1.1/internal/";
 constexpr transaction_code_t TX_PROVIDER_SET_CALLBACK = FIRST_CALL_TRANSACTION + 0;
 constexpr transaction_code_t TX_PROVIDER_GET_VENDOR_TAGS = FIRST_CALL_TRANSACTION + 1;
 constexpr transaction_code_t TX_PROVIDER_GET_CAMERA_ID_LIST = FIRST_CALL_TRANSACTION + 2;
-constexpr transaction_code_t TX_PROVIDER_IS_SET_TORCH_MODE_SUPPORTED = FIRST_CALL_TRANSACTION + 3;
-constexpr transaction_code_t TX_PROVIDER_GET_CAMERA_DEVICE_INTERFACE = FIRST_CALL_TRANSACTION + 4;
-constexpr transaction_code_t TX_PROVIDER_NOTIFY_DEVICE_STATE_CHANGE = FIRST_CALL_TRANSACTION + 5;
-constexpr transaction_code_t TX_PROVIDER_GET_CONCURRENT_STREAMING_IDS = FIRST_CALL_TRANSACTION + 6;
-constexpr transaction_code_t TX_PROVIDER_IS_CONCURRENT_STREAM_SUPPORTED = FIRST_CALL_TRANSACTION + 7;
+constexpr transaction_code_t TX_PROVIDER_GET_CAMERA_DEVICE_INTERFACE = FIRST_CALL_TRANSACTION + 3;
+constexpr transaction_code_t TX_PROVIDER_NOTIFY_DEVICE_STATE_CHANGE = FIRST_CALL_TRANSACTION + 4;
+constexpr transaction_code_t TX_PROVIDER_GET_CONCURRENT_STREAMING_IDS = FIRST_CALL_TRANSACTION + 5;
+constexpr transaction_code_t TX_PROVIDER_IS_CONCURRENT_STREAM_SUPPORTED = FIRST_CALL_TRANSACTION + 6;
 
 // ICameraProviderCallback transactions
 constexpr transaction_code_t TX_PROV_CB_CAMERA_DEVICE_STATUS_CHANGE = FIRST_CALL_TRANSACTION + 0;
@@ -110,8 +109,8 @@ constexpr transaction_code_t TX_SESSION_SWITCH_TO_OFFLINE = FIRST_CALL_TRANSACTI
 constexpr transaction_code_t TX_SESSION_REPEATING_REQUEST_END = FIRST_CALL_TRANSACTION + 10;
 
 // ICameraDeviceCallback transactions
-constexpr transaction_code_t TX_DEV_CB_PROCESS_CAPTURE_RESULT = FIRST_CALL_TRANSACTION + 0;
-constexpr transaction_code_t TX_DEV_CB_NOTIFY = FIRST_CALL_TRANSACTION + 1;
+constexpr transaction_code_t TX_DEV_CB_NOTIFY = FIRST_CALL_TRANSACTION + 0;
+constexpr transaction_code_t TX_DEV_CB_PROCESS_CAPTURE_RESULT = FIRST_CALL_TRANSACTION + 1;
 
 constexpr transaction_code_t TX_GET_INTERFACE_VERSION = FIRST_CALL_TRANSACTION + 16777214;
 constexpr transaction_code_t TX_GET_INTERFACE_HASH = FIRST_CALL_TRANSACTION + 16777213;
@@ -1166,21 +1165,6 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
                 write_string(out, id);
             }
             return STATUS_OK;
-        }
-
-        case TX_PROVIDER_IS_SET_TORCH_MODE_SUPPORTED: {
-            bool supported = false;
-            {
-                std::lock_guard<std::mutex> lk(g_mu);
-                for (const auto& c : g_cameras) {
-                    if (c.flash_available) {
-                        supported = true;
-                        break;
-                    }
-                }
-            }
-            AParcel_writeInt32(out, EX_NONE);
-            return AParcel_writeBool(out, supported);
         }
 
         case TX_PROVIDER_GET_CAMERA_DEVICE_INTERFACE: {
