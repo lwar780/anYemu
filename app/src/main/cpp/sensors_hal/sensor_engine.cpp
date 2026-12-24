@@ -19,6 +19,8 @@ constexpr SensorTraits kTraits[] = {
      40000.0f, 0.01f, 0.1f, 0, 1000000, kFlagOnChange, 1},
     {kSensorTypeProximity, "android.sensor.proximity",
      5.0f, 1.0f, 0.1f, 0, 1000000, kFlagOnChange | kFlagWakeUp, 1},
+    {kSensorTypeRotationVector, "android.sensor.rotation_vector",
+     1.0f, 0.0001f, 0.5f, 20000, 1000000, kFlagContinuous, 4},
 };
 
 // SensorStatus: UNRELIABLE 0 .. ACCURACY_HIGH 3, NO_CONTACT -1; same values as
@@ -56,6 +58,7 @@ void SensorEngine::reset() {
         s.pending_flushes = 0;
         s.needs_initial = false;
         s.reported.clear();
+        s.last_sample_timestamp_ns = 0;
     }
 }
 
@@ -68,6 +71,7 @@ bool SensorEngine::activate(int32_t handle, bool enabled, int64_t now_ns) {
     s.pending_flushes = 0;
     s.next_due_ns = now_ns;
     s.needs_initial = enabled && s.traits->on_change();
+    s.last_sample_timestamp_ns = 0;
     return true;
 }
 
@@ -130,19 +134,24 @@ bool SensorEngine::collect(int64_t now_ns, const Sink& sink) {
         }
         if (!fresh || !wants_report(s) || now_ns < s.next_due_ns) continue;
 
-        // A changed on-change value carries the host's measurement time (same
-        // kernel, same CLOCK_BOOTTIME). Repeats of a held sample, and host
-        // timestamps that are in the future or not increasing, use "now".
+        // Fresh host samples carry the host's CLOCK_BOOTTIME measurement time
+        // (same kernel, same clock). Repeats of a held sample, initial on-change
+        // activation reports, and future/non-increasing host timestamps use "now".
         int64_t timestamp = now_ns;
-        if (s.traits->on_change() && !s.needs_initial &&
+        if (!s.needs_initial && s.sample.timestamp_ns != s.last_sample_timestamp_ns &&
             s.sample.timestamp_ns > s.last_timestamp_ns && s.sample.timestamp_ns <= now_ns) {
             timestamp = s.sample.timestamp_ns;
         }
 
-        EventFrame f = make_frame(handle, s.traits->type, timestamp,
-                                  s.traits->value_count == 3 ? PayloadTag::kVec3
-                                                             : PayloadTag::kScalar);
-        if (s.traits->value_count == 3) {
+        const PayloadTag tag = s.traits->value_count == 4
+                                   ? PayloadTag::kVec4
+                                   : (s.traits->value_count == 3 ? PayloadTag::kVec3
+                                                                 : PayloadTag::kScalar);
+        EventFrame f = make_frame(handle, s.traits->type, timestamp, tag);
+        if (s.traits->value_count == 4) {
+            f.value.vec4 = {s.sample.values[0], s.sample.values[1],
+                            s.sample.values[2], s.sample.values[3]};
+        } else if (s.traits->value_count == 3) {
             f.value.vec3 = {s.sample.values[0], s.sample.values[1], s.sample.values[2],
                             to_status(s.sample.accuracy)};
         } else {
@@ -151,6 +160,7 @@ bool SensorEngine::collect(int64_t now_ns, const Sink& sink) {
         if (!sink(f, wake_up)) return false;
 
         s.last_timestamp_ns = timestamp;
+        s.last_sample_timestamp_ns = s.sample.timestamp_ns;
         s.needs_initial = false;
         s.reported = s.sample.values;
         s.next_due_ns += s.period_ns;
@@ -165,6 +175,18 @@ bool SensorEngine::collect(int64_t now_ns, const Sink& sink) {
 bool SensorEngine::any_active() const {
     return std::any_of(states_.begin(), states_.end(),
                        [](const auto& e) { return e.second.active; });
+}
+std::vector<std::pair<int32_t, int32_t>> SensorEngine::active_demand() const {
+    std::vector<std::pair<int32_t, int32_t>> out;
+    for (const auto& [handle, s] : states_) {
+        (void)handle;
+        if (!s.active || !s.traits) continue;
+        const int64_t period_us = std::max<int64_t>(
+            s.traits->min_delay_us,
+            std::min<int64_t>(s.traits->max_delay_us, s.period_ns / 1000LL));
+        out.emplace_back(s.traits->type, static_cast<int32_t>(period_us));
+    }
+    return out;
 }
 
 int64_t SensorEngine::next_deadline(int64_t now_ns) const {

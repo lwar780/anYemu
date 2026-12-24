@@ -10,11 +10,14 @@
 #include "sensor_engine.h"
 #include "sensor_layout.h"
 #include "sensors_json_parser.h"
+#include "sensors_shm.h"
 
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <fstream>
+#include <sstream>
 #include <vector>
 
 using namespace vine::sensors;
@@ -264,6 +267,147 @@ void test_flush_and_reset() {
     assert(!h.engine.any_active() && h.collect(4) == 0);
     assert(h.engine.activate(8, true, 5) && h.collect(5) == 1);  // reports again
 }
+void test_continuous_preserves_fresh_host_timestamp() {
+    Harness h;
+    // Initial sample at t=100ms, host ts=90ms.
+    h.feed("{\"timestamp_ms\":100,\"available\":true,\"sensors\":{"
+           "\"accelerometer\":{\"present\":true,\"values\":[1,2,3],\"accuracy\":3,\"timestamp_ns\":90000000}}}",
+           100 * kMs);
+    assert(h.engine.batch(1, 20 * kMs));
+    assert(h.engine.activate(1, true, 100 * kMs));
+    // First emission after activate preserves fresh host timestamp (90ms <= 100ms).
+    assert(h.collect(100 * kMs) == 1);
+    assert(h.events[0].timestamp == 90 * kMs);
+
+    // Held repeat (same host timestamp_ns) uses now (120ms).
+    assert(h.collect(120 * kMs) == 1);
+    assert(h.events[0].timestamp == 120 * kMs);
+
+    // Fresh sample with future host timestamp falls back to now (140ms).
+    h.feed("{\"timestamp_ms\":140,\"available\":true,\"sensors\":{"
+           "\"accelerometer\":{\"present\":true,\"values\":[4,5,6],\"accuracy\":3,\"timestamp_ns\":200000000}}}",
+           140 * kMs);
+    assert(h.collect(140 * kMs) == 1);
+    assert(h.events[0].timestamp == 140 * kMs);
+
+    // Fresh sample with valid host timestamp > last (140ms) and <= now (160ms) preserves host ts (155ms).
+    h.feed("{\"timestamp_ms\":160,\"available\":true,\"sensors\":{"
+           "\"accelerometer\":{\"present\":true,\"values\":[7,8,9],\"accuracy\":3,\"timestamp_ns\":155000000}}}",
+           160 * kMs);
+    assert(h.collect(160 * kMs) == 1);
+    assert(h.events[0].timestamp == 155 * kMs);
+    assert(h.events[0].value.vec3.x == 7.0f && h.events[0].value.vec3.z == 9.0f);
+}
+
+void test_rotation_vector_and_vec4() {
+    Harness h;
+    h.feed("{\"timestamp_ms\":1,\"available\":true,\"sensors\":{"
+           "\"rotation_vector\":{\"present\":true,\"values\":[0.1,0.2,0.3,0.9,0.05],"
+           "\"accuracy\":3,\"timestamp_ns\":1000000000}}}",
+           1000 * kMs);
+    assert(h.engine.batch(kSensorTypeRotationVector, 20 * kMs));
+    assert(h.engine.activate(kSensorTypeRotationVector, true, 1000 * kMs));
+    assert(h.collect(1000 * kMs) == 1);
+    const EventFrame& e = h.events[0];
+    assert(e.sensor_type == kSensorTypeRotationVector);
+    assert(e.tag == PayloadTag::kVec4);
+    assert(e.timestamp == 1000 * kMs);
+    assert(e.value.vec4.x == 0.1f && e.value.vec4.y == 0.2f &&
+           e.value.vec4.z == 0.3f && e.value.vec4.w == 0.9f);
+}
+
+void test_shm_decode_and_mmap() {
+    uint8_t buf[kShmTotalSize]{};
+    auto* hdr = reinterpret_cast<ShmHeader*>(buf);
+    hdr->magic = kShmMagic;
+    hdr->version = kShmVersion;
+    hdr->seq = 2;
+    hdr->slot_count = kShmSlotCount;
+    hdr->timestamp_ns = 5000 * kMs;
+    hdr->slot_stride = kShmSlotStride;
+    hdr->flags = kShmHeaderFlagAvailable;
+
+    auto* slots = reinterpret_cast<ShmSlot*>(buf + kShmHeaderSize);
+    slots[0].type = kSensorTypeAccelerometer;
+    slots[0].accuracy = 3;
+    slots[0].flags = kShmSlotFlagPresent | kShmSlotFlagHasSample;
+    slots[0].value_count = 3;
+    slots[0].timestamp_ns = 4990 * kMs;
+    slots[0].values[0] = 0.5f;
+    slots[0].values[1] = -0.5f;
+    slots[0].values[2] = 9.81f;
+    slots[0].sample_seq = 1;
+
+    slots[1].type = kSensorTypeRotationVector;
+    slots[1].accuracy = 2;
+    slots[1].flags = kShmSlotFlagPresent | kShmSlotFlagHasSample;
+    slots[1].value_count = 4;
+    slots[1].timestamp_ns = 4995 * kMs;
+    slots[1].values[0] = 0.0f;
+    slots[1].values[1] = 0.0f;
+    slots[1].values[2] = 0.707f;
+    slots[1].values[3] = 0.707f;
+    slots[1].sample_seq = 1;
+
+    SensorsSnapshot snap;
+    uint32_t seq = 0;
+    assert(decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    assert(seq == 2 && snap.available && snap.timestamp_ms == 5000);
+    assert(snap.sensors.size() == 2);
+    assert(snap.sensors[0].type == kSensorTypeAccelerometer && snap.sensors[0].values.size() == 3);
+    assert(snap.sensors[0].timestamp_ns == 4990 * kMs);
+    assert(snap.sensors[1].type == kSensorTypeRotationVector && snap.sensors[1].values.size() == 4);
+    assert(snap.sensors[1].values[3] == 0.707f);
+
+    // Odd sequence number (writer in progress) must be rejected.
+    hdr->seq = 3;
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq, 2));
+    hdr->seq = 4;
+
+    // Bad magic or truncated buffer must be rejected.
+    hdr->magic = 0x12345678u;
+    assert(!decode_shm_buffer(buf, sizeof(buf), snap, seq));
+    hdr->magic = kShmMagic;
+    assert(!decode_shm_buffer(buf, kShmTotalSize - 1, snap, seq));
+
+    // Real file mmap via ShmReader.
+    char tmpl[] = "/tmp/vine_sensors_shm_XXXXXX";
+    const int fd = mkstemp(tmpl);
+    assert(fd >= 0);
+    assert(::write(fd, buf, sizeof(buf)) == static_cast<ssize_t>(sizeof(buf)));
+    ::close(fd);
+
+    ShmReader reader;
+    assert(reader.open(tmpl));
+    assert(reader.peek_seq() == 4);
+    assert(reader.read_snapshot(snap, seq) && seq == 4);
+    reader.close();
+    ::unlink(tmpl);
+}
+
+void test_demand_format_and_atomic_write() {
+    Harness h;
+    h.feed(json(1, 0.0f, 10.0f, 1), 0);
+    assert(h.engine.batch(1, 20 * kMs));
+    assert(h.engine.activate(1, true, 0));
+    const auto demand = h.engine.active_demand();
+    assert(demand.size() == 1 && demand[0].first == 1 && demand[0].second == 20000);
+
+    const std::string formatted = format_sensor_demand(123456, demand);
+    assert(formatted == "v1 123456\n1 20000\n");
+
+    char dir_tmpl[] = "/tmp/vine_sensors_dir_XXXXXX";
+    char* dir = mkdtemp(dir_tmpl);
+    assert(dir != nullptr);
+    const std::string path = join_dir_file(dir, kSensorsDemandFileName);
+    assert(write_sensor_demand_atomic(path, formatted));
+    std::ifstream ifs(path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    assert(oss.str() == formatted);
+    ::unlink(path.c_str());
+    ::rmdir(dir);
+}
 
 }  // namespace
 
@@ -274,6 +418,10 @@ int main() {
     test_continuous();
     test_on_change();
     test_flush_and_reset();
+    test_continuous_preserves_fresh_host_timestamp();
+    test_rotation_vector_and_vec4();
+    test_shm_decode_and_mmap();
+    test_demand_format_and_atomic_write();
     std::puts("sensors HAL unit tests passed");
     return 0;
 }

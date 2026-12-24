@@ -12,6 +12,7 @@ constexpr int32_t kSensorTypeMagneticField = 2;
 constexpr int32_t kSensorTypeGyroscope = 4;
 constexpr int32_t kSensorTypeLight = 5;
 constexpr int32_t kSensorTypeProximity = 8;
+constexpr int32_t kSensorTypeRotationVector = 11;
 
 struct SensorSample {
     int32_t handle = 0;
@@ -39,6 +40,8 @@ bool read_sensors_json_file(const std::string& path, SensorsSnapshot& out);
 
 // Maps HostHardwareBridge sensor key -> Android Sensor.TYPE_* (0 if unknown).
 int32_t sensor_type_from_key(const std::string& key);
+// Maps Android Sensor.TYPE_* -> HostHardwareBridge sensor key (nullptr if unknown).
+const char* sensor_key_from_type(int32_t type);
 
 // Maps Android Sensor.TYPE_* -> stable sensor handle (>0).
 int32_t sensor_handle_from_type(int32_t type);

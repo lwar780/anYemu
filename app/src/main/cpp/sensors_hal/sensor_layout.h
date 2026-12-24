@@ -16,6 +16,7 @@ namespace vine::sensors {
 // SensorService aborts on a tag that does not match the sensor type.
 enum class PayloadTag : int8_t {
     kVec3 = 0,
+    kVec4 = 1,
     kMeta = 3,
     kScalar = 4,
 };
@@ -31,6 +32,9 @@ struct EventFrame {
             float x, y, z;
             int8_t status;  // SensorStatus
         } vec3;
+        struct {
+            float x, y, z, w;
+        } vec4;
         float scalar;
         int32_t meta_what;
         uint8_t raw[72];    // largest member: AdditionalInfo

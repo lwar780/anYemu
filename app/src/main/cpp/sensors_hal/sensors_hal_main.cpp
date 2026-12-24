@@ -26,6 +26,7 @@
 #include "sensor_engine.h"
 #include "sensor_layout.h"
 #include "sensors_json_parser.h"
+#include "sensors_shm.h"
 
 #include <aidl/android/hardware/common/fmq/MQDescriptor.h>
 #include <aidl/android/hardware/common/fmq/SynchronizedReadWrite.h>
@@ -74,6 +75,8 @@ constexpr const char* kInterfaceHash = "8cdc9f2ea08fd57e6c60a600fea28a51a2ff12f9
 // The file changes once per second; checking its mtime more often keeps the
 // added latency below that.
 constexpr int64_t kFilePollNs = 250'000'000;
+constexpr int64_t kShmPollNs = 10'000'000;
+constexpr int64_t kShmReopenNs = 1'000'000'000;
 constexpr int64_t kQueueFullRetryNs = 20'000'000;
 constexpr auto kStartupWait = std::chrono::seconds(5);
 
@@ -126,10 +129,20 @@ int64_t boottime_ns() {
 
 class SensorsHal {
 public:
-    explicit SensorsHal(std::string json_path) : json_path_(std::move(json_path)) {}
+    explicit SensorsHal(std::string json_path, std::string shm_path = "", std::string demand_path = "")
+        : json_path_(std::move(json_path)),
+          shm_path_(shm_path.empty()
+                        ? vine::sensors::join_dir_file(vine::sensors::dir_of_path(json_path_),
+                                                       vine::sensors::kSensorsShmFileName)
+                        : std::move(shm_path)),
+          demand_path_(demand_path.empty()
+                           ? vine::sensors::join_dir_file(vine::sensors::dir_of_path(json_path_),
+                                                          vine::sensors::kSensorsDemandFileName)
+                           : std::move(demand_path)) {}
 
     const std::string& json_path() const { return json_path_; }
-
+    const std::string& shm_path() const { return shm_path_; }
+    const std::string& demand_path() const { return demand_path_; }
     void start() { std::thread([this] { run(); }).detach(); }
 
     // SensorService reads the list once at startup, so give the host bridge a
@@ -168,7 +181,9 @@ public:
 
     bool activate(int32_t handle, bool enabled) {
         std::lock_guard<std::mutex> lock(mu_);
-        const bool ok = engine_.activate(handle, enabled, boottime_ns());
+        const int64_t now = boottime_ns();
+        const bool ok = engine_.activate(handle, enabled, now);
+        if (ok) write_demand_locked(now);
         cv_.notify_one();
         return ok;
     }
@@ -176,10 +191,10 @@ public:
     bool batch(int32_t handle, int64_t period_ns) {
         std::lock_guard<std::mutex> lock(mu_);
         const bool ok = engine_.batch(handle, period_ns);
+        if (ok) write_demand_locked(boottime_ns());
         cv_.notify_one();
         return ok;
     }
-
     bool flush(int32_t handle) {
         std::lock_guard<std::mutex> lock(mu_);
         const bool ok = engine_.flush(handle);
@@ -192,6 +207,7 @@ public:
                     ndk::SpAIBinder callback) {
         std::lock_guard<std::mutex> lock(mu_);
         engine_.reset();
+        write_demand_locked(boottime_ns());
         events_.unmap();
         wake_locks_.unmap();
         callback_ = std::move(callback);
@@ -220,9 +236,10 @@ public:
 
     void dump(int fd) {
         std::lock_guard<std::mutex> lock(mu_);
-        dprintf(fd, "vine_sensors_hal json=%s queue=%zu unread=%zu written=%llu refused=%llu "
-                    "unacked_wake=%lld\n",
-                json_path_.c_str(), events_.capacity(), events_.available_to_read(),
+        dprintf(fd, "vine_sensors_hal json=%s shm=%s(%s,seq=%u) queue=%zu unread=%zu "
+                    "written=%llu refused=%llu unacked_wake=%lld\n",
+                json_path_.c_str(), shm_path_.c_str(), shm_.is_open() ? "open" : "fallback",
+                last_shm_seq_, events_.capacity(), events_.available_to_read(),
                 static_cast<unsigned long long>(written_),
                 static_cast<unsigned long long>(refused_),
                 static_cast<long long>(unacked_wake_events_));
@@ -240,13 +257,22 @@ private:
     void run() {
         std::unique_lock<std::mutex> lock(mu_);
         int64_t next_poll = 0;
+        int64_t next_shm_reopen = 0;
         for (;;) {
             if (!events_.mapped() || !engine_.any_active()) {
                 cv_.wait(lock);
+                next_poll = 0;
                 continue;
             }
             int64_t now = boottime_ns();
-            if (now >= next_poll) {
+            if (now >= next_shm_reopen) {
+                shm_.refresh_if_replaced(shm_path_);
+                next_shm_reopen = now + kShmReopenNs;
+            }
+            if (shm_.is_open()) {
+                read_shm_if_changed(now);
+                next_poll = now + kShmPollNs;
+            } else if (now >= next_poll) {
                 read_if_changed(now);
                 next_poll = now + kFilePollNs;
             }
@@ -285,6 +311,25 @@ private:
         file_mtime_ = st.st_mtim;
         engine_.update(snap, now);
     }
+    void read_shm_if_changed(int64_t now) {
+        const uint32_t seq = shm_.peek_seq();
+        if (seq == last_shm_seq_ && has_shm_snapshot_) return;
+        SensorsSnapshot snap;
+        uint32_t read_seq = 0;
+        if (!shm_.read_snapshot(snap, read_seq)) return;
+        if (has_shm_snapshot_ && read_seq == last_shm_seq_) return;
+        last_shm_seq_ = read_seq;
+        has_shm_snapshot_ = true;
+        engine_.update(snap, now);
+    }
+
+    void write_demand_locked(int64_t now_ns) const {
+        const auto demand = engine_.active_demand();
+        const std::string body = vine::sensors::format_sensor_demand(now_ns, demand);
+        if (!vine::sensors::write_sensor_demand_atomic(demand_path_, body)) {
+            LOGW("failed to write %s", demand_path_.c_str());
+        }
+    }
 
     // SensorService acknowledges wake-up events here. The count is only
     // informational, but the queue must be emptied or its writes start failing.
@@ -296,6 +341,11 @@ private:
     }
 
     const std::string json_path_;
+    const std::string shm_path_;
+    const std::string demand_path_;
+    vine::sensors::ShmReader shm_;
+    uint32_t last_shm_seq_ = 0;
+    bool has_shm_snapshot_ = false;
     std::mutex mu_;
     std::condition_variable cv_;
     vine::sensors::SensorEngine engine_;
@@ -477,6 +527,8 @@ int dump_file_stdout(const std::string& path) {
 int main(int argc, char** argv) {
     const char* env_path = std::getenv("VINE_SENSORS_JSON");
     std::string json_path = (env_path && *env_path) ? env_path : kDefaultSensorsJson;
+    const char* env_shm = std::getenv("VINE_SENSORS_SHM");
+    std::string shm_path = (env_shm && *env_shm) ? env_shm : "";
 
     if (argc > 1 && std::strcmp(argv[1], "--dump") == 0) {
         if (argc > 2) json_path = argv[2];
@@ -486,7 +538,7 @@ int main(int argc, char** argv) {
     PlatformBinder platform;
     if (!platform.load()) return 1;
 
-    SensorsHal hal(json_path);
+    SensorsHal hal(json_path, shm_path);
 
     AIBinder_Class* cls = AIBinder_Class_define(kSensorsDescriptor, on_create, on_destroy, on_transact);
     if (!cls) {

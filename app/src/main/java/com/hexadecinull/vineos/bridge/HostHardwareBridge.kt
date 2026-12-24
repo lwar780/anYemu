@@ -22,9 +22,11 @@ import android.net.Uri
 import android.nfc.NfcAdapter
 import android.os.Build
 import android.os.Bundle
+import android.os.FileObserver
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -127,6 +129,15 @@ class HostHardwareBridge(
 
     private val sensorReadings = ConcurrentHashMap<Int, SensorReading>()
     private val availableSensorNames = ConcurrentHashMap<Int, String>()
+    private val sensorSampleSeqs = ConcurrentHashMap<Int, AtomicInteger>()
+    private val sensorShmWriters = ConcurrentHashMap<String, SensorsShmWriter>()
+    private val demandObservers = HashMap<String, FileObserver>()
+    @Volatile
+    private var registeredSensorPeriods: Map<Int, Int> = emptyMap()
+    @Volatile
+    private var sensorAvailabilityDirty = true
+    @Volatile
+    private var shmModeActive = false
 
     @Volatile
     private var lastBtAction: String = ""
@@ -153,7 +164,7 @@ class HostHardwareBridge(
         object : SensorEventListener {
             override fun onSensorChanged(event: SensorEvent) {
                 val sensor = event.sensor ?: return
-                sensorReadings[sensor.type] =
+                val reading =
                     SensorReading(
                         type = sensor.type,
                         name = sensorTypeKey(sensor.type),
@@ -161,8 +172,26 @@ class HostHardwareBridge(
                         accuracy = event.accuracy,
                         timestampNs = event.timestamp,
                     )
+                sensorReadings[sensor.type] = reading
+                val seq = sensorSampleSeqs.computeIfAbsent(sensor.type) { AtomicInteger(0) }.incrementAndGet()
+                val slotIndex = TRACKED_SENSOR_TYPES.indexOf(sensor.type)
+                if (slotIndex >= 0 && sensorShmWriters.isNotEmpty()) {
+                    val slot =
+                        SensorsShmProtocol.SlotState(
+                            type = sensor.type,
+                            present = availableSensorNames.containsKey(sensor.type),
+                            hasSample = true,
+                            accuracy = reading.accuracy,
+                            timestampNs = reading.timestampNs,
+                            values = reading.values,
+                            sampleSeq = seq,
+                        )
+                    val nowBootNs = SystemClock.elapsedRealtimeNanos()
+                    for (writer in sensorShmWriters.values) {
+                        writer.writeSlot(slotIndex, nowBootNs, slot)
+                    }
+                }
             }
-
             override fun onAccuracyChanged(
                 sensor: Sensor?,
                 accuracy: Int,
@@ -309,6 +338,7 @@ class HostHardwareBridge(
 
         handler?.removeCallbacksAndMessages(null)
         unregisterSensors()
+        releaseSensorResources()
         unregisterLocation()
         foregroundActivityRef?.get()?.let { activity ->
             if (nfcReaderActive) {
@@ -330,6 +360,7 @@ class HostHardwareBridge(
         if (rootlessDirs.isEmpty()) {
             // Release listeners and any stale torch when no instance is active to conserve battery.
             if (sensorsRegistered) unregisterSensors()
+            releaseSensorResources()
             if (locationRegistered) unregisterLocation()
             stateChangeTracker.clear()
             statsNotifier.clear()
@@ -342,7 +373,11 @@ class HostHardwareBridge(
             )
         }
 
-        ensureSensorsRegistered()
+        val nowBootNs = SystemClock.elapsedRealtimeNanos()
+        ensureSensorAvailabilityLoaded()
+        reconcileSensorObservers(rootlessDirs)
+        reconcileSensorRegistration(rootlessDirs)
+        syncSensorShmWriters(rootlessDirs, nowBootNs)
         ensureLocationRegistered()
 
         val nowMs = System.currentTimeMillis()
@@ -377,7 +412,13 @@ class HostHardwareBridge(
             if (writeJsonIfChanged("$keyPrefix:location.json", File(runDir, "location.json"), locationJson, locationFingerprint, nowMs)) {
                 anyStateChanged = true
             }
-            if (writeJsonIfChanged("$keyPrefix:sensors.json", File(runDir, "sensors.json"), sensorsJson, sensorsFingerprint, nowMs)) {
+            val effectiveSensorsFingerprint =
+                if (shmModeActive) {
+                    "shm:${availableSensorNames.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" }}"
+                } else {
+                    sensorsFingerprint
+                }
+            if (writeJsonIfChanged("$keyPrefix:sensors.json", File(runDir, "sensors.json"), sensorsJson, effectiveSensorsFingerprint, nowMs)) {
                 anyStateChanged = true
             }
             if (writeJsonIfChanged("$keyPrefix:telephony.json", File(runDir, "telephony.json"), telephonyJson, telephonyFingerprint, nowMs)) {
@@ -428,36 +469,169 @@ class HostHardwareBridge(
     // Sensors
     // -------------------------------------------------------------------------
 
-    private fun ensureSensorsRegistered() {
-        if (sensorsRegistered) return
+    private fun ensureSensorAvailabilityLoaded() {
+        val manager = sensorManager ?: return
+        if (availableSensorNames.isNotEmpty() && !sensorAvailabilityDirty) return
+        val next = LinkedHashMap<Int, String>()
+        for (type in TRACKED_SENSOR_TYPES) {
+            val sensor = runCatching { manager.getDefaultSensor(type) }.getOrNull() ?: continue
+            next[type] = sensor.name ?: sensorTypeKey(type)
+        }
+        if (availableSensorNames != next) {
+            availableSensorNames.clear()
+            availableSensorNames.putAll(next)
+        }
+        sensorAvailabilityDirty = false
+    }
+
+    private fun reconcileSensorObservers(rootlessDirs: List<File>) {
+        val activeRunPaths = HashSet<String>()
+        for (rootlessDir in rootlessDirs) {
+            val runDir = File(rootlessDir, "run")
+            if (!runDir.exists() && !runDir.mkdirs()) continue
+            val path = runDir.absolutePath
+            activeRunPaths.add(path)
+            if (demandObservers.containsKey(path)) continue
+            val mask =
+                FileObserver.CREATE or
+                    FileObserver.CLOSE_WRITE or
+                    FileObserver.MOVED_TO or
+                    FileObserver.DELETE
+            @Suppress("DEPRECATION")
+            val observer =
+                object : FileObserver(path, mask) {
+                    override fun onEvent(
+                        event: Int,
+                        relativePath: String?,
+                    ) {
+                        if (relativePath == SensorDemand.FILE_NAME) {
+                            workerHandler?.post {
+                                if (!running) return@post
+                                val dirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
+                                reconcileSensorRegistration(dirs)
+                            }
+                        }
+                    }
+                }
+            runCatching { observer.startWatching() }
+            demandObservers[path] = observer
+        }
+        val stale = demandObservers.keys.filter { !activeRunPaths.contains(it) }
+        for (path in stale) {
+            runCatching { demandObservers.remove(path)?.stopWatching() }
+        }
+    }
+
+    private fun reconcileSensorRegistration(rootlessDirs: List<File>) {
         val manager = sensorManager ?: return
         val handler = workerHandler ?: return
+        val demands =
+            rootlessDirs.map { rootlessDir ->
+                SensorDemand.readFile(File(rootlessDir, "run"))
+            }
+        val plan =
+            SensorDemand.resolveRegistration(
+                demands = demands,
+                trackedTypes = TRACKED_SENSOR_TYPES,
+                legacyPeriodUs = SensorDemand.LEGACY_FALLBACK_PERIOD_US,
+            )
+        shmModeActive = plan.shmModeActive
+        if (!SensorDemand.shouldReregister(registeredSensorPeriods, plan.periodsUs)) {
+            return
+        }
 
-        availableSensorNames.clear()
-        var registeredCount = 0
-        for (type in TRACKED_SENSOR_TYPES) {
+        unregisterSensors()
+        if (plan.periodsUs.isEmpty()) {
+            return
+        }
+
+        val registered = LinkedHashMap<Int, Int>()
+        for ((type, periodUs) in plan.periodsUs) {
             val sensor = runCatching { manager.getDefaultSensor(type) }.getOrNull() ?: continue
             val ok =
                 runCatching {
                     manager.registerListener(
                         sensorListener,
                         sensor,
-                        SensorManager.SENSOR_DELAY_NORMAL,
+                        periodUs,
+                        0,
                         handler,
                     )
                 }.getOrDefault(false)
             if (ok) {
                 availableSensorNames[type] = sensor.name ?: sensorTypeKey(type)
-                registeredCount++
+                registered[type] = periodUs
             }
         }
-        sensorsRegistered = registeredCount > 0
+        registeredSensorPeriods = registered
+        sensorsRegistered = registered.isNotEmpty()
+    }
+
+    private fun syncSensorShmWriters(
+        rootlessDirs: List<File>,
+        nowBootNs: Long,
+    ) {
+        val activeKeys = HashSet<String>()
+        val slots = buildSensorShmSlots()
+        val available = sensorManager != null
+        for (rootlessDir in rootlessDirs) {
+            val runDir = File(rootlessDir, "run")
+            if (!runDir.exists() && !runDir.mkdirs()) continue
+            val key = runDir.absolutePath
+            activeKeys.add(key)
+            val writer =
+                sensorShmWriters.computeIfAbsent(key) {
+                    SensorsShmWriter(File(runDir, SensorsShmProtocol.FILE_NAME))
+                }
+            writer.writeFull(nowBootNs, available, slots)
+        }
+        val stale = sensorShmWriters.keys.filter { !activeKeys.contains(it) }
+        for (key in stale) {
+            sensorShmWriters.remove(key)?.close()
+        }
+    }
+
+    private fun buildSensorShmSlots(): List<SensorsShmProtocol.SlotState> {
+        val slots = ArrayList<SensorsShmProtocol.SlotState>(TRACKED_SENSOR_TYPES.size)
+        for (type in TRACKED_SENSOR_TYPES) {
+            val reading = sensorReadings[type]
+            val present = availableSensorNames.containsKey(type)
+            val seq = sensorSampleSeqs[type]?.get() ?: 0
+            slots.add(
+                SensorsShmProtocol.SlotState(
+                    type = type,
+                    present = present,
+                    hasSample = reading != null,
+                    accuracy = reading?.accuracy ?: 0,
+                    timestampNs = reading?.timestampNs ?: 0L,
+                    values = reading?.values ?: FloatArray(0),
+                    sampleSeq = seq,
+                ),
+            )
+        }
+        return slots
     }
 
     private fun unregisterSensors() {
-        val manager = sensorManager ?: return
-        runCatching { manager.unregisterListener(sensorListener) }
+        val manager = sensorManager
+        if (manager != null) {
+            runCatching { manager.unregisterListener(sensorListener) }
+        }
+        registeredSensorPeriods = emptyMap()
         sensorsRegistered = false
+    }
+
+    private fun releaseSensorResources() {
+        for (observer in demandObservers.values) {
+            runCatching { observer.stopWatching() }
+        }
+        demandObservers.clear()
+        for (writer in sensorShmWriters.values) {
+            runCatching { writer.close() }
+        }
+        sensorShmWriters.clear()
+        shmModeActive = false
+        sensorAvailabilityDirty = true
     }
 
     private fun buildSensorsJson(nowMs: Long): JSONObject {
@@ -500,6 +674,7 @@ class HostHardwareBridge(
             Sensor.TYPE_MAGNETIC_FIELD -> "magnetic_field"
             Sensor.TYPE_LIGHT -> "light"
             Sensor.TYPE_PROXIMITY -> "proximity"
+            Sensor.TYPE_ROTATION_VECTOR -> "rotation_vector"
             else -> "sensor_$type"
         }
 
@@ -1243,6 +1418,7 @@ class HostHardwareBridge(
                 Sensor.TYPE_MAGNETIC_FIELD,
                 Sensor.TYPE_LIGHT,
                 Sensor.TYPE_PROXIMITY,
+                Sensor.TYPE_ROTATION_VECTOR,
             )
     }
 }

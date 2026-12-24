@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace vine::sensors {
@@ -46,6 +47,7 @@ public:
         int64_t period_ns = 0;
         int64_t next_due_ns = 0;
         int64_t last_timestamp_ns = 0;
+        int64_t last_sample_timestamp_ns = 0;
         uint32_t pending_flushes = 0;
         bool needs_initial = false;  // on-change: report current value once
         SensorSample sample;         // latest host reading, values empty if none
@@ -69,6 +71,7 @@ public:
     bool any_active() const;
     // Earliest time collect() has something to do, INT64_MAX if nothing is pending.
     int64_t next_deadline(int64_t now_ns) const;
+    std::vector<std::pair<int32_t, int32_t>> active_demand() const;
 
     const std::map<int32_t, State>& states() const { return states_; }
 

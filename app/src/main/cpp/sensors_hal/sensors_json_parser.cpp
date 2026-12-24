@@ -15,6 +15,7 @@ const char* const kTrackedKeys[] = {
     "magnetic_field",
     "light",
     "proximity",
+    "rotation_vector",
 };
 
 void skip_ws(const char*& p) {
@@ -126,7 +127,19 @@ int32_t sensor_type_from_key(const std::string& key) {
     if (key == "gyroscope") return kSensorTypeGyroscope;
     if (key == "light") return kSensorTypeLight;
     if (key == "proximity") return kSensorTypeProximity;
+    if (key == "rotation_vector") return kSensorTypeRotationVector;
     return 0;
+}
+const char* sensor_key_from_type(int32_t type) {
+    switch (type) {
+        case kSensorTypeAccelerometer: return "accelerometer";
+        case kSensorTypeMagneticField: return "magnetic_field";
+        case kSensorTypeGyroscope: return "gyroscope";
+        case kSensorTypeLight: return "light";
+        case kSensorTypeProximity: return "proximity";
+        case kSensorTypeRotationVector: return "rotation_vector";
+        default: return nullptr;
+    }
 }
 
 int32_t sensor_handle_from_type(int32_t type) {
