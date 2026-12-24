@@ -42,20 +42,59 @@ void scan_flattened_apexes() {
     std::sort(g_apexes.begin(), g_apexes.end());
 }
 
+// Mirrors apexd's per-partition ApexInfo.partition. VintfObject merges a
+// system-APEX VINTF fragment into the framework manifest and a vendor-APEX
+// fragment into the device manifest; a fragment whose schema type does not
+// match the target manifest makes the whole manifest parse fail. Flattened
+// APEXes lose their source partition directory, so infer it from the VINTF
+// fragment type the APEX ships (device -> VENDOR, framework -> SYSTEM).
+std::string apex_partition(const std::string& name) {
+    const std::string dir = "/apex/" + name + "/etc/vintf";
+    DIR* d = opendir(dir.c_str());
+    if (!d) return "SYSTEM";
+    std::string result = "SYSTEM";
+    while (dirent* e = readdir(d)) {
+        if (e->d_name[0] == '.') continue;
+        const std::string p = dir + "/" + e->d_name;
+        FILE* f = std::fopen(p.c_str(), "rb");
+        if (!f) continue;
+        char buf[4096];
+        size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        buf[n] = '\0';
+        if (std::strstr(buf, "type=\"device\"")) {
+            result = "VENDOR";
+            break;
+        }
+        if (std::strstr(buf, "type=\"framework\"")) result = "SYSTEM";
+    }
+    closedir(d);
+    return result;
+}
+
+int apex_partition_enum(const std::string& partition) {
+    if (partition == "SYSTEM_EXT") return 1;
+    if (partition == "PRODUCT") return 2;
+    if (partition == "VENDOR") return 3;
+    if (partition == "ODM") return 4;
+    return 0;  // SYSTEM
+}
+
 void write_apex_info_list_xml() {
     const char* tmp = "/apex/apex-info-list.xml.tmp";
     FILE* f = std::fopen(tmp, "wb");
     if (!f) return;
     std::fprintf(f, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n");
     for (const auto& n : g_apexes) {
+        const std::string partition = apex_partition(n);
         std::fprintf(
             f,
             "    <apex-info moduleName=\"%s\" modulePath=\"/apex/%s\" "
             "preinstalledModulePath=\"/system/apex/%s\" versionCode=\"1\" "
             "versionName=\"1\" isFactory=\"true\" isActive=\"true\" "
             "lastUpdateMillis=\"0\" provideSharedApexLibs=\"false\" "
-            "activeApexChanged=\"false\" partition=\"SYSTEM\" />\n",
-            n.c_str(), n.c_str(), n.c_str());
+            "activeApexChanged=\"false\" partition=\"%s\" />\n",
+            n.c_str(), n.c_str(), n.c_str(), partition.c_str());
     }
     std::fprintf(f, "</apex-info-list>\n");
     std::fclose(f);
@@ -78,7 +117,7 @@ void write_apex_info(AParcel* out, const std::string& name) {
     AParcel_writeBool(out, true);   // isActive
     AParcel_writeBool(out, false);  // hasClassPathJars
     AParcel_writeBool(out, false);  // activeApexChanged
-    AParcel_writeInt32(out, 0);     // Partition.SYSTEM
+    AParcel_writeInt32(out, apex_partition_enum(apex_partition(name)));  // Partition
 
     const int32_t end = AParcel_getDataPosition(out);
     AParcel_setDataPosition(out, start);
