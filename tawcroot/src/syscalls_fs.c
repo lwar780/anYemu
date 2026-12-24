@@ -1294,6 +1294,10 @@ static long handle_faccessat(const tawcroot_syscall_args *args, ucontext_t *uc)
 		     (memcmp(p, "/my_", 4) == 0) ||
 		     (memcmp(p, "/odm/", 5) == 0) ||
 		     (memcmp(p, "/oem/", 5) == 0) ||
+		     /* User apps installed by pm under /data/app: the rootless
+		      * fs is app-owned, so access(W_OK) would succeed and ART's
+		      * `Writable dex file ... is not allowed` rejects the APK. */
+		     (memcmp(p, "/data/app/", 10) == 0) ||
 		     /* Samsung/OneUI partitions and *_dlkm modules. */
 		     (memcmp(p, "/prism/", 7) == 0) ||
 		     (memcmp(p, "/optics/", 8) == 0) ||
