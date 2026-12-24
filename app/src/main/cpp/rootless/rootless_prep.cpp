@@ -2334,9 +2334,19 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char bl_close[4]    = {0xba, 0x9a, 0x00, 0x94};
         static const unsigned char str_fd_m1[4]   = {0x09, 0x11, 0x00, 0xb9};
         static const unsigned char nop[4]         = {0x1f, 0x20, 0x03, 0xd5};
+        static const unsigned char bl_shutdown[4] = {0x0f, 0xea, 0xff, 0x97};
+        static const unsigned char tbnz_gshut[4]  = {0xe8, 0x03, 0x00, 0x37};
         (void)patch_at(libbinder, 0x96254, strb_forked, nop, 4);
-        (void)patch_at(libbinder, 0x96258, bl_close,    nop, 4);
-        (void)patch_at(libbinder, 0x96264, str_fd_m1,   nop, 4);
+        /* Drop the parent's IPCThreadState TLS (created in zygote at uid 0)
+         * so the child builds a fresh one with clearCaller() = getuid()
+         * (== the post-setresuid uid) instead of inheriting mCallingUid 0
+         * into local same-process binder calls. */
+        (void)patch_at(libbinder, 0x96258, bl_close, bl_shutdown, 4);
+        (void)patch_at(libbinder, 0x96258, nop, bl_shutdown, 4);  /* already-NOP'd rootfs */
+        (void)patch_at(libbinder, 0x96264, str_fd_m1, nop, 4);
+        /* IPCThreadState::shutdown() sets gShutdown; let self() still
+         * rebuild the TLS key/state in this (forked) process. */
+        (void)patch_at(libbinder, 0x51d1c, tbnz_gshut, nop, 4);
     }
     // Vivo's vibration JNI natives (SetTriggerVibrateIntensity,
     // getVibrationInfo) call android::getExtensionVibService(), which blocks
@@ -2353,6 +2363,17 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char mov_x0_zero[4] = {0x00, 0x00, 0x80, 0xd2};
         (void)patch_at(R + "/system/lib64/libvivo_servers.so", 0x1299c,
                        bl_wait, mov_x0_zero, 4);
+    }
+    // OriginOS libservice-connectivity JNI_OnLoad: Vivo's added ownership /
+    // mode checks in register_com_android_server_connectivity_ClatCoordinator
+    // set a failure flag that then branches to abort() (system_server dies
+    // SIGABRT while loading the tethering JNI). Skip the abort branch.
+    // Guarded on the b.eq encoding; skips on any other build.
+    {
+        static const unsigned char b_eq_abort[4] = {0x00, 0x0a, 0x00, 0x54};
+        static const unsigned char nop[4]        = {0x1f, 0x20, 0x03, 0xd5};
+        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so",
+                       0xb1b8, b_eq_abort, nop, 4);
     }
     // What first-stage init would have created; /dev/input empty for the
     // hwcomposer's FIFOs
