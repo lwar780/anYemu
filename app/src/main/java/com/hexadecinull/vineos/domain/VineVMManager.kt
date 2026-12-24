@@ -82,14 +82,7 @@ class VineVMManager @Inject constructor(
     // Waydroid images under tawcroot, no root needed (docs/rootless.md)
     private val rootlessHelper = HelperClient(scope, requireRoot = false) {
         val debugSocket = if (BuildConfig.DEBUG) File(context.filesDir, "rootless.sock").path else null
-        // Debug builds can hot-swap native libs (e.g. libtawcroot.so) from files/libtest without reinstalling the APK.
-        val devLibDir =
-            if (BuildConfig.DEBUG) {
-                File(context.filesDir, "libtest").takeIf { File(it, "libtawcroot.so").isFile }?.absolutePath
-            } else {
-                null
-            }
-        ProcessBuilder(HelperLauncher.rootlessCommand(devLibDir ?: context.applicationInfo.nativeLibraryDir, provisioner.instancesDir.path, debugSocket))
+        ProcessBuilder(HelperLauncher.rootlessCommand(context.applicationInfo.nativeLibraryDir, provisioner.instancesDir.path, debugSocket))
             .start()
     }
 

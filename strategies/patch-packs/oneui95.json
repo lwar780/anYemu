@@ -6,10 +6,22 @@
   "version": 1,
   "match": {
     "any": [
-      { "prop": "ro.build.fingerprint", "contains": "CP4A.261205.008" },
-      { "prop": "ro.build.fingerprint", "contains": ":17/CP4A.261205.008" },
-      { "prop": "ro.build.display.id", "contains": "CP4A.261205.008" },
-      { "prop": "ro.build.version.incremental", "contains": "CP4A.261205.008" }
+      {
+        "prop": "ro.build.fingerprint",
+        "contains": "CP4A.261205.008"
+      },
+      {
+        "prop": "ro.build.fingerprint",
+        "contains": ":17/CP4A.261205.008"
+      },
+      {
+        "prop": "ro.build.display.id",
+        "contains": "CP4A.261205.008"
+      },
+      {
+        "prop": "ro.build.version.incremental",
+        "contains": "CP4A.261205.008"
+      }
     ]
   },
   "patches": [
@@ -84,6 +96,14 @@
       "offset": "0xb5d18",
       "expect": "a0 3f 00 35",
       "replace": "1f 20 03 d5"
+    },
+    {
+      "id": "oneui95-netd-controllers-init-return",
+      "description": "netd Controllers::init return true immediately; skips Samsung/QTI BPF controller map init under rootless stubs.",
+      "file": "/system/bin/netd",
+      "offset": "0xb5c94",
+      "expect": "3f 23 03 d5 ff 43 06 d1",
+      "replace": "20 00 80 52 c0 03 5f d6"
     }
   ]
 }
