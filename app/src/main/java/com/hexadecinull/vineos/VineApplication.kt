@@ -116,6 +116,30 @@ class VineApplication : Application() {
                     setShowBadge(true)
                 },
             )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_STATS,
+                    "Guest Resource Stats",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Ongoing CPU and memory summary while a guest instance is running"
+                    setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
+                },
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_STATS_ALERTS,
+                    "Guest CPU Spike Alerts",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "Silent alerts when a guest process spikes CPU usage"
+                    setShowBadge(true)
+                    setSound(null, null)
+                    enableVibration(false)
+                },
+            )
         }
     }
 
@@ -123,5 +147,7 @@ class VineApplication : Application() {
         const val CHANNEL_VM_RUNNING = "vine_vm_running"
         const val CHANNEL_ROM_DOWNLOAD = "vine_rom_download"
         const val CHANNEL_HARDWARE_ALERTS = "vine_hardware_alerts"
+        const val CHANNEL_STATS = "vine_stats"
+        const val CHANNEL_STATS_ALERTS = "vine_stats_alerts"
     }
 }

@@ -72,6 +72,7 @@ class HostHardwareBridge(
     private val telephonyManager: TelephonyManager? = appContext.getSystemService(TelephonyManager::class.java)
     private val bluetoothManager: BluetoothManager? = appContext.getSystemService(BluetoothManager::class.java)
     private val notificationManager: NotificationManager? = appContext.getSystemService(NotificationManager::class.java)
+    private val statsNotifier = HostStatsNotifier(appContext, notificationManager)
     private val nfcAdapter: NfcAdapter? = runCatching { NfcAdapter.getDefaultAdapter(appContext) }.getOrNull()
 
     private val notificationSeq = AtomicInteger(DIAL_NOTIFICATION_ID_BASE)
@@ -248,6 +249,7 @@ class HostHardwareBridge(
             }
         }
         batteryBridge.clearCache()
+        statsNotifier.clear()
 
         runCatching { thread?.quitSafely() }
         Log.i(TAG, "HostHardwareBridge stopped")
@@ -259,6 +261,7 @@ class HostHardwareBridge(
             // Release listeners when no instance is active to conserve battery.
             if (sensorsRegistered) unregisterSensors()
             if (locationRegistered) unregisterLocation()
+            statsNotifier.clear()
             return
         }
 
@@ -266,6 +269,7 @@ class HostHardwareBridge(
         ensureLocationRegistered()
 
         val nowMs = System.currentTimeMillis()
+        runCatching { statsNotifier.update(rootlessDirs, nowMs) }
         val batterySnapshot = batteryBridge.readSnapshot(nowMs)
         val healthJson = batterySnapshot.toHealthJson()
         val locationJson = buildLocationJson(nowMs)
