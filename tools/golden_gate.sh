@@ -17,7 +17,7 @@ FAILED=0
 
 guest() { # guest <timeout_ms> <script without single quotes>
   "$ADB" -s "$DEV" shell "run-as $PKG $HELPER --send files/rootless.sock exec $ID $1 sh -c '$2'" 2>/dev/null |
-    tr -d '\r' | grep -vE '^(WARNING: linker|Warning: failed to find|exit=)'
+    tr -d '\r' | grep -vE '^(WARNING: linker|Warning: failed to find|exit=|Failed to write while dumping)'
 }
 check() { # check <name> <ok:0|1> <detail>
   if [ "$2" -eq 1 ]; then echo "PASS  $1  ($3)"; else echo "FAIL  $1  ($3)"; FAILED=$((FAILED + 1)); fi
@@ -71,11 +71,13 @@ check sound_plays "$([[ $played == played=* ]] && echo 1 || echo 0)" "${played:-
 echo "== apps"
 for app in com.android.settings com.sec.android.app.myfiles com.android.chrome com.samsung.android.dialer com.samsung.android.app.contacts; do
   [ -n "$(guest 8000 "pm path $app")" ] || continue
-  guest 10000 "monkey -p $app -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1" >/dev/null
-  sleep 6
-  pid=$(guest 8000 "pidof $app || ps -A -o PID,ARGS | grep -F $app | grep -v grep")
+  # Not monkey: it cannot link in the helper's shell and launches nothing.
+  guest 20000 "am start -S -W -n \$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $app 2>/dev/null | tail -1)" >/dev/null
+  sleep 3
+  # Guest processes all show up as app_process64, so ask the activity manager.
+  top=$(guest 10000 'dumpsys activity activities | grep -m1 -E "topResumedActivity|mResumedActivity|ResumedActivity:"')
   dead=$(guest 8000 "logcat -b crash -d | grep -aF \"Process: $app,\" | wc -l" | tr -d ' ')
-  check "app:$app" "$([ -n "$pid" ] && [ "$dead" = 0 ] && echo 1 || echo 0)" "crashes=$dead"
+  check "app:$app" "$([[ $top == *"$app/"* ]] && [ "$dead" = 0 ] && echo 1 || echo 0)" "crashes=$dead top=$(grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' <<<"$top" | head -1)"
 done
 guest 10000 'input keyevent 3' >/dev/null
 
@@ -91,8 +93,16 @@ crashes=$(guest 15000 'logcat -b crash -d | grep -aE "Process: |>>> "' | sed -E 
 check no_crashes "$([ -z "$crashes" ] && echo 1 || echo 0)" "$(echo ${crashes:-none})"
 fix=$(guest 10000 'dumpsys location | grep -m1 -aE "last location=Location\["' | sed -E 's/(-?[0-9]+\.[0-9])[0-9]*/\1xxx/g' | cut -c1-70)
 check location_fix "$([ -n "$fix" ] && echo 1 || echo 0)" "${fix:-no fix}"
-cams=$(guest 10000 'dumpsys media.camera | grep -m1 "Number of camera devices" | grep -oE "[0-9]+$"')
-check cameras_visible "$([ "${cams:-0}" -gt 0 ] && echo 1 || echo 0)" "count=${cams:-0}"
+# Real frames from every camera, not just an entry in dumpsys.
+cam=$(mktemp)
+"$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android30-clang -O2 "$(dirname "$0")/golden/cam_probe.c" -o "$cam" -lcamera2ndk -lmediandk
+"$ADB" -s "$DEV" push "$cam" /data/local/tmp/vine_cam_probe >/dev/null 2>&1; rm -f "$cam"
+"$ADB" -s "$DEV" shell "run-as $PKG sh -c 'cp /data/local/tmp/vine_cam_probe $ROOTFS/system/bin/vine_cam_probe; chmod 755 $ROOTFS/system/bin/vine_cam_probe'"
+# The guest has no generated linker config, so name the APEX library dirs.
+shots=$(guest 40000 'LD_LIBRARY_PATH=/apex/com.android.i18n/lib64:/apex/com.android.art/lib64:/system/lib64:/system_ext/lib64 timeout 30 vine_cam_probe')
+"$ADB" -s "$DEV" shell "run-as $PKG rm -f $ROOTFS/system/bin/vine_cam_probe; rm -f /data/local/tmp/vine_cam_probe"
+total=$(grep -c '^cam=' <<<"$shots"); good=$(grep -cE '^cam=.* frames=[1-9]' <<<"$shots")
+check cameras_stream "$([ "$total" -gt 0 ] && [ "$total" = "$good" ] && echo 1 || echo 0)" "$(tr '\n' ';' <<<"$shots")"
 
 echo "== $FAILED failed"
 exit "$FAILED"
