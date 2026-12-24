@@ -75,7 +75,9 @@
 #define NE_LINKS 2
 #define NE_ADDRS 32
 #define NE_SUBS 64
-#define NE_MAX_IOV 16
+/* netd's rtnetlink rule messages use 18 iovecs; keep headroom for routes,
+ * XFRM and SockDiag requests too. */
+#define NE_MAX_IOV 64
 #define NE_OUT_CAP TAWCROOT_PATH_SCRATCH_SIZE
 
 struct ne_link { int32_t index; uint32_t flags, mtu; uint16_t type; uint8_t mac[6]; char name[16]; };
