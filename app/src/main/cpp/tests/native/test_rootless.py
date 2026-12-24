@@ -188,6 +188,10 @@ def build_libs(lib):
     write_exec(os.path.join(lib, "libvine_vold_shim.so"), "vold shim\n")
     write_exec(os.path.join(lib, "libvine_gralloc.so"), "gralloc\n")
     write_exec(os.path.join(lib, "libvine_hal_service.so"), "#!/bin/sh\n# hal\n")
+    # prep copies these unconditionally (non-modern vendor path)
+    for extra in ("libwaydroid_libhidlbase.so", "libwaydroid_task_service.so",
+                  "libvine_apex_service.so", "libvine_power_hal.so"):
+        write_exec(os.path.join(lib, extra), "stub\n")
     write_exec(os.path.join(lib, "fakebin/cmd"), FAKE_CMD)
     write_exec(os.path.join(lib, "fakebin/input"), FAKE_INPUT)
 
