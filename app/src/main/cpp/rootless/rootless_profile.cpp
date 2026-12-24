@@ -308,6 +308,7 @@ void apply_object(const Json& obj, RomProfile* p, bool allow_name) {
     }
     read_strings(obj, "disable_packages", &p->disable_packages);
     read_strings(obj, "init_strip_waits", &p->init_strip_waits);
+    read_strings(obj, "init_disable_services", &p->init_disable_services);
     read_strings(obj, "init_props", &p->init_props);
 }
 

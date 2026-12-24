@@ -34,6 +34,7 @@ struct RomProfile {
     std::string notes;
     std::vector<std::string> disable_packages;
     std::vector<std::string> init_strip_waits;
+    std::vector<std::string> init_disable_services;
     int keyguard_dismiss_attempts = 6;
     int keyguard_dismiss_interval_ms = 3000;
     std::vector<std::string> init_props;

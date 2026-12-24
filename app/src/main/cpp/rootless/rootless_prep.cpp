@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <optional>
+#include <unordered_set>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -115,6 +116,36 @@ bool service_has_option(const std::string& rc, const std::string& service, const
 }
 
 // The rc that adapts init's services to an app sandbox
+void append_disabled_services(std::string* rc, const std::vector<std::string>& services) {
+    if (!rc || services.empty()) return;
+    std::unordered_set<std::string> seen;
+    size_t pos = 0;
+    while (pos < rc->size()) {
+        size_t nl = rc->find('\n', pos);
+        size_t end = (nl == std::string::npos) ? rc->size() : nl;
+        size_t i = pos;
+        while (i < end && ((*rc)[i] == ' ' || (*rc)[i] == '\t')) ++i;
+        if (end - i > 8 && rc->compare(i, 8, "service ") == 0) {
+            size_t name_start = i + 8;
+            while (name_start < end && ((*rc)[name_start] == ' ' || (*rc)[name_start] == '\t')) ++name_start;
+            size_t name_end = name_start;
+            while (name_end < end && (*rc)[name_end] != ' ' && (*rc)[name_end] != '\t' && (*rc)[name_end] != '\r') ++name_end;
+            if (name_end > name_start) seen.insert(rc->substr(name_start, name_end - name_start));
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    for (const auto& svc : services) {
+        if (svc.empty() || svc.find_first_of(" \t\r\n") != std::string::npos) continue;
+        if (!seen.insert(svc).second) continue;
+        *rc += "\n"
+               "# Disabled by ROM profile (init_disable_services)\n"
+               "service " + svc + " /system/bin/sleep 864000\n"
+               "    disabled\n"
+               "    override\n";
+    }
+}
+
 std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_vendor) {
     std::string rc =
         // lmkd needs PSI or memcg, both closed to apps: vine_lmkd kills
@@ -1350,8 +1381,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode))
             ? R + "/product/etc/init"
             : R + "/system/product/etc/init";
-    if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb, modern_vendor), 0644, error)) return false;
     std::string wprop = waydroid_prop(o.dpi, o.gpu);
+    std::string rc = rootless_rc(own_audio_hal, o.gpu, o.ram_mb, modern_vendor);
     {
         std::string build_prop;
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {
@@ -1359,6 +1390,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         const RomProfile profile = load_rom_profile(o.rom_profiles_path, build_prop,
                                                     l.instance + "/debug/rom-profile.json");
+        append_disabled_services(&rc, profile.init_disable_services);
+        if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rc, 0644, error)) return false;
         for (const auto& prop : profile.init_props) {
             if (!prop.empty()) wprop += prop + "\n";
         }
