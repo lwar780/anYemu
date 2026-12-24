@@ -1,0 +1,22 @@
+[package]
+name = "vine-bridge"
+version = "0.1.0"
+edition = "2021"
+description = "Strict Rust parity port of anYemu's vine_bridge framed Unix-domain socket protocol (v1)"
+license = "Apache-2.0"
+
+[lib]
+name = "vine_bridge"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "bench_rust"
+path = "src/bin/bench_rust.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
