@@ -4,6 +4,7 @@ name: Rust Bridge Benchmark
 on:
   workflow_dispatch:
   push:
+    branches: [main] # without this, every pushed tag starts the workflow
     paths:
       - .github/workflows/rust-bridge-bench.yml
 

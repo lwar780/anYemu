@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '0 0 * * *'
   push:
+    branches: [main] # without this, every pushed tag starts the workflow
     paths:
       - 'boxes/**'
       - 'tools/gsi_factory.py'
