@@ -1681,9 +1681,14 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         // backed by the host Camera2 bridge (libvine_camera.so) over vine_bridge
         // at /run/user/1000/vine_camera.sock. Only installed when both the guest
         // provider binary and host bridge binary are present.
+        //
+        // Incomplete: characteristics are empty and open() has no session yet,
+        // and the sensors HAL below never writes its event FMQ. Installing them
+        // would replace working stubs, so both need <instance>/debug/experimental_hals.
+        const bool experimental_hals = is_regular_file(l.instance + "/debug/experimental_hals");
         const std::string cam_src = o.lib_dir + "/libvine_camera_provider.so";
         const std::string cam_host_src = o.lib_dir + "/libvine_camera.so";
-        if (is_regular_file(cam_src) && is_regular_file(cam_host_src)) {
+        if (experimental_hals && is_regular_file(cam_src) && is_regular_file(cam_host_src)) {
             const std::string bin_hw = R + "/vendor/bin/hw";
             const std::string init_dir = R + "/vendor/etc/init";
             const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
@@ -1720,7 +1725,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         // /run/user/1000/sensors.json. Optional: only installed when
         // libvine_sensors_hal.so is present in lib_dir.
         const std::string sensors_src = o.lib_dir + "/libvine_sensors_hal.so";
-        if (is_regular_file(sensors_src)) {
+        if (experimental_hals && is_regular_file(sensors_src)) {
             const std::string bin_hw = R + "/vendor/bin/hw";
             const std::string init_dir = R + "/vendor/etc/init";
             const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";

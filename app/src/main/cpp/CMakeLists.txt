@@ -233,7 +233,8 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         bridge/vine_bridge.cpp)
     target_include_directories(vine_camera_provider PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android
         ${CMAKE_CURRENT_SOURCE_DIR}/camera_hal)
     target_compile_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30)
     target_link_libraries(vine_camera_provider PRIVATE binder_ndk log)
@@ -246,7 +247,8 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
         sensors_hal/sensors_hal_main.cpp
         sensors_hal/sensors_json_parser.cpp)
     target_include_directories(vine_sensors_hal PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android
         ${CMAKE_CURRENT_SOURCE_DIR}/sensors_hal)
     target_compile_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30)
     target_link_libraries(vine_sensors_hal PRIVATE binder_ndk log)
