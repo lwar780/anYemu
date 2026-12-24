@@ -51,3 +51,26 @@ rootfs `vendor/waydroid.prop` / profile match fields).
 2. netd FD_SETSIZE: reduce inherited/open fds or use a higher-numbered fd clamp (same fix likely as
    OneUI wpa_supplicant).
 3. HWC ashmem/FMQ — OriginOS uses an older HWC (AIDL?) path; check `hwc` vendor version requirements.
+
+## Status after CI build-205 (2026-12-25 00:59 IST, installed from release, installed libs)
+
+Installed the build-205 APK (from `f8f4e0a`; sha256 `93355ab4…`). Installed `libtawcroot.so` md5
+`c077608d7f565b1177cc2697e6d3ebce` = the tested `files/libtest` copy. Helper restarted from the
+installed helper lib (socket `files/rootless.sock`), instance started with
+`ram_mb=4096 width=568 height=1280 dpi=220 refresh=60 graphics=gfxstream boot_timeout=1800`.
+
+Fixed & confirmed gone by the earlier rounds (commits `02ba437`, `0ddd2ad`, `8b79cca`, `f8f4e0a`):
+zygote fork `Unable to get socket name`; emulated fds above `FD_SETSIZE`; ashmem
+(`sys.use_memfd`); same-process binder reopen; Vivo vibrator HAL wait; `IPCThreadState` uid after
+fork; `libservice-connectivity` ClatCoordinator abort.
+
+Still blocking (observed on the build-205 boot, ~44 s in):
+- system_server SIGABRT: `BpfMapRO<unsigned int, IfaceStatsValue>::abortOnMismatch` via
+  `parseBpfNetworkStatsDev` ← `readNetworkStatsDev` (libnetworkstats.so) — iface_stats map key/value
+  size mismatch.
+- `nativeBpfFdGet KeySize/ValueSize failed: errno 77 (EBADFD)` still logged by
+  VivoNetworkStatsService, ClatCoordinator (`ingress6`/`egress4` maps) and
+  ConnectivityServiceInitializer (`blocked ports map`) — the OFD-lock fake-success / emulated-band
+  path is not applying to these fds.
+- Then still queued: SF/HWC ashmem/FMQ, OriginOS profile/patch-pack match (`matched=-`),
+  `sys.boot_completed=1` + SystemUI/launcher focus.
