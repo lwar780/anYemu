@@ -201,3 +201,35 @@ Added top-level `init_disable_services` array to `profiles.oneui` (supported by 
 - **Brightness**: Verify backlight/brightness control behavior at runtime after boot.
 - **Other deferred candidates**: `com.android.carrierdefaultapp` (`CarrierDefaultApp`) and `com.google.android.mosey` (`MoseyApp`) left enabled unless runtime logs show crash loops.
 - **P0/P2 items**: `netd` / `bpfjni` offsets (Section 4) and `dalvik.vm.heapsize` / `ro.apex.updatable` runtime `getprop` confirmation (Section 1) remain for device-side verification.
+
+---
+
+## 9. Follow-Up Audit: Location, Camera, Quick Share, Face Unlock & Setup/Launcher Safety
+
+Inspected `/tmp/boxes/oneui95/vendor.img` (`/etc/init`, `/bin/hw`, `/etc/vintf/manifest*`) and `/tmp/boxes/oneui95/system.img` APK manifests.
+
+### Hardware/HAL Gaps & Deferred Rootless Requirements
+- **Location / GNSS**: `vendor.img` ships **no** `android.hardware.gnss` HAL (absent from `/bin/hw`, `/etc/init`, and `/etc/vintf/manifest.xml`). `system.img` has `FusedLocation`, `NSFusedLocation_v6.0` (SamsungLocationSDK 6.5.13), `NfwLocationPrivacy`, and `com.qualcomm.location` (`PERSISTENT`, kept disabled to avoid crash-loops without a QTI/GNSS HAL). Deferred requirement: host-bridged or stub GNSS HAL if location is needed.
+- **Camera**: `vendor.img` ships **only** `android.hardware.camera.provider@2.7-external-service` (`@2.7::ICameraProvider/external/0` — external webcam/USB provider only, no internal camera2 HAL). `system.img` contains no Samsung Camera APK (only `DeviceAsWebcam`). Deferred requirement: bridged camera provider HAL plus compatible camera APK (XDA ports report MIUI/HyperOS camera works on physical devices).
+- **Quick Share**: `com.samsung.android.app.sharelive` is **absent** from this ShortGSI image (no UWB HAL in `vendor.img` either). `HWResourceShare` (`com.samsung.android.hwresourceshare`) and `StorageShare` (`com.samsung.android.hwresourceshare.storage`) exist and reference `com.samsung.android.sharelive.permission.REQUEST_CANCEL_PROTOCOL_X`; both are left **enabled** and deferred pending runtime soft-reboot logs. No Quick Share package was added to `disable_packages`.
+- **Face Unlock / Biometrics**: `vendor.img` ships **no** `android.hardware.biometrics.face` or `fingerprint` HAL. `system.img` has `BiometricSetting`, `FaceService` (`com.samsung.faceservice`), and `smartfaceservice` (`com.samsung.android.smartface`). Left enabled to avoid breaking keyguard/`BiometricSetting` on first boot; Face Unlock cannot function without a vendor biometric face HAL.
+
+### First-Boot Setup & Launcher Manifest Audit (Pruned 10 Risky Disables)
+Checked `AndroidManifest.xml` attributes (`persistent`, `coreApp`, `directBootAware`, `sharedUserId`, `HOME`/`SETUP` intent filters) on all 38 previously disabled packages and scanned `SecSetupWizard_Global`, `SetupWizard`, `TouchWizHome_2017`, and `SystemUI` manifests for references:
+
+- **Pruned (10)**:
+  - `com.google.android.euicc` — `DIRECTBOOT`, referenced by `SecSetupWizard_Global` (`PROVISION_EMBEDDED_SUBSCRIPTION`, `SETUP_WIZARD_FINISHED`).
+  - `com.samsung.euicc` — `DIRECTBOOT UID=android.uid.system` (deferred to runtime).
+  - `com.samsung.android.aicore` (`SamsungAiCore`) — referenced by both `TouchWizHome_2017` launcher and `SystemUI`. *(Correction to Section 8: `/system/product/priv-app/AICore` is `com.google.android.aicore`, not `com.samsung.android.aicore`.)*
+  - `com.samsung.android.rubin.app` — referenced by `TouchWizHome_2017` launcher.
+  - `com.sec.imsservice` — `PERSISTENT COREAPP DIRECTBOOT UID=android.uid.system`, referenced by `SystemUI` (`imsd` daemon is already neutralized via `init_disable_services`).
+  - `com.sec.epdg` — `COREAPP DIRECTBOOT UID=android.uid.system`.
+  - `com.samsung.advp.imssettings` — `COREAPP`.
+  - `com.samsung.android.container` — `COREAPP DIRECTBOOT`.
+  - `com.samsung.android.svcagent` — `DIRECTBOOT UID=android.uid.system`, `SETUPWIZARD_COMPLETE` listener.
+  - `com.qualcomm.qti.services.systemhelper` — `PERSISTENT UID=android.uid.system`, declares `android.intent.category.HOME`.
+- **Verified safe to keep (28 total)**:
+  - `com.android.phone` remains disabled (repo-wide convention across all profiles for modem-less Waydroid; `PERSISTENT COREAPP DIRECTBOOT UID=android.uid.phone` noted).
+  - `com.samsung.android.knox.sc` (`SecurityClient`) is `UID=android.uid.ker`, non-`persistent`, non-`coreApp`, non-`directBootAware`, with no `HOME`/`SETUP` filters or references from SetupWizard/Launcher/SystemUI — safe to keep disabled.
+  - `com.qualcomm.location` (`PERSISTENT`) and `com.qti.qcc` (`PERSISTENT DIRECTBOOT`) kept disabled to prevent crash-loops without GNSS/QTI HALs.
+  - Remaining 24 Knox/IMS-ancillary/AI/telemetry/OTA packages are non-`coreApp`, non-`persistent`, and unreferenced by SetupWizard/Launcher/SystemUI.
