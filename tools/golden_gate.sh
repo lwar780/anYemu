@@ -77,7 +77,13 @@ for app in com.android.settings com.sec.android.app.myfiles com.android.chrome c
   guest 20000 "am start -S -W -n \$(cmd package resolve-activity --brief -c android.intent.category.LAUNCHER $app 2>/dev/null | tail -1)" >/dev/null
   sleep 3
   # Guest processes all show up as app_process64, so ask the activity manager.
-  top=$(guest 10000 'dumpsys activity activities | grep -m1 -E "topResumedActivity|mResumedActivity|ResumedActivity:"')
+  # dumpsys can lag a launch by a transition, so poll briefly before judging.
+  top=""
+  for _try in 1 2 3 4 5; do
+    top=$(guest 10000 'dumpsys activity activities | grep -m1 -E "topResumedActivity|mResumedActivity|ResumedActivity:"')
+    [[ $top == *"$app/"* ]] && break
+    sleep 2
+  done
   dead=$(guest 8000 "logcat -b crash -d | grep -aF \"Process: $app,\" | wc -l" | tr -dc '0-9')
   check "app:$app" "$([[ $top == *"$app/"* ]] && [ "$dead" = 0 ] && echo 1 || echo 0)" "crashes=$dead top=$(grep -oE '[A-Za-z0-9_.]+/[A-Za-z0-9_.$]+' <<<"$top" | head -1)"
 done
