@@ -669,6 +669,15 @@ void Instance::poll() {
                     "cp $a/FossBrowser/FossBrowser.apk /data/local/tmp/vine_browser.apk && "
                     "pm install -r /data/local/tmp/vine_browser.apk && : > $m; "
                     "rm -f /data/local/tmp/vine_browser.apk; break; done"});
+                // Same user-app install for the bundled camera app (Open Camera).
+                exec_detached({"sh", "-c",
+                    "m=/data/misc/vine_camera_app_installed; [ -e $m ] && exit 0; "
+                    "pm path net.sourceforge.opencamera >/dev/null 2>&1 && exit 0; "
+                    "for a in /product/app /system/app; do "
+                    "[ -f $a/OpenCamera/OpenCamera.apk ] || continue; "
+                    "cp $a/OpenCamera/OpenCamera.apk /data/local/tmp/vine_camera_app.apk && "
+                    "pm install -r /data/local/tmp/vine_camera_app.apk && : > $m; "
+                    "rm -f /data/local/tmp/vine_camera_app.apk; break; done"});
                 if (profile.sync_timezone) {
 #ifdef __ANDROID__
                     char host_tz[PROP_VALUE_MAX] = {};

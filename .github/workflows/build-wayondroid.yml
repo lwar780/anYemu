@@ -151,6 +151,9 @@ jobs:
       - name: Fetch guest browser (FOSS Browser, F-Droid)
         run: bash scripts/rootless/fetch-browser.sh --lib-so
 
+      - name: Fetch guest camera app (Open Camera, F-Droid)
+        run: bash scripts/rootless/fetch-camera.sh --lib-so
+
       - name: Build debug APK
         run: |
           set -o pipefail
