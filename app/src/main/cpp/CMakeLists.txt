@@ -257,6 +257,35 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_link_libraries(vine_sensors_hal PRIVATE binder_ndk log)
     target_link_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    # Copied into the guest as vendor.vine.radio-service: the AIDL
+    # android.hardware.radio.* HALs (V5) for slot1, answering getImei from
+    # persist.vine.imei and turning dial() into /run/user/1000/dial.req.
+    file(GLOB_RECURSE VINE_RADIO_HAL_AIDL
+        ${CMAKE_CURRENT_SOURCE_DIR}/radio_hal/aidl_gen/src/*.cpp)
+    add_library(vine_radio_hal_impl STATIC EXCLUDE_FROM_ALL
+        radio_hal/radio_hal.cpp
+        radio_hal/radio_state.cpp
+        ${VINE_RADIO_HAL_AIDL})
+    add_executable(vine_radio_hal radio_hal/radio_hal_main.cpp)
+    # On-device test, built only on request: see radio_hal_test.cpp.
+    add_executable(vine_radio_hal_test EXCLUDE_FROM_ALL radio_hal/radio_hal_test.cpp)
+    target_include_directories(vine_radio_hal_impl PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/radio_hal/aidl_gen/inc
+        ${CMAKE_CURRENT_SOURCE_DIR}/radio_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal
+        ${CMAKE_CURRENT_SOURCE_DIR}/power_hal/android)
+    # BINDER_STABILITY_SUPPORT makes the generated code mark the binders VINTF.
+    target_compile_definitions(vine_radio_hal_impl PUBLIC BINDER_STABILITY_SUPPORT)
+    target_compile_options(vine_radio_hal_impl PUBLIC --target=aarch64-linux-android30
+        -Wno-deprecated-declarations)
+    target_link_libraries(vine_radio_hal_impl PUBLIC binder_ndk log)
+    set_target_properties(vine_radio_hal_impl vine_radio_hal vine_radio_hal_test
+        PROPERTIES CXX_STANDARD 20)
+    foreach(tool vine_radio_hal vine_radio_hal_test)
+        target_link_libraries(${tool} PRIVATE vine_radio_hal_impl)
+        target_link_options(${tool} PRIVATE --target=aarch64-linux-android30
+            -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    endforeach()
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables vine_host_bridge)
@@ -274,6 +303,9 @@ endif()
 endif()
 if(TARGET vine_sensors_hal)
     list(APPEND VINE_GUEST_TOOLS vine_sensors_hal)
+endif()
+if(TARGET vine_radio_hal)
+    list(APPEND VINE_GUEST_TOOLS vine_radio_hal)
 endif()
 foreach(tool ${VINE_GUEST_TOOLS})
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")
