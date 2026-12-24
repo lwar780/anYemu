@@ -119,7 +119,11 @@ Guest rootfs: `/data/user/0/$PKG/files/instances/$ID/rootless/rootfs`; logs `...
   init_strip_waits += `ro.casefolding.adjusted`, `kcmdline.loaded`, `arm64.memtag.bootctl_loaded`,
   `init.svc.kcmdlinemodprobe`; Samsung disable_packages list appended. `tawcroot/src/syscalls_fs.c` EROFS
   prefixes extended with `/prism/`, `/optics/`, `/omr/`, `/efs/`, `*_dlkm/`.
-- Next when phone returns: install latest `build-*` APK (build-141+), restart helper WITHOUT `--libdir`
+- OneUI 9.5 (`CP4A.261205.008`) tethering APEX patch offsets derived from `/tmp/boxes/oneui95/system.img`
+  and added to rootless_prep (guarded by exact bytes): libservice-connectivity.so 0xbd2c (ClatCoordinator
+  abort), 0xf340 (LocalNet GetRingbuf), 0x11ea0 (Loopback GetPoller); libnet_utils_device_common_bpfjni.so
+  0x8624/0x86c0 (BpfMap JNI KeySize/ValueSize). Build-143 contains them.
+- Next when phone returns: install latest `build-*` APK (build-143+), restart helper WITHOUT `--libdir`
   (normal installed libs; the hot-swap `files/libtest` helper is still running and must be restarted via the
   recipe), then start ColorOS with `ram_mb=4096 ... boot_timeout=1800` and verify boot reaches
   `sys.boot_completed=1` (after netd fix; expect phase 600→boot complete; watch for next blocker in
