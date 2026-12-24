@@ -155,3 +155,49 @@ If gfxstream YUV rejection is insufficient, disable `DeviceAsWebcam`, `MotionPho
 
 - `boxes/oneui95.box.json` exists (`id: "oneui95-a17"`, `androidVersion: "17"`, `apiLevel: 37`, `status: "device-testing"`), pairing `m3q_oneui9.5_17.img` with `lineage-23.2-20260313-MAINLINE-waydroid_arm64-vendor.zip`.
 - `boxVersion: 1` does not encode `ram_mb`, `graphics`, or `boot_timeout`; pass them on helper `start` (recommended: `ram_mb=4096 width=568 height=1280 dpi=220 refresh=60 graphics=gfxstream boot_timeout=1800`).
+
+---
+
+## 8. Applied `oneui` Profile Updates (`strategies/rom-profiles.json`)
+
+Verified directly against `/tmp/boxes/oneui95/system.img` and `/tmp/boxes/oneui95/vendor.img` via `/opt/homebrew/opt/e2fsprogs/sbin/debugfs` (151 `.rc` files scanned; exact `AndroidManifest.xml` package names extracted from APKs).
+
+### `init_disable_services` (12/12 verified present, non-disabled, non-oneshot)
+Added top-level `init_disable_services` array to `profiles.oneui` (supported by Slice C parser in `rootless_profile.cpp:311`):
+- `vendor.atfwd` (`/system/etc/init/init.rilchip.qcom.rc:18`, `class late_start` — `/bin/ATFWD-daemon` confirmed absent in `vendor.img`)
+- `SMD-daemon` (`/system/etc/init/init.rilchip.qcom.rc:13`, `class main`)
+- `at_distributor` (`/system/etc/init/init.rilcommon.rc:14`, `class late_start`)
+- `DR-daemon` (`/system/etc/init/init.rilcommon.rc:19`, `class main`)
+- `BCS-daemon` (`/system/etc/init/init.rilcommon.rc:24`, `class main`)
+- `imsd` (`/system/etc/init/imsd.rc:1`, `class main`)
+- `perfmond` (`/system/etc/init/perfmond.rc:1`, `class core`)
+- `spqr_service` (`/system/etc/init/spqr_service.rc:10`, `class main`)
+- `vendor.perfservice` (`/system/system_ext/etc/init/perfservice.rc:7`, `class main` — `/bin/perfservice` confirmed absent in `vendor.img`)
+- `qccsyshal_aidl-service` (`/system/system_ext/etc/init/vendor.qti.qccsyshal_aidl-service.rc:49`, `class hal`)
+- `dualdard` (`/system/etc/init/dualdard.rc:2`, no class)
+- `ztd` (`/system/etc/init/ztd.rc:2`, no class)
+
+### `init_strip_waits` & `init_props`
+- All 9 `wait_for_prop` directives found across all 151 `.rc` files match the existing 9 entries in `init_strip_waits` and `waits.init_strip_waits` (no extras added).
+- Kept `init_props` (`ro.apex.updatable=false`, `dalvik.vm.heapsize=512m`, `ro.casefolding.adjusted=1`); no additional props justified offline.
+
+### `disable_packages` (38 verified present packages)
+`rootless_instance.cpp:646` executes `pm disable-user <pkg>`, so entries must be exact `AndroidManifest.xml` package names.
+
+- **Removed stale/absent entries (11)**: `com.qti.phone`, `com.qualcomm.qti.telephonyservice`, `com.samsung.android.lool`, `com.samsung.android.kgclient`, `com.sec.enterprise.knox.cloudmdm.smdms`, `com.samsung.android.spay`, `com.samsung.android.spayfw`, `com.samsung.android.samsungpass`, `com.samsung.android.samsungpassautofill`, `com.samsung.android.mdm`, `com.samsung.android.voc`.
+- **Kept verified present entries (2)**:
+  - `com.android.phone` (`/system/priv-app/TeleService`) — kept consistent across all profiles for modem-less Waydroid.
+  - `com.samsung.android.knox.sc` (`/system/priv-app/SecurityClient`) — **correction** to Section 2 directory-name check: manifest package name IS `com.samsung.android.knox.sc`.
+- **Added verified present Knox / Security / Key (9)**: `com.samsung.android.kmxservice` (`KmxService`), `com.samsung.android.skpm.agent` (`SkpmAgent`), `com.skms.android.agent` (`SKMSAgent`), `com.samsung.android.ese` (`SamsungSeAgent`), `com.samsung.android.securitybrief` (`Securitybrief`), `com.samsung.android.container` (`ContainerService`), `com.samsung.android.svcagent` (`SVCAgent`), `com.samsung.drm` (`DrmBigdata`), `com.samsung.android.dkey` (`DigitalKey`).
+- **Added verified present IMS / eUICC / QTI / Carrier (13)**: `com.sec.imsservice` (`imsservice`), `com.samsung.advp.imssettings` (`ImsSettings`), `com.sec.epdg` (`EpdgService`), `com.samsung.euicc` (`EuiccService`), `com.google.android.euicc` (`EuiccGoogle`), `com.sec.nrsaentitlement` (`NrsaEntitlement`), `com.sec.unifiedwfc` (`UnifiedWFC`), `com.samsung.unifiedtp` (`UnifiedTetheringProvision`), `com.samsung.android.simagent` (`SimAgent`), `com.qualcomm.location` (`com.qualcomm.location`), `com.qualcomm.qti.services.systemhelper` (`com.qualcomm.qti.services.systemhelper`), `com.qti.qcc` (`QCC`), `com.qti.snapdragon.qdcm_ff` (`QdcmFF`).
+- **Added verified present AI / Background / Telemetry / Update (14)**: `com.samsung.android.rubin.app` (`RubinVersion39`), `com.samsung.android.aicore` (`SamsungAiCore` / `AICore`), `com.qualcomm.qaior.screen_understanding` (`QaiorScreenUnderstandingService`), `com.qualcomm.qaior.screen_understanding.sample_app` (`screenunderstanding`), `com.samsung.android.mhs.ai` (`MhsAiService`), `com.samsung.android.wifi.ai` (`WifiAiService`), `com.samsung.android.wifi.intelligence` (`WifiIntelligence`), `com.wssyncmldm` (`FotaAgent`), `com.samsung.oda.agent` (`OdaAgent`), `com.samsung.android.sia` (`SIAAgent`), `com.samsung.galaxybetaservice` (`GalaxyBetaService`), `com.samsung.android.warrantycare` (`WarrantyCare`), `com.samsung.android.app.paynow` (`PayNow`), `com.sec.spp.push` (`SPPPushClient`).
+
+### XDA Thread Quirks & Deferred Runtime Checks
+- **Quick Share soft reboot**: Quick Share (`sharelive`) is **not present** in this ShortGSI image. `HWResourceShare` (`com.samsung.android.hwresourceshare`) and `StorageShare` (`com.samsung.android.hwresourceshare.storage`) exist and are left enabled pending runtime logs.
+- **Galaxy Store broken**: Not present in this debloated ShortGSI image (`samsungapps` absent).
+- **Face Unlock broken**: `FaceService` (`com.samsung.faceservice`) and `smartfaceservice` (`com.samsung.android.smartface`) exist; left enabled pending runtime verification so keyguard/BiometricSetting behavior is not prematurely broken.
+- **Camera**: Reported working with MIUI/HyperOS camera on device ports (not applicable to offline bring-up).
+- **First boot duration**: Expect several minutes on first boot (use `boot_timeout=1800`).
+- **Brightness**: Verify backlight/brightness control behavior at runtime after boot.
+- **Other deferred candidates**: `com.android.carrierdefaultapp` (`CarrierDefaultApp`) and `com.google.android.mosey` (`MoseyApp`) left enabled unless runtime logs show crash loops.
+- **P0/P2 items**: `netd` / `bpfjni` offsets (Section 4) and `dalvik.vm.heapsize` / `ro.apex.updatable` runtime `getprop` confirmation (Section 1) remain for device-side verification.
