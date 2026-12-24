@@ -38,7 +38,7 @@ jobs:
           cd rust/vine-bridge
           cargo build --release --locked --bin bench_rust
           cp target/release/bench_rust /tmp/bench_rust
-          cd ../../..
+          cd ../..
           clang++ -O3 -std=c++17 -pthread -I app/src/main/cpp \
             rust/vine-bridge/bench/bench_cpp.cpp \
             app/src/main/cpp/bridge/vine_bridge.cpp \
