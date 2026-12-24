@@ -139,6 +139,11 @@ jobs:
           name: gpu-build-log
           path: gpu-build.log
           if-no-files-found: ignore
+      - name: Hosted native tests
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs zlib1g-dev
+          sh app/src/main/cpp/tests/native/run_rootless_tests.sh
+
       - name: Build debug APK
         run: |
           set -o pipefail
