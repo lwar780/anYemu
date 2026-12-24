@@ -2,6 +2,9 @@ name: Rust Bridge Benchmark
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/rust-bridge-bench.yml
 
 permissions:
   contents: read
