@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -96,6 +97,23 @@ fun HardwarePermissionsRequester(activity: ComponentActivity) {
             HardwarePermissions.markPrompted(activity)
             launcher.launch(missing.toTypedArray())
         }
+    }
+
+    // Android 13+ keeps notifications off by default: without POST_NOTIFICATIONS the live
+    // stats notification and hardware alerts are silently dropped. Ask once, independently
+    // of the hardware-permission prompt above.
+    val notificationLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) {}
+    LaunchedEffect(activity) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return@LaunchedEffect
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+            return@LaunchedEffect
+        }
+        val prefs = activity.getSharedPreferences("hardware_permissions", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("notifications_prompted_once", false)) return@LaunchedEffect
+        prefs.edit().putBoolean("notifications_prompted_once", true).apply()
+        notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
 
     if (showRationale) {
