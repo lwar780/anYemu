@@ -1,0 +1,61 @@
+name: Rust Bridge Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: C++ vs Rust vine_bridge benchmark (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: experiment/rust-vine-bridge
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libc6-dev
+          if ! command -v cargo >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          cargo --version || true
+          rustc --version || true
+          clang++ --version | head -1
+
+      - name: Build C++ and Rust benchmarks
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd rust/vine-bridge
+          cargo build --release --locked --bin bench_rust
+          cp target/release/bench_rust /tmp/bench_rust
+          cd ../../..
+          clang++ -O3 -std=c++17 -pthread -I app/src/main/cpp \
+            rust/vine-bridge/bench/bench_cpp.cpp \
+            app/src/main/cpp/bridge/vine_bridge.cpp \
+            -o /tmp/bench_cpp
+          ls -la /tmp/bench_cpp /tmp/bench_rust
+
+      - name: Run interleaved benchmarks
+        run: |
+          set -euo pipefail
+          run_case() {
+            scenario="$1"; iters="$2"; bytes="$3"
+            for impl in cpp rust; do
+              for run in 1 2 3; do
+                out=$(/tmp/bench_$impl "$scenario" "$iters" "$bytes")
+                printf '%s|%s|run%s|%s\n' "$scenario" "$impl" "$run" "$out"
+              done
+            done
+          }
+          run_case ping 50000 0
+          run_case payload 20000 1024
+          run_case payload 5000 65536
+          run_case payload 2000 262144
+          run_case scm_rights 10000 64
