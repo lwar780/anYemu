@@ -669,6 +669,16 @@ void Instance::poll() {
                     "cp $a/FossBrowser/FossBrowser.apk /data/local/tmp/vine_browser.apk && "
                     "pm install -r /data/local/tmp/vine_browser.apk && : > $m; "
                     "rm -f /data/local/tmp/vine_browser.apk; break; done"});
+                // OEM factory apps supplied by the user in <instance>/debug/apks/:
+                // prep copied them to /system/app/VineFactory_<name>/; install each
+                // once via pm (so ART accepts them — see tawcroot /data/app W_OK).
+                exec_detached({"sh", "-c",
+                    "for d in /system/app/VineFactory_*; do [ -d $d ] || continue; "
+                    "m=/data/misc/vine_factory_$(basename $d).installed; [ -e $m ] && continue; "
+                    "apk=$(ls $d/*.apk 2>/dev/null | head -1); [ -n \"$apk\" ] || continue; "
+                    "cp \"$apk\" /data/local/tmp/vine_factory.apk && "
+                    "pm install -r /data/local/tmp/vine_factory.apk && : > $m; "
+                    "rm -f /data/local/tmp/vine_factory.apk; done"});
                 if (profile.sync_timezone) {
 #ifdef __ANDROID__
                     char host_tz[PROP_VALUE_MAX] = {};

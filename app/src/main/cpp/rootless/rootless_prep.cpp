@@ -2483,6 +2483,34 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
             }
         }
     }
+    // OEM "factory apps" hook: copy any *.apk dropped into <instance>/debug/apks/
+    // into the guest rootfs; the post-boot hook in rootless_instance.cpp runs
+    // `pm install` on them (needed for ROMs whose GSI image ships without the
+    // OEM's camera/gallery/weather apps).
+    {
+        const std::string factory_src_dir = l.instance + "/debug/apks";
+        if (DIR* d = opendir(factory_src_dir.c_str())) {
+            while (dirent* e = readdir(d)) {
+                const std::string fname = e->d_name;
+                if (fname.size() < 5 || fname.compare(fname.size() - 4, 4, ".apk") != 0) continue;
+                const std::string base = fname.substr(0, fname.size() - 4);
+                if (base.empty() || base.find('/') != std::string::npos ||
+                    base.find("..") != std::string::npos) continue;
+                const std::string src_apk = factory_src_dir + "/" + fname;
+                const std::string dst_dir = R + "/system/app/VineFactory_" + base;
+                const std::string dst_apk = dst_dir + "/" + fname;
+                struct stat src_st{}, dst_st{};
+                const bool same_size =
+                    stat(src_apk.c_str(), &src_st) == 0 &&
+                    stat(dst_apk.c_str(), &dst_st) == 0 &&
+                    src_st.st_size == dst_st.st_size;
+                if (same_size) continue;
+                if (!mkdirs_or_fail(dst_dir, error)) { closedir(d); return false; }
+                if (!copy_mode(src_apk, dst_apk, 0644, error)) { closedir(d); return false; }
+            }
+            closedir(d);
+        }
+    }
     keep_guest_awake(l);
     reset_coloros_boot_monitor_mode(l);
     return mkdirs_or_fail(l.run + "/pulse", error);
