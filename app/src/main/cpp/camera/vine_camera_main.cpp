@@ -65,6 +65,7 @@
 #include <condition_variable>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/mman.h>
@@ -269,6 +270,39 @@ int send_ok(int fd, uint16_t subsys, uint16_t opcode, uint32_t seq,
                             payload, len, fds, nfds);
 }
 
+// Guest-visible codes for the host privacy/ownership refusals. The payload also
+// starts with the symbolic name so the guest can report the exact reason even
+// when it only surfaces the error string.
+constexpr int32_t kErrCameraDisabled = -EACCES;
+constexpr int32_t kErrCameraInUse = -EBUSY;
+constexpr int32_t kErrPermissionDenied = -EPERM;
+constexpr int32_t kErrCameraDisconnected = -ENODEV;
+
+int32_t map_camera_status(camera_status_t st, const char* what, std::string& out_err) {
+    const std::string detail = std::string(what) + " failed: " + std::to_string(static_cast<int>(st));
+    switch (st) {
+        case ACAMERA_ERROR_CAMERA_DISABLED:
+            out_err = "CAMERA_DISABLED: " + detail;
+            return kErrCameraDisabled;
+        case ACAMERA_ERROR_CAMERA_IN_USE:
+        case ACAMERA_ERROR_MAX_CAMERA_IN_USE:
+            out_err = "CAMERA_IN_USE: " + detail;
+            return kErrCameraInUse;
+        case ACAMERA_ERROR_PERMISSION_DENIED:
+            out_err = "PERMISSION_DENIED: " + detail;
+            return kErrPermissionDenied;
+        case ACAMERA_ERROR_CAMERA_DISCONNECTED:
+            out_err = "CAMERA_DISCONNECTED: " + detail;
+            return kErrCameraDisconnected;
+        case ACAMERA_ERROR_CAMERA_DEVICE:
+            out_err = "CAMERA_DEVICE_ERROR: " + detail;
+            return -EIO;
+        default:
+            out_err = detail;
+            return -EIO;
+    }
+}
+
 struct CapturedPlane {
     int32_t row_stride = 0;
     int32_t pixel_stride = 0;
@@ -333,6 +367,9 @@ struct CameraBridge {
     int32_t cfg_format = 0;
     int32_t cfg_fps = 0;
 
+    // Serializes NDK camera calls across the client loop and the idle watchdog.
+    // Lock order: api_mu before mu. Callbacks only take mu.
+    std::recursive_mutex api_mu;
     std::mutex mu;
     std::condition_variable cv;
     bool device_disconnected = false;
@@ -353,8 +390,21 @@ struct CameraBridge {
     CapturedFrame latest_frame;
     ACaptureRequest* repeating_req = nullptr;
     ACameraOutputTarget* repeating_target = nullptr;
+    std::chrono::steady_clock::time_point last_request_time{};
+    bool has_request_time = false;
+    // Survives close_device() so the next request can tell the guest why the
+    // camera went away instead of a generic "not configured" error.
+    bool camera_lost = false;
+    int32_t camera_lost_errno = 0;
+    std::string camera_lost_msg;
+    std::thread watch_thread;
+    std::mutex watch_mu;
+    std::condition_variable watch_cv;
+    bool watch_stop = false;
+    bool watch_started = false;
 
     ~CameraBridge() {
+        stop_watchdog();
         close_device();
         if (manager) {
             ACameraManager_delete(manager);
@@ -368,10 +418,121 @@ struct CameraBridge {
             LOGE("ACameraManager_create failed");
             return false;
         }
+        start_watchdog();
         return true;
     }
 
+    void start_watchdog() {
+        std::lock_guard<std::mutex> lk(watch_mu);
+        if (watch_started) return;
+        watch_stop = false;
+        try {
+            watch_thread = std::thread([this] { watchdog_loop(); });
+            watch_started = true;
+        } catch (...) {
+            LOGW("failed to start camera watchdog thread");
+        }
+    }
+
+    void stop_watchdog() {
+        bool started = false;
+        {
+            std::lock_guard<std::mutex> lk(watch_mu);
+            started = watch_started;
+            if (started) watch_stop = true;
+        }
+        if (!started) return;
+        watch_cv.notify_all();
+        if (watch_thread.joinable()) watch_thread.join();
+        std::lock_guard<std::mutex> lk(watch_mu);
+        watch_started = false;
+    }
+
+    void note_camera_lost_locked() {
+        if (camera_lost) return;
+        if (device_disconnected) {
+            camera_lost = true;
+            camera_lost_errno = kErrCameraDisconnected;
+            camera_lost_msg = "CAMERA_DISCONNECTED: host camera was disconnected";
+        } else if (device_error != 0) {
+            camera_lost = true;
+            camera_lost_errno = -EIO;
+            camera_lost_msg = "CAMERA_DEVICE_ERROR: host camera error " + std::to_string(device_error);
+        }
+    }
+
+    int32_t take_lost_locked(std::string& out_err) {
+        if (!camera_lost) return 0;
+        out_err = camera_lost_msg;
+        const int32_t code = camera_lost_errno;
+        camera_lost = false;
+        camera_lost_errno = 0;
+        camera_lost_msg.clear();
+        return code;
+    }
+
+    // Releases everything held by a lost/disconnected camera and returns the
+    // one-shot error for the guest. Caller must hold api_mu.
+    bool handle_lost_camera(std::string& out_err, int32_t& out_code) {
+        bool lost = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            note_camera_lost_locked();
+            lost = camera_lost;
+        }
+        if (!lost) return false;
+        close_device();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            out_code = take_lost_locked(out_err);
+        }
+        if (out_code == 0) {
+            out_code = kErrCameraDisconnected;
+            out_err = "CAMERA_DISCONNECTED: host camera was disconnected";
+        }
+        return true;
+    }
+
+    void watchdog_loop() {
+        constexpr auto kIdleTimeout = std::chrono::milliseconds(1000);
+        std::unique_lock<std::mutex> wl(watch_mu);
+        while (!watch_stop) {
+            if (watch_cv.wait_for(wl, std::chrono::milliseconds(250), [this] { return watch_stop; })) break;
+            wl.unlock();
+
+            bool maybe_lost = false;
+            bool maybe_idle = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                note_camera_lost_locked();
+                maybe_lost = camera_lost && !capture_waiting;
+                maybe_idle = repeating_active && has_request_time && !capture_waiting &&
+                    (std::chrono::steady_clock::now() - last_request_time) > kIdleTimeout;
+            }
+            if (maybe_lost || maybe_idle) {
+                std::lock_guard<std::recursive_mutex> api(api_mu);
+                bool do_lost = false;
+                bool do_idle = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    do_lost = camera_lost && device != nullptr && !capture_waiting;
+                    do_idle = repeating_active && has_request_time && !capture_waiting &&
+                        (std::chrono::steady_clock::now() - last_request_time) > kIdleTimeout;
+                }
+                if (do_lost) {
+                    LOGW("host camera lost while idle; releasing device");
+                    close_device();
+                } else if (do_idle) {
+                    LOGI("guest stopped requesting frames; stopping repeating preview");
+                    stop_repeating();
+                }
+            }
+            wl.lock();
+        }
+    }
+
     void stop_repeating() {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
         if (session && repeating_active) {
             ACameraCaptureSession_stopRepeating(session);
         }
@@ -393,6 +554,7 @@ struct CameraBridge {
     }
 
     void close_stream() {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
         stop_repeating();
         if (session) {
             ACameraCaptureSession_close(session);
@@ -425,6 +587,7 @@ struct CameraBridge {
     }
 
     void close_device() {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
         close_stream();
         if (device) {
             ACameraDevice_close(device);
@@ -434,6 +597,8 @@ struct CameraBridge {
         std::lock_guard<std::mutex> lk(mu);
         device_disconnected = false;
         device_error = 0;
+        // camera_lost intentionally survives so the guest can be told why the
+        // stream stopped; open_camera() clears it for a fresh attempt.
     }
 
     std::string list_cameras_json(int32_t& out_err) {
@@ -705,6 +870,7 @@ struct CameraBridge {
         LOGW("camera device disconnected");
         std::lock_guard<std::mutex> lk(self->mu);
         self->device_disconnected = true;
+        self->note_camera_lost_locked();
         self->cv.notify_all();
     }
 
@@ -713,6 +879,7 @@ struct CameraBridge {
         LOGE("camera device error: %d", error);
         std::lock_guard<std::mutex> lk(self->mu);
         self->device_error = error;
+        self->note_camera_lost_locked();
         self->cv.notify_all();
     }
 
@@ -735,43 +902,100 @@ struct CameraBridge {
     static void on_image_available(void* ctx, AImageReader* rdr) {
         auto* self = static_cast<CameraBridge*>(ctx);
         AImage* img = nullptr;
-        const media_status_t st = AImageReader_acquireNextImage(rdr, &img);
+        // Preview wants the newest frame, not a backlog of stale ones.
+        const media_status_t st = AImageReader_acquireLatestImage(rdr, &img);
         if (st != AMEDIA_OK || !img) {
-            LOGW("AImageReader_acquireNextImage failed: %d", static_cast<int>(st));
+            LOGW("AImageReader_acquireLatestImage failed: %d", static_cast<int>(st));
+            return;
+        }
+
+        bool want_repeating = false;
+        bool want_pending = false;
+        {
+            std::lock_guard<std::mutex> lk(self->mu);
+            want_pending = self->capture_waiting;
+            want_repeating = self->repeating_active && !want_pending;
+        }
+        if (!want_repeating && !want_pending) {
+            AImage_delete(img);
             return;
         }
 
         int32_t w = 0, h = 0, fmt = 0, nplanes = 0;
         int64_t ts = 0;
-        AImage_getWidth(img, &w);
-        AImage_getHeight(img, &h);
-        AImage_getFormat(img, &fmt);
-        AImage_getTimestamp(img, &ts);
-        AImage_getNumberOfPlanes(img, &nplanes);
+        std::string copy_err;
+        if (AImage_getWidth(img, &w) != AMEDIA_OK ||
+            AImage_getHeight(img, &h) != AMEDIA_OK ||
+            AImage_getFormat(img, &fmt) != AMEDIA_OK ||
+            AImage_getNumberOfPlanes(img, &nplanes) != AMEDIA_OK) {
+            copy_err = "failed to query image geometry";
+            nplanes = 0;
+        }
+        if (AImage_getTimestamp(img, &ts) != AMEDIA_OK) ts = 0;
+
+        struct PlaneSource {
+            const uint8_t* data = nullptr;
+            int32_t length = 0;
+            int32_t row_stride = 0;
+            int32_t pixel_stride = 0;
+        };
+        std::vector<PlaneSource> sources;
+        if (copy_err.empty()) {
+            if (nplanes <= 0) copy_err = "image has no planes";
+            for (int32_t p = 0; p < nplanes && copy_err.empty(); ++p) {
+                uint8_t* data = nullptr;
+                int len = 0;
+                int32_t row_stride = 0, pixel_stride = 0;
+                if (AImage_getPlaneData(img, p, &data, &len) != AMEDIA_OK || !data || len <= 0) {
+                    copy_err = "image plane " + std::to_string(p) + " unavailable";
+                    break;
+                }
+                if (AImage_getPlaneRowStride(img, p, &row_stride) != AMEDIA_OK) row_stride = 0;
+                if (AImage_getPlanePixelStride(img, p, &pixel_stride) != AMEDIA_OK) pixel_stride = 0;
+                if (fmt != AIMAGE_FORMAT_JPEG && row_stride <= 0) {
+                    copy_err = "image plane " + std::to_string(p) + " has invalid row stride";
+                    break;
+                }
+                if (fmt == AIMAGE_FORMAT_YUV_420_888 && pixel_stride <= 0) {
+                    copy_err = "image plane " + std::to_string(p) + " has invalid pixel stride";
+                    break;
+                }
+                PlaneSource src;
+                src.data = data;
+                src.length = len;
+                src.row_stride = row_stride;
+                src.pixel_stride = pixel_stride;
+                sources.push_back(src);
+            }
+            if (copy_err.empty()) {
+                const size_t expected = (fmt == AIMAGE_FORMAT_YUV_420_888) ? 3u : 1u;
+                if (sources.size() != expected) {
+                    copy_err = "unexpected plane count for image format";
+                }
+            }
+        }
 
         std::vector<CapturedPlane> planes;
         uint32_t total = 0;
-        for (int32_t p = 0; p < nplanes; ++p) {
-            uint8_t* data = nullptr;
-            int len = 0;
-            int32_t row_stride = 0, pixel_stride = 0;
-            if (AImage_getPlaneData(img, p, &data, &len) != AMEDIA_OK || !data || len < 0) {
-                continue;
+        if (copy_err.empty()) {
+            planes.reserve(sources.size());
+            for (const auto& src : sources) {
+                if (static_cast<uint64_t>(total) + static_cast<uint64_t>(src.length) > 0xFFFFFFFFull) {
+                    copy_err = "frame exceeds 32-bit buffer size";
+                    break;
+                }
+                CapturedPlane cp;
+                cp.row_stride = src.row_stride;
+                cp.pixel_stride = src.pixel_stride;
+                cp.offset = total;
+                cp.length = static_cast<uint32_t>(src.length);
+                planes.push_back(cp);
+                total += cp.length;
             }
-            AImage_getPlaneRowStride(img, p, &row_stride);
-            AImage_getPlanePixelStride(img, p, &pixel_stride);
-            CapturedPlane cp;
-            cp.row_stride = row_stride;
-            cp.pixel_stride = pixel_stride;
-            cp.offset = total;
-            cp.length = static_cast<uint32_t>(len);
-            planes.push_back(cp);
-            total += cp.length;
         }
 
         int mfd = -1;
-        std::string copy_err;
-        if (total > 0) {
+        if (copy_err.empty()) {
             mfd = create_memfd("vine_cam_frame", total);
             if (mfd < 0) {
                 copy_err = std::string("memfd_create failed: ") + std::strerror(errno);
@@ -783,15 +1007,9 @@ struct CameraBridge {
                     mfd = -1;
                 } else {
                     auto* dst = static_cast<uint8_t*>(map);
-                    size_t plane_idx = 0;
-                    for (int32_t p = 0; p < nplanes && plane_idx < planes.size(); ++p) {
-                        uint8_t* data = nullptr;
-                        int len = 0;
-                        if (AImage_getPlaneData(img, p, &data, &len) != AMEDIA_OK || !data || len < 0) {
-                            continue;
-                        }
-                        std::memcpy(dst + planes[plane_idx].offset, data, static_cast<size_t>(len));
-                        ++plane_idx;
+                    for (size_t i = 0; i < sources.size(); ++i) {
+                        std::memcpy(dst + planes[i].offset, sources[i].data,
+                                    static_cast<size_t>(planes[i].length));
                     }
                     ::munmap(map, total);
                 }
@@ -801,14 +1019,39 @@ struct CameraBridge {
         AImage_delete(img);
 
         std::lock_guard<std::mutex> lk(self->mu);
-        if (self->repeating_active && !self->capture_waiting) {
+        if (self->capture_waiting) {
+            if (self->pending_frame.memfd >= 0) {
+                ::close(self->pending_frame.memfd);
+                self->pending_frame.memfd = -1;
+            }
             if (!copy_err.empty()) {
                 if (mfd >= 0) ::close(mfd);
-                return;
+                self->pending_frame.ready = false;
+                self->pending_frame.failed = true;
+                self->pending_frame.error = copy_err;
+            } else {
+                self->pending_frame.failed = false;
+                self->pending_frame.error.clear();
+                self->pending_frame.ready = true;
+                self->pending_frame.memfd = mfd;
+                mfd = -1;
+                self->pending_frame.total_bytes = total;
+                self->pending_frame.width = w;
+                self->pending_frame.height = h;
+                self->pending_frame.format = fmt;
+                self->pending_frame.timestamp_ns = ts;
+                self->pending_frame.frame_number = ++self->frame_counter;
+                self->pending_frame.planes = std::move(planes);
             }
+            self->cv.notify_all();
+            if (mfd >= 0) ::close(mfd);
+            return;
+        }
+        if (self->repeating_active && copy_err.empty()) {
             self->latest_frame.reset();
             self->latest_frame.ready = true;
             self->latest_frame.memfd = mfd;
+            mfd = -1;
             self->latest_frame.total_bytes = total;
             self->latest_frame.width = w;
             self->latest_frame.height = h;
@@ -823,31 +1066,10 @@ struct CameraBridge {
             self->latest_frame.frame_number = ++self->frame_counter;
             self->latest_frame.planes = std::move(planes);
             self->cv.notify_all();
-            return;
+        } else if (!copy_err.empty()) {
+            LOGW("dropping camera frame: %s", copy_err.c_str());
         }
-        if (!self->capture_waiting) {
-            if (mfd >= 0) ::close(mfd);
-            return;
-        }
-        if (self->pending_frame.memfd >= 0) {
-            ::close(self->pending_frame.memfd);
-            self->pending_frame.memfd = -1;
-        }
-        if (!copy_err.empty()) {
-            self->pending_frame.failed = true;
-            self->pending_frame.error = copy_err;
-        } else {
-            self->pending_frame.ready = true;
-            self->pending_frame.memfd = mfd;
-            self->pending_frame.total_bytes = total;
-            self->pending_frame.width = w;
-            self->pending_frame.height = h;
-            self->pending_frame.format = fmt;
-            self->pending_frame.timestamp_ns = ts;
-            self->pending_frame.frame_number = ++self->frame_counter;
-            self->pending_frame.planes = std::move(planes);
-        }
-        self->cv.notify_all();
+        if (mfd >= 0) ::close(mfd);
     }
 
     static void on_capture_completed(void* ctx, ACameraCaptureSession*,
@@ -887,14 +1109,16 @@ struct CameraBridge {
         self->last_af_state = af_state;
         self->last_flash_state = flash_state;
         self->last_focus_distance = focus_dist;
-        self->pending_frame.exposure_time_ns = exposure_ns;
-        self->pending_frame.sensitivity = iso;
-        self->pending_frame.ae_state = ae_state;
-        self->pending_frame.af_state = af_state;
-        self->pending_frame.flash_state = flash_state;
-        self->pending_frame.focus_distance = focus_dist;
-        self->metadata_ready = true;
-        self->cv.notify_all();
+        if (self->capture_waiting) {
+            self->pending_frame.exposure_time_ns = exposure_ns;
+            self->pending_frame.sensitivity = iso;
+            self->pending_frame.ae_state = ae_state;
+            self->pending_frame.af_state = af_state;
+            self->pending_frame.flash_state = flash_state;
+            self->pending_frame.focus_distance = focus_dist;
+            self->metadata_ready = true;
+            self->cv.notify_all();
+        }
     }
 
     static void on_capture_failed(void* ctx, ACameraCaptureSession*,
@@ -911,29 +1135,69 @@ struct CameraBridge {
     }
 
     int open_camera(const std::string& cam_id, std::string& out_err) {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
         if (cam_id.empty()) {
             out_err = "empty camera_id";
             return -EINVAL;
         }
+        if (!manager) {
+            out_err = "camera manager unavailable";
+            return -EIO;
+        }
         close_device();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            camera_lost = false;
+            camera_lost_errno = 0;
+            camera_lost_msg.clear();
+        }
 
         ACameraDevice_StateCallbacks cbs{};
         cbs.context = this;
         cbs.onDisconnected = on_device_disconnected;
         cbs.onError = on_device_error;
 
+        device = nullptr;
         const camera_status_t st = ACameraManager_openCamera(manager, cam_id.c_str(), &cbs, &device);
         if (st != ACAMERA_OK || !device) {
-            out_err = "ACameraManager_openCamera failed: " + std::to_string(static_cast<int>(st));
-            device = nullptr;
-            return -EIO;
+            if (device) {
+                ACameraDevice_close(device);
+                device = nullptr;
+            }
+            // Never leave a half-opened device or callback state behind: the
+            // next open must start from a clean slate.
+            close_device();
+            if (st == ACAMERA_OK) {
+                out_err = "ACameraManager_openCamera returned no device";
+                return -EIO;
+            }
+            return map_camera_status(st, "ACameraManager_openCamera", out_err);
         }
         open_camera_id = cam_id;
+
+        // A device that errored/disconnected while opening must be released
+        // before reporting success, otherwise the next open sees CAMERA_IN_USE.
+        bool lost_now = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            if (device_disconnected || device_error != 0) {
+                note_camera_lost_locked();
+                lost_now = true;
+            }
+        }
+        if (lost_now) {
+            int32_t code = 0;
+            handle_lost_camera(out_err, code);
+            return code != 0 ? code : -ENODEV;
+        }
         LOGI("opened camera %s", cam_id.c_str());
         return 0;
     }
 
     int configure_stream(int32_t width, int32_t height, int32_t format, int32_t fps, std::string& out_err) {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
+        int32_t lost_code = 0;
+        if (handle_lost_camera(out_err, lost_code)) return lost_code;
         if (!device) {
             out_err = "no camera device open";
             return -ENODEV;
@@ -987,36 +1251,62 @@ struct CameraBridge {
         const camera_status_t sst = ACameraDevice_createCaptureSession(
             device, output_container, &session_cbs, &session);
         if (sst != ACAMERA_OK || !session) {
-            out_err = "ACameraDevice_createCaptureSession failed: " + std::to_string(static_cast<int>(sst));
             close_stream();
-            return -EIO;
+            if (sst == ACAMERA_OK) {
+                out_err = "ACameraDevice_createCaptureSession returned no session";
+                return -EIO;
+            }
+            return map_camera_status(sst, "ACameraDevice_createCaptureSession", out_err);
         }
 
+        bool lost = false;
+        bool ready = false;
         {
             std::unique_lock<std::mutex> lk(mu);
             cv.wait_for(lk, std::chrono::seconds(3), [this] {
                 return session_ready || device_disconnected || device_error != 0;
             });
             if (device_disconnected || device_error != 0) {
-                out_err = "camera device disconnected or errored during configure";
-                lk.unlock();
-                close_stream();
-                return -ENODEV;
+                note_camera_lost_locked();
+                lost = true;
+            } else {
+                ready = session_ready;
             }
         }
+        if (lost) {
+            int32_t code = 0;
+            handle_lost_camera(out_err, code);
+            return code != 0 ? code : -ENODEV;
+        }
+        if (!ready) {
+            out_err = "capture session not ready";
+            close_stream();
+            return -ETIMEDOUT;
+        }
 
-        cfg_width = width;
-        cfg_height = height;
-        cfg_format = format;
-        cfg_fps = fps;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cfg_width = width;
+            cfg_height = height;
+            cfg_format = format;
+            cfg_fps = fps;
+        }
         LOGI("configured stream %dx%d %s @%dfps", width, height, format_to_name(format), fps);
         return 0;
     }
 
     int capture_one(const std::string& req_json, CapturedFrame& out_frame, std::string& out_err) {
+        std::lock_guard<std::recursive_mutex> api(api_mu);
+        int32_t lost_code = 0;
+        if (handle_lost_camera(out_err, lost_code)) return lost_code;
         if (!device || !session || !reader) {
             out_err = "camera stream not configured";
             return -EINVAL;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            has_request_time = true;
+            last_request_time = std::chrono::steady_clock::now();
         }
 
         ACameraDevice_request_template tmpl =
@@ -1036,7 +1326,9 @@ struct CameraBridge {
         }
 
         ACaptureRequest* req = nullptr;
-        if (ACameraDevice_createCaptureRequest(device, tmpl, &req) != ACAMERA_OK || !req) {
+        const camera_status_t req_st = ACameraDevice_createCaptureRequest(device, tmpl, &req);
+        if (req_st != ACAMERA_OK || !req) {
+            if (req_st != ACAMERA_OK) return map_camera_status(req_st, "ACameraDevice_createCaptureRequest", out_err);
             out_err = "ACameraDevice_createCaptureRequest failed";
             return -EIO;
         }
@@ -1129,8 +1421,18 @@ struct CameraBridge {
                     ACaptureRequest_removeTarget(req, target);
                     ACameraOutputTarget_free(target);
                     ACaptureRequest_free(req);
-                    out_err = "ACameraCaptureSession_setRepeatingRequest failed: " + std::to_string(static_cast<int>(rst));
-                    return -EIO;
+                    if (rst == ACAMERA_ERROR_CAMERA_DISCONNECTED ||
+                        rst == ACAMERA_ERROR_SESSION_CLOSED) {
+                        int32_t code = 0;
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            device_disconnected = true;
+                            note_camera_lost_locked();
+                        }
+                        if (handle_lost_camera(out_err, code)) return code;
+                        return -ENODEV;
+                    }
+                    return map_camera_status(rst, "ACameraCaptureSession_setRepeatingRequest", out_err);
                 }
                 std::lock_guard<std::mutex> lk(mu);
                 repeating_req = req;
@@ -1143,26 +1445,37 @@ struct CameraBridge {
                 ACaptureRequest_free(req);
             }
 
-            std::unique_lock<std::mutex> lk(mu);
-            const bool ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
-                return latest_frame.ready || device_disconnected || device_error != 0;
-            });
-            if (device_disconnected || device_error != 0) {
-                out_err = "camera device disconnected or errored during repeating preview";
-                latest_frame.reset();
+            bool ok = false;
+            bool lost = false;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
+                    return latest_frame.ready || device_disconnected || device_error != 0;
+                });
+                if (device_disconnected || device_error != 0) {
+                    note_camera_lost_locked();
+                    lost = true;
+                    latest_frame.reset();
+                } else if (!ok || !latest_frame.ready) {
+                    out_err = "repeating preview timed out waiting for frame";
+                    return -ETIMEDOUT;
+                } else {
+                    out_frame = std::move(latest_frame);
+                    latest_frame.memfd = -1;
+                    latest_frame.reset();
+                }
+            }
+            if (lost) {
+                int32_t code = 0;
+                if (handle_lost_camera(out_err, code)) return code;
                 return -ENODEV;
             }
-            if (!ok || !latest_frame.ready) {
-                out_err = "repeating preview timed out waiting for frame";
-                return -ETIMEDOUT;
-            }
-            out_frame = std::move(latest_frame);
-            latest_frame.memfd = -1;
-            latest_frame.reset();
             return 0;
         }
 
-        // One-shot capture (still/JPEG/RAW or explicit non-repeating)
+        // One-shot capture (still/JPEG/RAW or explicit non-repeating): a
+        // preview repeating request must not feed frames into this capture.
+        stop_repeating();
         {
             std::lock_guard<std::mutex> lk(mu);
             pending_frame.reset();
@@ -1177,40 +1490,61 @@ struct CameraBridge {
         ACaptureRequest_free(req);
 
         if (cst != ACAMERA_OK) {
-            std::lock_guard<std::mutex> lk(mu);
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                capture_waiting = false;
+                pending_frame.reset();
+                if (cst == ACAMERA_ERROR_CAMERA_DISCONNECTED ||
+                    cst == ACAMERA_ERROR_SESSION_CLOSED) {
+                    device_disconnected = true;
+                }
+                note_camera_lost_locked();
+            }
+            int32_t code = 0;
+            if (handle_lost_camera(out_err, code)) return code;
+            return map_camera_status(cst, "ACameraCaptureSession_capture", out_err);
+        }
+
+        bool ok = false;
+        bool lost = false;
+        bool failed = false;
+        std::string fail_msg;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
+                return (pending_frame.ready && metadata_ready) ||
+                       pending_frame.failed ||
+                       device_disconnected ||
+                       device_error != 0;
+            });
             capture_waiting = false;
-            out_err = "ACameraCaptureSession_capture failed: " + std::to_string(static_cast<int>(cst));
-            return -EIO;
+            if (device_disconnected || device_error != 0) {
+                note_camera_lost_locked();
+                lost = true;
+                pending_frame.reset();
+            } else if (!ok) {
+                out_err = "capture timed out";
+                pending_frame.reset();
+                return -ETIMEDOUT;
+            } else if (pending_frame.failed) {
+                failed = true;
+                fail_msg = pending_frame.error;
+                pending_frame.reset();
+            } else {
+                out_frame = std::move(pending_frame);
+                pending_frame.memfd = -1;
+                pending_frame.reset();
+            }
         }
-
-        std::unique_lock<std::mutex> lk(mu);
-        const bool ok = cv.wait_for(lk, std::chrono::seconds(5), [this] {
-            return (pending_frame.ready && metadata_ready) ||
-                   pending_frame.failed ||
-                   device_disconnected ||
-                   device_error != 0;
-        });
-        capture_waiting = false;
-
-        if (!ok && !pending_frame.ready) {
-            out_err = "capture timed out";
-            pending_frame.reset();
-            return -ETIMEDOUT;
-        }
-        if (device_disconnected || device_error != 0) {
-            out_err = "camera device disconnected or errored during capture";
-            pending_frame.reset();
+        if (lost) {
+            int32_t code = 0;
+            if (handle_lost_camera(out_err, code)) return code;
             return -ENODEV;
         }
-        if (pending_frame.failed) {
-            out_err = pending_frame.error;
-            pending_frame.reset();
+        if (failed) {
+            out_err = fail_msg;
             return -EIO;
         }
-
-        out_frame = std::move(pending_frame);
-        pending_frame.memfd = -1;
-        pending_frame.reset();
         return 0;
     }
 };

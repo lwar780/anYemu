@@ -8,6 +8,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -78,6 +79,22 @@ fun VMDisplayScreen(instanceId: String, onBack: () -> Unit, modifier: Modifier =
     val avoidCutout by vm.avoidCutout.collectAsStateWithLifecycle()
 
     ImmersiveEffect(lockPortrait = screenFit == ScreenFit.FILL)
+
+    // The guest camera and the display must stay usable while this screen is on:
+    // keep the host awake, restoring the previous flag when leaving the screen.
+    val displayView = LocalView.current
+    DisposableEffect(displayView) {
+        val window = displayView.context.findActivity()?.window
+        val hadKeepScreenOn =
+            window != null &&
+                (window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
+        window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        onDispose {
+            if (window != null && !hadKeepScreenOn) {
+                window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            }
+        }
+    }
 
     DisposableEffect(instanceId) {
         vm.attach(instanceId)

@@ -49,6 +49,7 @@ class VineService : Service() {
         if (intent == null && !persisted.instanceRunning) {
             Log.i(TAG, "Restarted with null intent and no persisted running instance; stopping")
             releaseWakeLock()
+            hardwareBridge()?.setInstanceRunning(false)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -69,8 +70,9 @@ class VineService : Service() {
             // Normal stopService() path (e.g. VineVMManager when activeCount drops to 0).
             // Unexpected SIGKILL/LMK skips onDestroy(), leaving persisted state intact for START_STICKY restore.
             stateStore.updateInstanceState(0)
-            hardwareBridge()?.setInstanceRunning(false)
         }
+        // Always stop the bridge/helper listeners and release any torch the guest owned.
+        hardwareBridge()?.setInstanceRunning(false)
         super.onDestroy()
     }
 
