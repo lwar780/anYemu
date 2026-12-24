@@ -1,19 +1,57 @@
 package com.hexadecinull.vineos
 
+import android.app.Activity
 import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import android.os.Bundle
+import com.hexadecinull.vineos.bridge.HostHardwareBridge
 import dagger.hilt.android.HiltAndroidApp
 import java.io.File
 
 @HiltAndroidApp
 class VineApplication : Application() {
+    val hardwareBridge: HostHardwareBridge by lazy { HostHardwareBridge(this) }
+
     override fun onCreate() {
         super.onCreate()
         createNotificationChannels()
         syncProfilesAsset()
         syncPatchPacksAssets()
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityCreated(
+                    activity: Activity,
+                    savedInstanceState: Bundle?,
+                ) = Unit
+
+                override fun onActivityStarted(activity: Activity) = Unit
+
+                override fun onActivityResumed(activity: Activity) {
+                    hardwareBridge.setForegroundActivity(activity)
+                }
+
+                override fun onActivityPaused(activity: Activity) {
+                    hardwareBridge.setForegroundActivity(null)
+                }
+
+                override fun onActivityStopped(activity: Activity) = Unit
+
+                override fun onActivitySaveInstanceState(
+                    activity: Activity,
+                    outState: Bundle,
+                ) = Unit
+
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
+        hardwareBridge.start()
+    }
+
+    override fun onTerminate() {
+        hardwareBridge.stop()
+        super.onTerminate()
     }
 
     // Keep strategies/rom-profiles.json available to the native rootless
@@ -68,11 +106,22 @@ class VineApplication : Application() {
                     setShowBadge(false)
                 },
             )
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_HARDWARE_ALERTS,
+                    "Hardware Bridge Actions",
+                    NotificationManager.IMPORTANCE_DEFAULT,
+                ).apply {
+                    description = "Notifications for host hardware bridge requests such as dial fallback"
+                    setShowBadge(true)
+                },
+            )
         }
     }
 
     companion object {
         const val CHANNEL_VM_RUNNING = "vine_vm_running"
         const val CHANNEL_ROM_DOWNLOAD = "vine_rom_download"
+        const val CHANNEL_HARDWARE_ALERTS = "vine_hardware_alerts"
     }
 }
