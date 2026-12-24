@@ -550,12 +550,19 @@ static long unshare_namespace(const tawcroot_syscall_args *a, ucontext_t *uc)
     if (flags & CLONE_NEWNS) flags |= CLONE_FS;
     long result = (flags & CLONE_FS) ? TAWC_RAW(TAWC_SYS_unshare, CLONE_FS, 0, 0, 0, 0, 0) : 0;
     if (!result && (flags & CLONE_FS)) tawcroot_fs_detach();
-    /* Guest init uses unshare(CLONE_NEWNS) to split bootstrap/default views,
-     * but ns/mnt fds are synthetic and setns is a no-op: creating a new table
-     * would strand init and its services in different views. Keep one view. */
+    /* Guest init itself uses unshare(CLONE_NEWNS) to split bootstrap/default
+     * views, but ns/mnt fds are synthetic and setns is a no-op: creating a new
+     * table there would strand init and its services in different views. Keep
+     * one view for the init process itself. Other processes in the session
+     * (zygote children implementing Android 17 app data isolation) must get a
+     * private mount table, or their tmpfs mounts over /data/user, /data/user_de
+     * and /data/data leak into the shared view and hide every other app's data
+     * from system_server. */
     if (!result && (flags & CLONE_NEWNS)) {
-        if (init) tawcroot_mnt_ns_new();
-        else result = tawcroot_mounts_unshare();
+        if (init && tawc_getpid() == tawcroot_namespace.init_pid)
+            tawcroot_mnt_ns_new();
+        else
+            result = tawcroot_mounts_unshare();
     }
     if (!result && (flags & CLONE_NEWUSER)) result = new_user();
     return result;
