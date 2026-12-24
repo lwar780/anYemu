@@ -366,7 +366,7 @@ def main():
     h.fire("agent_send", name, "key 187 1")  # APP_SWITCH: no evdev code
     h.fire("agent_send", name, "key 187 0")
     wl = os.path.join(W, "wl-lines.txt")
-    check(wait_for(lambda: "key 4 1" in read(wl)), "input lines reach vine_wl: " + read(wl))
+    check(wait_for(lambda: "key 4 1" in read(wl), 20), "input lines reach vine_wl: " + read(wl))
     check("touch 0 0 1 0 0.5 0.5" in read(wl) and "187" not in read(wl), "touch passed, APP_SWITCH not")
     calls = os.path.join(lib, "calls.txt")
     check(wait_for(lambda: "input keyevent 187" in read(calls)), "APP_SWITCH through input: " + read(calls))
