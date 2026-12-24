@@ -200,6 +200,7 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    class core\n"
         "    user root\n"
         "    group root system\n"
+        "    socket vine_dial stream 0666 system system\n"
         "\n"
         // No keychords: init would open the input FIFOs and block until
         // the hwcomposer writes one
@@ -1709,6 +1710,42 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
                             "        <interface>\n"
                             "            <name>ICameraProvider</name>\n"
                             "            <instance>internal/0</instance>\n"
+                            "        </interface>\n"
+                            "    </hal>\n"
+                            "</manifest>\n",
+                            0644, error))
+                return false;
+        }
+        // Guest AIDL android.hardware.sensors.ISensors/default backed by host
+        // /run/user/1000/sensors.json. Optional: only installed when
+        // libvine_sensors_hal.so is present in lib_dir.
+        const std::string sensors_src = o.lib_dir + "/libvine_sensors_hal.so";
+        if (is_regular_file(sensors_src)) {
+            const std::string bin_hw = R + "/vendor/bin/hw";
+            const std::string init_dir = R + "/vendor/etc/init";
+            const std::string vintf_dir = R + "/vendor/etc/vintf/manifest";
+            if (!mkdirs_or_fail(bin_hw, error) ||
+                !copy_mode(sensors_src, bin_hw + "/vendor.vine.sensors-service", 0755, error))
+                return false;
+            if (!mkdirs_or_fail(init_dir, error) ||
+                !write_mode(init_dir + "/vendor.vine.sensors-service.rc",
+                            "service vendor.vine.sensors-service "
+                            "/vendor/bin/hw/vendor.vine.sensors-service\n"
+                            "    class hal\n"
+                            "    user system\n"
+                            "    group system input\n"
+                            "    setenv VINE_SENSORS_JSON /run/user/1000/sensors.json\n",
+                            0644, error))
+                return false;
+            if (!mkdirs_or_fail(vintf_dir, error) ||
+                !write_mode(vintf_dir + "/anyemu_sensors.xml",
+                            "<manifest version=\"1.0\" type=\"device\">\n"
+                            "    <hal format=\"aidl\">\n"
+                            "        <name>android.hardware.sensors</name>\n"
+                            "        <version>2</version>\n"
+                            "        <interface>\n"
+                            "            <name>ISensors</name>\n"
+                            "            <instance>default</instance>\n"
                             "        </interface>\n"
                             "    </hal>\n"
                             "</manifest>\n",

@@ -238,6 +238,18 @@ if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
     target_link_libraries(vine_camera_provider PRIVATE binder_ndk log)
     target_link_options(vine_camera_provider PRIVATE --target=aarch64-linux-android30
         -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
+    # Copied into the guest as vendor.vine.sensors-service: AIDL
+    # android.hardware.sensors.ISensors/default reading host
+    # /run/user/1000/sensors.json.
+    add_executable(vine_sensors_hal
+        sensors_hal/sensors_hal_main.cpp
+        sensors_hal/sensors_json_parser.cpp)
+    target_include_directories(vine_sensors_hal PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/sensors_hal)
+    target_compile_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30)
+    target_link_libraries(vine_sensors_hal PRIVATE binder_ndk log)
+    target_link_options(vine_sensors_hal PRIVATE --target=aarch64-linux-android30
+        -pie -static-libstdc++ -Wl,-z,max-page-size=16384 -Wl,--unresolved-symbols=ignore-all)
 endif()
 
 set(VINE_GUEST_TOOLS vine_wl vine_lmkd vine_pulse vine_hal_service vine_iptables vine_host_bridge)
@@ -252,6 +264,9 @@ endif()
 if(TARGET vine_camera_provider)
     list(APPEND VINE_GUEST_TOOLS vine_camera_provider)
 endif()
+endif()
+if(TARGET vine_sensors_hal)
+    list(APPEND VINE_GUEST_TOOLS vine_sensors_hal)
 endif()
 foreach(tool ${VINE_GUEST_TOOLS})
     set_target_properties(${tool} PROPERTIES PREFIX "lib" SUFFIX ".so" OUTPUT_NAME "${tool}")

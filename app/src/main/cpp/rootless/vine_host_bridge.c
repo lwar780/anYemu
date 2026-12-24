@@ -32,6 +32,9 @@
  *                                                             derive IMEI for identity
  *   vine_host_bridge --verify-imei <imei>                     exit 0 iff Luhn-valid
  *   vine_host_bridge --dial <number|tel:uri>                  write dial.req atomically
+ *   vine_host_bridge --sensors                                print parsed sensors.json state
+ *   vine_host_bridge --location                               print parsed location.json state
+ *   vine_host_bridge --location-inject                        inject location.json via cmd location
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -39,11 +42,18 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -124,8 +134,8 @@ static int json_field(const char *j, const char *key, char *out, size_t outn)
 
 static void set_prop(const char *key, const char *value)
 {
-    static char last_key[32][64];
-    static char last_val[32][128];
+    static char last_key[64][64];
+    static char last_val[64][128];
     static int slots = 0;
     if (!key || !value || !*value) return;
     for (int i = 0; i < slots; ++i)
@@ -135,7 +145,7 @@ static void set_prop(const char *key, const char *value)
             __system_property_set(key, value);
             return;
         }
-    if (slots < 32) {
+    if (slots < 64) {
         snprintf(last_key[slots], sizeof last_key[slots], "%s", key);
         snprintf(last_val[slots], sizeof last_val[slots], "%s", value);
         ++slots;
@@ -396,6 +406,481 @@ static int write_dial_request(const char *state_dir, const char *raw_number)
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Local Unix socket IPC for unprivileged guest dial/IMEI bridge
+ * (init socket "vine_dial" -> ANDROID_SOCKET_vine_dial, or VINE_DIAL_SOCKET)
+ * ------------------------------------------------------------------------- */
+
+#define DEFAULT_DIAL_SOCKET "/dev/socket/vine_dial"
+
+static const char *get_dial_socket_path(void)
+{
+    const char *env = getenv("VINE_DIAL_SOCKET");
+    return (env && *env) ? env : DEFAULT_DIAL_SOCKET;
+}
+
+static int open_dial_ipc_socket(void)
+{
+    const char *init_fd_str = getenv("ANDROID_SOCKET_vine_dial");
+    if (init_fd_str && *init_fd_str) {
+        char *end = NULL;
+        long fd = strtol(init_fd_str, &end, 10);
+        if (end && *end == '\0' && fd >= 0 && fd <= 1024) {
+            return (int)fd;
+        }
+    }
+
+    const char *path = getenv("VINE_DIAL_SOCKET");
+    if (!path || !*path) return -1;
+
+    struct sockaddr_un addr;
+    if (strlen(path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "vine_host_bridge: VINE_DIAL_SOCKET path too long\n");
+        return -1;
+    }
+
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    unlink(path);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 ||
+        listen(fd, 8) != 0) {
+        fprintf(stderr, "vine_host_bridge: bind/listen %s failed: %s\n",
+                path, strerror(errno));
+        close(fd);
+        unlink(path);
+        return -1;
+    }
+    return fd;
+}
+
+static void write_all_fd(int fd, const char *s, size_t n)
+{
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, s + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        off += (size_t)w;
+    }
+}
+
+static void handle_dial_ipc_client(int cfd, const char *state_dir)
+{
+    struct timeval tv = {2, 0};
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    char buf[128];
+    size_t len = 0;
+    while (len + 1 < sizeof(buf)) {
+        ssize_t r = read(cfd, buf + len, sizeof(buf) - 1 - len);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        len += (size_t)r;
+        if (memchr(buf, '\n', len) != NULL) break;
+    }
+    buf[len] = '\0';
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                       buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+        buf[--len] = '\0';
+    }
+
+    if (strcmp(buf, "PING") == 0) {
+        write_all_fd(cfd, "PONG\n", 5);
+    } else if (strcmp(buf, "GET_IMEI") == 0) {
+        char imei[16];
+        char resp[24];
+        derive_imei_from_guest_props(imei);
+        int n = snprintf(resp, sizeof(resp), "%s\n", imei);
+        if (n > 0) write_all_fd(cfd, resp, (size_t)n);
+    } else if (strncmp(buf, "DIAL ", 5) == 0) {
+        int rc = write_dial_request(state_dir, buf + 5);
+        if (rc == 0) {
+            write_all_fd(cfd, "OK\n", 3);
+        } else if (rc == 2) {
+            write_all_fd(cfd, "ERR invalid number\n", 19);
+        } else {
+            write_all_fd(cfd, "ERR write failed\n", 17);
+        }
+    } else {
+        write_all_fd(cfd, "ERR unknown command\n", 20);
+    }
+}
+
+static int dial_ipc_client(const char *sock_path, const char *raw_number)
+{
+    struct sockaddr_un addr;
+    if (!sock_path || strlen(sock_path) >= sizeof(addr.sun_path)) {
+        fprintf(stderr, "vine_host_bridge: dial socket path too long\n");
+        return 1;
+    }
+    char req[MAX_DIAL_LEN + 16];
+    int rlen = snprintf(req, sizeof(req), "DIAL %s\n", raw_number);
+    if (rlen < 0 || (size_t)rlen >= sizeof(req)) {
+        fprintf(stderr, "vine_host_bridge: dial number too long\n");
+        return 2;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return 1;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        fprintf(stderr, "vine_host_bridge: connect %s failed: %s\n",
+                sock_path, strerror(errno));
+        close(fd);
+        return 1;
+    }
+    write_all_fd(fd, req, (size_t)rlen);
+    char resp[128];
+    ssize_t n = read(fd, resp, sizeof(resp) - 1);
+    close(fd);
+    if (n <= 0) return 1;
+    resp[n] = '\0';
+    fputs(resp, stdout);
+    return strncmp(resp, "OK", 2) == 0 ? 0 : 1;
+}
+
+static uint64_t monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+/* -------------------------------------------------------------------------
+ * Sensors state mirror (host sensors.json -> persist.vine.sensors.* + dump)
+ * ------------------------------------------------------------------------- */
+
+struct vine_sensor_sample {
+    const char *key;
+    int present;
+    int num_values;
+    double values[3];
+    int accuracy;
+    int64_t timestamp_ns;
+    char name[96];
+};
+
+static const char *find_object_for_key(const char *j, const char *key)
+{
+    if (!j || !key) return NULL;
+    char pat[96];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(j, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != ':') return NULL;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    return (*p == '{') ? p : NULL;
+}
+
+static size_t object_span_len(const char *obj)
+{
+    if (!obj || *obj != '{') return 0;
+    int depth = 0;
+    int in_str = 0;
+    for (size_t i = 0; obj[i]; ++i) {
+        char c = obj[i];
+        if (in_str) {
+            if (c == '\\' && obj[i + 1]) { ++i; continue; }
+            if (c == '"') in_str = 0;
+            continue;
+        }
+        if (c == '"') { in_str = 1; continue; }
+        if (c == '{') ++depth;
+        else if (c == '}') {
+            --depth;
+            if (depth == 0) return i + 1;
+        }
+    }
+    return 0;
+}
+
+static int parse_json_double_array(const char *obj, const char *key, double *out, int max_out)
+{
+    if (!obj || !key || !out || max_out <= 0) return 0;
+    char pat[96];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(obj, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != ':') return 0;
+    ++p;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+    if (*p != '[') return 0;
+    ++p;
+    int count = 0;
+    while (*p && count < max_out) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') ++p;
+        if (*p == ']') break;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) break;
+        out[count++] = isfinite(v) ? v : 0.0;
+        p = end;
+    }
+    return count;
+}
+
+static int parse_sensors_json(const char *j, int *out_available,
+                              struct vine_sensor_sample *samples, int max_samples)
+{
+    static const char *const kSensorKeys[5] = {
+        "accelerometer", "gyroscope", "magnetic_field", "light", "proximity"
+    };
+    if (out_available) {
+        char v[32];
+        *out_available = (json_field(j, "available", v, sizeof v) && strcmp(v, "true") == 0) ? 1 : 0;
+    }
+    const int n = max_samples < 5 ? max_samples : 5;
+    int present_count = 0;
+    const char *sensors_obj = find_object_for_key(j, "sensors");
+    size_t sensors_len = object_span_len(sensors_obj);
+    char *sensors_copy = NULL;
+    if (sensors_obj && sensors_len > 0) {
+        sensors_copy = (char *)malloc(sensors_len + 1);
+        if (sensors_copy) {
+            memcpy(sensors_copy, sensors_obj, sensors_len);
+            sensors_copy[sensors_len] = '\0';
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        memset(&samples[i], 0, sizeof samples[i]);
+        samples[i].key = kSensorKeys[i];
+        if (!sensors_copy) continue;
+        const char *entry = find_object_for_key(sensors_copy, kSensorKeys[i]);
+        size_t entry_len = object_span_len(entry);
+        if (!entry || entry_len == 0) continue;
+        char *entry_copy = (char *)malloc(entry_len + 1);
+        if (!entry_copy) continue;
+        memcpy(entry_copy, entry, entry_len);
+        entry_copy[entry_len] = '\0';
+
+        char v[96];
+        if (json_field(entry_copy, "present", v, sizeof v) && strcmp(v, "true") == 0) {
+            samples[i].present = 1;
+            ++present_count;
+        }
+        if (json_field(entry_copy, "name", v, sizeof v)) {
+            snprintf(samples[i].name, sizeof samples[i].name, "%s", v);
+        }
+        samples[i].num_values = parse_json_double_array(entry_copy, "values", samples[i].values, 3);
+        if (json_field(entry_copy, "accuracy", v, sizeof v)) {
+            samples[i].accuracy = (int)strtol(v, NULL, 10);
+        }
+        if (json_field(entry_copy, "timestamp_ns", v, sizeof v)) {
+            samples[i].timestamp_ns = (int64_t)strtoll(v, NULL, 10);
+        }
+        free(entry_copy);
+    }
+    free(sensors_copy);
+    return present_count;
+}
+
+static void apply_sensors(const char *j, int print_only)
+{
+    int available = 0;
+    struct vine_sensor_sample samples[5];
+    int present_count = parse_sensors_json(j, &available, samples, 5);
+    char count_buf[16];
+    snprintf(count_buf, sizeof count_buf, "%d", present_count);
+    const char *avail_str = available ? "1" : "0";
+    if (print_only) {
+        printf("persist.vine.sensors.available=%s\n", avail_str);
+        printf("persist.vine.sensors.count=%s\n", count_buf);
+    } else {
+        set_prop("persist.vine.sensors.available", avail_str);
+        set_prop("persist.vine.sensors.count", count_buf);
+    }
+}
+
+static void print_sensors(const char *j)
+{
+    int available = 0;
+    struct vine_sensor_sample samples[5];
+    int present_count = parse_sensors_json(j, &available, samples, 5);
+    printf("available=%d present_count=%d\n", available, present_count);
+    for (int i = 0; i < 5; ++i) {
+        printf("sensor=%s present=%d accuracy=%d timestamp_ns=%lld values=",
+               samples[i].key, samples[i].present, samples[i].accuracy,
+               (long long)samples[i].timestamp_ns);
+        for (int k = 0; k < samples[i].num_values; ++k) {
+            printf("%s%.6g", k ? "," : "", samples[i].values[k]);
+        }
+        if (samples[i].name[0]) printf(" name=%s", samples[i].name);
+        printf("\n");
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Location state mirror & optional mock-provider injection (location.json)
+ * ------------------------------------------------------------------------- */
+
+struct vine_location_fix {
+    int enabled;
+    int permission_granted;
+    int has_fix;
+    char provider[32];
+    char reason[32];
+    double latitude;
+    double longitude;
+    double altitude;
+    double accuracy;
+    double bearing;
+    double speed;
+    int64_t time_ms;
+};
+
+static int parse_location_json(const char *j, struct vine_location_fix *loc)
+{
+    memset(loc, 0, sizeof *loc);
+    char v[96];
+    if (json_field(j, "enabled", v, sizeof v))
+        loc->enabled = (strcmp(v, "true") == 0);
+    if (json_field(j, "permission_granted", v, sizeof v))
+        loc->permission_granted = (strcmp(v, "true") == 0);
+    if (json_field(j, "has_fix", v, sizeof v))
+        loc->has_fix = (strcmp(v, "true") == 0);
+    if (json_field(j, "provider", v, sizeof v))
+        snprintf(loc->provider, sizeof loc->provider, "%s", v);
+    if (json_field(j, "reason", v, sizeof v))
+        snprintf(loc->reason, sizeof loc->reason, "%s", v);
+    if (loc->has_fix) {
+        if (json_field(j, "latitude", v, sizeof v)) loc->latitude = strtod(v, NULL);
+        if (json_field(j, "longitude", v, sizeof v)) loc->longitude = strtod(v, NULL);
+        if (json_field(j, "altitude", v, sizeof v)) loc->altitude = strtod(v, NULL);
+        if (json_field(j, "accuracy", v, sizeof v)) loc->accuracy = strtod(v, NULL);
+        if (json_field(j, "bearing", v, sizeof v)) loc->bearing = strtod(v, NULL);
+        if (json_field(j, "speed", v, sizeof v)) loc->speed = strtod(v, NULL);
+        if (json_field(j, "time_ms", v, sizeof v)) loc->time_ms = (int64_t)strtoll(v, NULL, 10);
+        if (!isfinite(loc->latitude) || !isfinite(loc->longitude)) {
+            loc->has_fix = 0;
+        }
+    }
+    return loc->has_fix;
+}
+
+static void apply_location(const char *j, int print_only, struct vine_location_fix *out_loc)
+{
+    struct vine_location_fix loc;
+    parse_location_json(j, &loc);
+    if (out_loc) *out_loc = loc;
+
+    const char *fix_str = loc.has_fix ? "1" : "0";
+    if (print_only) printf("persist.vine.location.has_fix=%s\n", fix_str);
+    else set_prop("persist.vine.location.has_fix", fix_str);
+
+    if (loc.provider[0]) {
+        if (print_only) printf("persist.vine.location.provider=%s\n", loc.provider);
+        else set_prop("persist.vine.location.provider", loc.provider);
+    }
+    if (!loc.has_fix) return;
+
+    char lat[32], lon[32], alt[32], acc[32], tms[32];
+    snprintf(lat, sizeof lat, "%.7f", loc.latitude);
+    snprintf(lon, sizeof lon, "%.7f", loc.longitude);
+    snprintf(alt, sizeof alt, "%.2f", isfinite(loc.altitude) ? loc.altitude : 0.0);
+    snprintf(acc, sizeof acc, "%.2f", isfinite(loc.accuracy) ? loc.accuracy : 0.0);
+    snprintf(tms, sizeof tms, "%lld", (long long)loc.time_ms);
+
+    if (print_only) {
+        printf("persist.vine.location.lat=%s\n", lat);
+        printf("persist.vine.location.lon=%s\n", lon);
+        printf("persist.vine.location.alt=%s\n", alt);
+        printf("persist.vine.location.acc=%s\n", acc);
+        printf("persist.vine.location.time_ms=%s\n", tms);
+    } else {
+        set_prop("persist.vine.location.lat", lat);
+        set_prop("persist.vine.location.lon", lon);
+        set_prop("persist.vine.location.alt", alt);
+        set_prop("persist.vine.location.acc", acc);
+        set_prop("persist.vine.location.time_ms", tms);
+    }
+}
+
+static void print_location(const char *j)
+{
+    struct vine_location_fix loc;
+    parse_location_json(j, &loc);
+    printf("enabled=%d permission_granted=%d has_fix=%d provider=%s",
+           loc.enabled, loc.permission_granted, loc.has_fix, loc.provider);
+    if (loc.reason[0]) printf(" reason=%s", loc.reason);
+    if (loc.has_fix) {
+        printf(" lat=%.7f lon=%.7f alt=%.2f acc=%.2f bearing=%.2f speed=%.2f time_ms=%lld",
+               loc.latitude, loc.longitude, loc.altitude, loc.accuracy,
+               loc.bearing, loc.speed, (long long)loc.time_ms);
+    }
+    printf("\n");
+}
+
+static int run_exec_quiet(char *const argv[])
+{
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* Uses `cmd location` mock-provider API via fork/execvp (no shell).
+ * Requires root or shell UID with mock location permitted. */
+static int inject_location_cmd(const struct vine_location_fix *loc, int *provider_ready)
+{
+    if (!loc || !loc->has_fix) return 1;
+    if (provider_ready && !*provider_ready) {
+        char *add_argv[] = {
+            (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
+            (char *)"add-test-provider", (char *)"gps",
+            (char *)"--supportsAltitude", (char *)"--supportsSpeed",
+            (char *)"--supportsBearing", NULL
+        };
+        (void)run_exec_quiet(add_argv);
+        char *en_argv[] = {
+            (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
+            (char *)"set-test-provider-enabled", (char *)"gps", (char *)"true", NULL
+        };
+        if (run_exec_quiet(en_argv) == 0) {
+            *provider_ready = 1;
+        }
+    }
+    char coords[64];
+    char acc[32];
+    snprintf(coords, sizeof coords, "%.7f,%.7f", loc->latitude, loc->longitude);
+    snprintf(acc, sizeof acc, "%.2f", isfinite(loc->accuracy) ? loc->accuracy : 5.0);
+    char *set_argv[] = {
+        (char *)"/system/bin/cmd", (char *)"location", (char *)"providers",
+        (char *)"set-test-provider-location", (char *)"gps",
+        (char *)"--location", coords, (char *)"--accuracy", acc, NULL
+    };
+    return run_exec_quiet(set_argv);
+}
+
 static void print_usage(void)
 {
     printf(
@@ -406,6 +891,10 @@ static void print_usage(void)
         "  vine_host_bridge --imei-identity <mfr> <br> <mdl> <dev> [serial]\n"
         "  vine_host_bridge --verify-imei <imei>                     exit 0 iff Luhn-valid\n"
         "  vine_host_bridge --dial <number|tel:uri>                  write dial.req atomically\n"
+        "  vine_host_bridge --dial-ipc <number|tel:uri>              send DIAL over vine_dial socket\n"
+        "  vine_host_bridge --sensors                                print parsed sensors.json state\n"
+        "  vine_host_bridge --location                               print parsed location.json state\n"
+        "  vine_host_bridge --location-inject                        inject location.json via cmd location\n"
     );
 }
 
@@ -446,11 +935,62 @@ int main(int argc, char **argv)
             }
             return write_dial_request(state_dir, argv[2]);
         }
+        if (strcmp(argv[1], "--dial-ipc") == 0) {
+            if (argc < 3) {
+                fprintf(stderr, "vine_host_bridge: --dial-ipc requires <number|tel:uri>\n");
+                return 2;
+            }
+            return dial_ipc_client(get_dial_socket_path(), argv[2]);
+        }
+        if (strcmp(argv[1], "--sensors") == 0) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/sensors.json", state_dir);
+            char *j = read_all(path, NULL);
+            if (!j) return 1;
+            print_sensors(j);
+            free(j);
+            return 0;
+        }
+        if (strcmp(argv[1], "--location") == 0) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/location.json", state_dir);
+            char *j = read_all(path, NULL);
+            if (!j) return 1;
+            print_location(j);
+            free(j);
+            return 0;
+        }
+        if (strcmp(argv[1], "--location-inject") == 0) {
+            char path[512];
+            snprintf(path, sizeof path, "%s/location.json", state_dir);
+            char *j = read_all(path, NULL);
+            if (!j) return 1;
+            struct vine_location_fix loc;
+            int has_fix = parse_location_json(j, &loc);
+            free(j);
+            if (!has_fix) return 1;
+            int ready = 0;
+            return inject_location_cmd(&loc, &ready) == 0 ? 0 : 1;
+        }
     }
 
     const int once = argc > 1 && strcmp(argv[1], "--once") == 0;
+    const char *inject_env = getenv("VINE_LOCATION_INJECT");
+    const int inject_location = (!once && inject_env && strcmp(inject_env, "1") == 0);
+    int location_provider_ready = 0;
+    int64_t last_injected_time_ms = -1;
+    int dial_sock = -1;
+    if (!once) {
+        signal(SIGPIPE, SIG_IGN);
+        dial_sock = open_dial_ipc_socket();
+    }
+
     char telephony_path[512];
+    char sensors_path[512];
+    char location_path[512];
     snprintf(telephony_path, sizeof telephony_path, "%s/telephony.json", state_dir);
+    snprintf(sensors_path, sizeof sensors_path, "%s/sensors.json", state_dir);
+    snprintf(location_path, sizeof location_path, "%s/location.json", state_dir);
 
     for (;;) {
         apply_guest_imei(once);
@@ -459,9 +999,48 @@ int main(int argc, char **argv)
             apply_telephony(j, once);
             free(j);
         }
+        char *sj = read_all(sensors_path, NULL);
+        if (sj) {
+            apply_sensors(sj, once);
+            free(sj);
+        }
+        char *lj = read_all(location_path, NULL);
+        if (lj) {
+            struct vine_location_fix loc;
+            apply_location(lj, once, &loc);
+            if (inject_location && loc.has_fix && loc.time_ms != last_injected_time_ms) {
+                if (inject_location_cmd(&loc, &location_provider_ready) == 0) {
+                    last_injected_time_ms = loc.time_ms;
+                }
+            }
+            free(lj);
+        }
         if (once) break;
-        struct timespec ts = {1, 0};
-        nanosleep(&ts, NULL);
+        if (dial_sock < 0) {
+            struct timespec ts = {1, 0};
+            nanosleep(&ts, NULL);
+        } else {
+            uint64_t deadline = monotonic_ms() + 1000ULL;
+            for (;;) {
+                uint64_t now = monotonic_ms();
+                if (now >= deadline) break;
+                int timeout_ms = (int)(deadline - now);
+                struct pollfd pfd;
+                pfd.fd = dial_sock;
+                pfd.events = POLLIN;
+                pfd.revents = 0;
+                int pr = poll(&pfd, 1, timeout_ms);
+                if (pr > 0 && (pfd.revents & POLLIN)) {
+                    int cfd = accept(dial_sock, NULL, NULL);
+                    if (cfd >= 0) {
+                        handle_dial_ipc_client(cfd, state_dir);
+                        close(cfd);
+                    }
+                } else if (pr < 0 && errno != EINTR) {
+                    break;
+                }
+            }
+        }
     }
     return 0;
 }
