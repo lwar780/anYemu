@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <map>
 #include <memory>
@@ -618,7 +619,7 @@ void send_error_notify(AIBinder* cb, int32_t frame_number, int32_t error_stream_
 struct OutBufferRef {
     int32_t stream_id = -1;
     int64_t buffer_id = 0;
-    vine::camera::SharedFdList fds;
+    vine::camera::CachedBuffer buf;
     int32_t status = kBufferStatusOk;
 };
 
@@ -675,11 +676,371 @@ void send_capture_result(AIBinder* cb, int32_t frame_number,
     if (out) AParcel_delete(out);
 }
 
-// Copies a host CapturedFrame (memfd) into a guest output gralloc buffer fd.
+// ---------------------------------------------------------------------------
+// Runtime libnativewindow.so loader & AHardwareBuffer helpers
+// ---------------------------------------------------------------------------
+namespace {
+
+struct AhbOpaque;
+struct AhbRect {
+    int32_t left;
+    int32_t top;
+    int32_t right;
+    int32_t bottom;
+};
+
+struct AhbDesc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t layers;
+    uint32_t format;
+    uint64_t usage;
+    uint32_t stride;
+    uint32_t rfu0;
+    uint64_t rfu1;
+};
+
+struct AhbPlane {
+    void* data;
+    uint32_t pixelStride;
+    uint32_t rowStride;
+};
+
+struct AhbPlanes {
+    uint32_t planeCount;
+    AhbPlane planes[4];
+};
+
+// Binary layout of Android cutils/native_handle.h native_handle_t
+struct NativeHandleRaw {
+    int version;
+    int numFds;
+    int numInts;
+    int data[1];
+};
+
+// From AOSP vndk/hardware_buffer.h (CreateFromHandleMethod)
+constexpr int32_t kAhbCreateMethodRegister = 2;
+constexpr int32_t kAhbCreateMethodClone = 3;
+// From NDK android/hardware_buffer.h
+constexpr uint64_t kAhbUsageCpuWriteOften = 3ULL << 4;
+
+// From rootless/gralloc_gpu.c cb_handle_t layout (numFds=2, numInts=17)
+constexpr uint32_t kCbHandleMagic = 0xABFABF05u;
+constexpr size_t kCbHandleNumInts = 17;
+
+using FnAhbCreateFromHandle = int (*)(const AhbDesc*, const NativeHandleRaw*, int32_t, AhbOpaque**);
+using FnAhbLock = int (*)(AhbOpaque*, uint64_t, int32_t, const AhbRect*, void**);
+using FnAhbLockPlanes = int (*)(AhbOpaque*, uint64_t, int32_t, const AhbRect*, AhbPlanes*);
+using FnAhbUnlock = int (*)(AhbOpaque*, int32_t*);
+using FnAhbRelease = void (*)(AhbOpaque*);
+using FnAhbDescribe = void (*)(const AhbOpaque*, AhbDesc*);
+
+struct NativeWindowApi {
+    void* lib = nullptr;
+    FnAhbCreateFromHandle create_from_handle = nullptr;
+    FnAhbLock lock = nullptr;
+    FnAhbLockPlanes lock_planes = nullptr;
+    FnAhbUnlock unlock = nullptr;
+    FnAhbRelease release = nullptr;
+    FnAhbDescribe describe = nullptr;
+    bool ready = false;
+};
+
+std::once_flag g_nw_once;
+NativeWindowApi g_nw_api;
+std::atomic<bool> g_logged_nw_load_fail{false};
+std::atomic<bool> g_logged_nw_sym_fail{false};
+std::atomic<bool> g_logged_ahb_import_fail{false};
+std::atomic<bool> g_logged_ahb_lock_fail{false};
+
+const NativeWindowApi& get_native_window_api() {
+    std::call_once(g_nw_once, []() {
+        g_nw_api.lib = ::dlopen("libnativewindow.so", RTLD_NOW | RTLD_LOCAL);
+        if (!g_nw_api.lib) {
+            if (!g_logged_nw_load_fail.exchange(true)) {
+                LOGW("dlopen(libnativewindow.so) failed: %s; falling back to mmap",
+                     ::dlerror());
+            }
+            return;
+        }
+        g_nw_api.create_from_handle = reinterpret_cast<FnAhbCreateFromHandle>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_createFromHandle"));
+        g_nw_api.lock = reinterpret_cast<FnAhbLock>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_lock"));
+        g_nw_api.lock_planes = reinterpret_cast<FnAhbLockPlanes>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_lockPlanes"));
+        g_nw_api.unlock = reinterpret_cast<FnAhbUnlock>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_unlock"));
+        g_nw_api.release = reinterpret_cast<FnAhbRelease>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_release"));
+        g_nw_api.describe = reinterpret_cast<FnAhbDescribe>(
+            ::dlsym(g_nw_api.lib, "AHardwareBuffer_describe"));
+
+        if (!g_nw_api.create_from_handle || !g_nw_api.lock ||
+            !g_nw_api.unlock || !g_nw_api.release) {
+            if (!g_logged_nw_sym_fail.exchange(true)) {
+                LOGW("libnativewindow.so missing required AHardwareBuffer symbols; falling back to mmap");
+            }
+            return;
+        }
+        g_nw_api.ready = true;
+    });
+    return g_nw_api;
+}
+
+bool extract_cb_handle_info(const std::vector<int32_t>& ints,
+                            uint32_t* out_width, uint32_t* out_height,
+                            uint32_t* out_format, uint64_t* out_usage,
+                            uint32_t* out_stride) {
+    if (ints.size() != kCbHandleNumInts) return false;
+    if (static_cast<uint32_t>(ints[7]) != kCbHandleMagic) return false;
+    const uint64_t usage_lo = static_cast<uint32_t>(ints[1]);
+    const uint64_t usage_hi = static_cast<uint32_t>(ints[2]);
+    const uint32_t w = static_cast<uint32_t>(ints[3]);
+    const uint32_t h = static_cast<uint32_t>(ints[4]);
+    const uint32_t fmt = static_cast<uint32_t>(ints[9]);
+    const uint32_t stride = static_cast<uint32_t>(ints[14]);
+    if (out_width) *out_width = w;
+    if (out_height) *out_height = h;
+    if (out_format) *out_format = fmt;
+    if (out_usage) *out_usage = usage_lo | (usage_hi << 32);
+    if (out_stride) *out_stride = stride;
+    return true;
+}
+
+AhbDesc build_ahb_desc(const vine::camera::CachedBuffer& buf, const ConfiguredStream& stream) {
+    AhbDesc desc{};
+    desc.width = stream.width > 0 ? static_cast<uint32_t>(stream.width) : 0u;
+    desc.height = stream.height > 0 ? static_cast<uint32_t>(stream.height) : 0u;
+    desc.layers = 1u;
+    desc.format = static_cast<uint32_t>(stream.format);
+    desc.usage = static_cast<uint64_t>(stream.usage);
+    desc.stride = desc.width;
+
+    // For goldfish cb_handle_t (gralloc_gpu.c), use the real allocated format,
+    // usage, and stride from the handle ints (e.g. 0x22 IMPLEMENTATION_DEFINED
+    // is allocated as RGBA_8888 = 1).
+    uint32_t cb_w = 0, cb_h = 0, cb_fmt = 0, cb_stride = 0;
+    uint64_t cb_usage = 0;
+    if (extract_cb_handle_info(buf.ints, &cb_w, &cb_h, &cb_fmt, &cb_usage, &cb_stride)) {
+        if (desc.width == 0 && cb_w > 0) desc.width = cb_w;
+        if (desc.height == 0 && cb_h > 0) desc.height = cb_h;
+        if (cb_fmt != 0) desc.format = cb_fmt;
+        if (cb_usage != 0) desc.usage = cb_usage;
+        if (cb_stride > 0) desc.stride = cb_stride;
+    }
+    return desc;
+}
+
+vine::camera::SharedOpaque import_buffer_ahb(const vine::camera::CachedBuffer& buf,
+                                             const ConfiguredStream& stream) {
+    // Keep BLOB/JPEG buffers on mmap: CPU/camera-only BLOBs are plain shm
+    // (gralloc_gpu.c transfer() is a no-op) and variable-length JPEG writes
+    // rely on fstat(fd[0]) byte capacity.
+    if (stream.format == kHalFmtBlob) return {};
+    if (buf.fds.empty()) return {};
+
+    const auto& api = get_native_window_api();
+    if (!api.ready) return {};
+
+    const size_t nfds = buf.fds.size();
+    const size_t nints = buf.ints.size();
+    const size_t raw_bytes = sizeof(int) * 3 + sizeof(int) * (nfds + nints);
+    std::vector<uint8_t> storage(raw_bytes, 0);
+    auto* nh = reinterpret_cast<NativeHandleRaw*>(storage.data());
+    nh->version = static_cast<int>(sizeof(int) * 3);  // sizeof(native_handle_t) == 12
+    nh->numFds = static_cast<int>(nfds);
+    nh->numInts = static_cast<int>(nints);
+    for (size_t i = 0; i < nfds; ++i) {
+        const int fd = vine::camera::shared_fd_get(buf.fds[i]);
+        if (fd < 0) return {};
+        nh->data[i] = fd;
+    }
+    for (size_t i = 0; i < nints; ++i) {
+        nh->data[nfds + i] = buf.ints[i];
+    }
+
+    const AhbDesc desc = build_ahb_desc(buf, stream);
+    AhbOpaque* ahb = nullptr;
+    (void)kAhbCreateMethodRegister;  // METHOD_CLONE keeps SharedFd ownership independent
+    const int rc = api.create_from_handle(&desc, nh, kAhbCreateMethodClone, &ahb);
+    if (rc != 0 || !ahb) {
+        if (!g_logged_ahb_import_fail.exchange(true)) {
+            LOGW("AHardwareBuffer_createFromHandle failed (rc=%d fmt=0x%x %ux%u stride=%u usage=0x%llx); falling back to mmap",
+                 rc, desc.format, desc.width, desc.height, desc.stride,
+                 static_cast<unsigned long long>(desc.usage));
+        }
+        return {};
+    }
+
+    return vine::camera::SharedOpaque(ahb, [&api](void* p) {
+        if (p && api.release) {
+            api.release(static_cast<AhbOpaque*>(p));
+        }
+    });
+}
+
+enum class AhbFillResult {
+    kFallback,
+    kOk,
+    kCopyError,
+};
+
+AhbFillResult try_fill_buffer_via_ahb(const vine::camera::CapturedFrame& frame,
+                                      const ConfiguredStream& stream,
+                                      const vine::camera::CachedBuffer& dst_buf,
+                                      const uint8_t* src_bytes,
+                                      size_t src_size,
+                                      std::string* err) {
+    if (!dst_buf.ahb || stream.format == kHalFmtBlob) {
+        return AhbFillResult::kFallback;
+    }
+    const auto& api = get_native_window_api();
+    if (!api.ready) {
+        return AhbFillResult::kFallback;
+    }
+    auto* ahb = static_cast<AhbOpaque*>(dst_buf.ahb.get());
+
+    const uint32_t w = stream.width > 0 ? static_cast<uint32_t>(stream.width) : 0u;
+    const uint32_t h = stream.height > 0 ? static_cast<uint32_t>(stream.height) : 0u;
+    if (w == 0 || h == 0) {
+        return AhbFillResult::kFallback;
+    }
+
+    if (stream.format == kHalFmtYuv420_888 && api.lock_planes) {
+        AhbPlanes planes{};
+        const int lrc = api.lock_planes(ahb, kAhbUsageCpuWriteOften, -1, nullptr, &planes);
+        if (lrc != 0 || planes.planeCount < 3 ||
+            !planes.planes[0].data || !planes.planes[1].data || !planes.planes[2].data) {
+            if (!g_logged_ahb_lock_fail.exchange(true)) {
+                LOGW("AHardwareBuffer_lockPlanes failed (rc=%d count=%u); falling back to mmap",
+                     lrc, planes.planeCount);
+            }
+            if (lrc == 0) api.unlock(ahb, nullptr);
+            return AhbFillResult::kFallback;
+        }
+        const int32_t ch = (stream.height + 1) / 2;
+        vine::camera::OutputPlaneDesc dst_planes[3]{};
+        dst_planes[0] = {
+            static_cast<uint8_t*>(planes.planes[0].data),
+            static_cast<size_t>(planes.planes[0].rowStride) * static_cast<size_t>(h),
+            static_cast<int32_t>(planes.planes[0].rowStride),
+            static_cast<int32_t>(planes.planes[0].pixelStride > 0 ? planes.planes[0].pixelStride : 1u)
+        };
+        dst_planes[1] = {
+            static_cast<uint8_t*>(planes.planes[1].data),
+            static_cast<size_t>(planes.planes[1].rowStride) * static_cast<size_t>(ch),
+            static_cast<int32_t>(planes.planes[1].rowStride),
+            static_cast<int32_t>(planes.planes[1].pixelStride > 0 ? planes.planes[1].pixelStride : 1u)
+        };
+        dst_planes[2] = {
+            static_cast<uint8_t*>(planes.planes[2].data),
+            static_cast<size_t>(planes.planes[2].rowStride) * static_cast<size_t>(ch),
+            static_cast<int32_t>(planes.planes[2].rowStride),
+            static_cast<int32_t>(planes.planes[2].pixelStride > 0 ? planes.planes[2].pixelStride : 1u)
+        };
+        const bool ok = vine::camera::copy_yuv420_frame(src_bytes, src_size, frame.planes,
+                                                        frame.width, frame.height, dst_planes, err);
+        api.unlock(ahb, nullptr);
+        return ok ? AhbFillResult::kOk : AhbFillResult::kCopyError;
+    }
+
+    if (stream.format == kHalFmtImplDefined) {
+        // Prefer lockPlanes so we use the rowStride reported directly by lock.
+        if (api.lock_planes) {
+            AhbPlanes planes{};
+            const int lrc = api.lock_planes(ahb, kAhbUsageCpuWriteOften, -1, nullptr, &planes);
+            if (lrc == 0 && planes.planeCount >= 1 && planes.planes[0].data) {
+                const int32_t row_stride = planes.planes[0].rowStride > 0
+                                               ? static_cast<int32_t>(planes.planes[0].rowStride)
+                                               : stream.width * 4;
+                const size_t dst_size = static_cast<size_t>(row_stride) * static_cast<size_t>(h);
+                const bool ok = vine::camera::copy_yuv420_to_rgba8888(
+                    src_bytes, src_size, frame.planes, frame.width, frame.height,
+                    static_cast<uint8_t*>(planes.planes[0].data), dst_size, row_stride, err);
+                api.unlock(ahb, nullptr);
+                return ok ? AhbFillResult::kOk : AhbFillResult::kCopyError;
+            }
+            if (lrc == 0) api.unlock(ahb, nullptr);
+        }
+
+        void* vaddr = nullptr;
+        const int lrc = api.lock(ahb, kAhbUsageCpuWriteOften, -1, nullptr, &vaddr);
+        if (lrc != 0 || !vaddr) {
+            if (!g_logged_ahb_lock_fail.exchange(true)) {
+                LOGW("AHardwareBuffer_lock failed (rc=%d fmt=0x%x); falling back to mmap",
+                     lrc, stream.format);
+            }
+            if (lrc == 0) api.unlock(ahb, nullptr);
+            return AhbFillResult::kFallback;
+        }
+        uint32_t px_stride = w;
+        if (api.describe) {
+            AhbDesc desc{};
+            api.describe(ahb, &desc);
+            if (desc.stride > 0) px_stride = desc.stride;
+        } else {
+            const AhbDesc desc = build_ahb_desc(dst_buf, stream);
+            if (desc.stride > 0) px_stride = desc.stride;
+        }
+        const int32_t row_stride = static_cast<int32_t>(px_stride) * 4;
+        const size_t dst_size = static_cast<size_t>(row_stride) * static_cast<size_t>(h);
+        const bool ok = vine::camera::copy_yuv420_to_rgba8888(
+            src_bytes, src_size, frame.planes, frame.width, frame.height,
+            static_cast<uint8_t*>(vaddr), dst_size, row_stride, err);
+        api.unlock(ahb, nullptr);
+        return ok ? AhbFillResult::kOk : AhbFillResult::kCopyError;
+    }
+
+    if (stream.format == kHalFmtRaw16) {
+        if (frame.planes.empty()) {
+            if (err) *err = "RAW16 frame missing plane info";
+            return AhbFillResult::kCopyError;
+        }
+        void* vaddr = nullptr;
+        const int lrc = api.lock(ahb, kAhbUsageCpuWriteOften, -1, nullptr, &vaddr);
+        if (lrc != 0 || !vaddr) {
+            if (!g_logged_ahb_lock_fail.exchange(true)) {
+                LOGW("AHardwareBuffer_lock failed (rc=%d fmt=0x%x); falling back to mmap",
+                     lrc, stream.format);
+            }
+            if (lrc == 0) api.unlock(ahb, nullptr);
+            return AhbFillResult::kFallback;
+        }
+        uint32_t px_stride = w;
+        if (api.describe) {
+            AhbDesc desc{};
+            api.describe(ahb, &desc);
+            if (desc.stride > 0) px_stride = desc.stride;
+        } else {
+            const AhbDesc desc = build_ahb_desc(dst_buf, stream);
+            if (desc.stride > 0) px_stride = desc.stride;
+        }
+        const int32_t row_stride = static_cast<int32_t>(px_stride) * 2;
+        const size_t dst_size = static_cast<size_t>(row_stride) * static_cast<size_t>(h);
+        vine::camera::OutputPlaneDesc dst_plane{};
+        dst_plane.data = static_cast<uint8_t*>(vaddr);
+        dst_plane.size = dst_size;
+        dst_plane.pixel_stride = 2;
+        dst_plane.row_stride = row_stride;
+        const bool ok = vine::camera::copy_raw16_frame(src_bytes, src_size, frame.planes[0],
+                                                        frame.width, frame.height, dst_plane, err);
+        api.unlock(ahb, nullptr);
+        return ok ? AhbFillResult::kOk : AhbFillResult::kCopyError;
+    }
+
+    return AhbFillResult::kFallback;
+}
+
+}  // namespace
+
+// Copies a host CapturedFrame (memfd) into a guest output gralloc buffer.
 bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
                         const ConfiguredStream& stream,
-                        const vine::camera::SharedFdList& dst_fds,
+                        const vine::camera::CachedBuffer& dst_buf,
                         std::string* err) {
+    const auto& dst_fds = dst_buf.fds;
     if (frame.memfd < 0 || dst_fds.empty()) {
         if (err) *err = "invalid src or dst buffer fd";
         return false;
@@ -708,6 +1069,16 @@ bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
     }
     const auto* src_bytes = static_cast<const uint8_t*>(src_map);
     bool ok = false;
+
+    // Write via AHardwareBuffer lock/unlock when imported so GPU-backed buffers
+    // (such as IMPLEMENTATION_DEFINED 0x22) upload shadow memory on unlock.
+    // BLOB/JPEG buffers intentionally stay on the mmap path.
+    const AhbFillResult ahb_res =
+        try_fill_buffer_via_ahb(frame, stream, dst_buf, src_bytes, src_size, err);
+    if (ahb_res != AhbFillResult::kFallback) {
+        ::munmap(src_map, src_size);
+        return ahb_res == AhbFillResult::kOk;
+    }
 
     // Multi-fd YUV_420_888: if 3+ fds are supplied and fd[0] is smaller than a
     // full packed I420 frame, treat fd[0..2] as separate Y/U/V plane buffers.
@@ -1045,26 +1416,53 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         AParcel_readInt32(in, &h_size);
                         int32_t nfds = 0;
                         AParcel_readInt32(in, &nfds);
+                        vine::camera::CachedBuffer new_buf;
                         if (nfds > 0 && nfds <= 64) {
-                            vine::camera::SharedFdList new_fds;
-                            new_fds.reserve(static_cast<size_t>(nfds));
+                            new_buf.fds.reserve(static_cast<size_t>(nfds));
                             for (int32_t f = 0; f < nfds; ++f) {
                                 int pfd = -1;
                                 if (AParcel_readParcelFileDescriptor(in, &pfd) == STATUS_OK && pfd >= 0) {
-                                    new_fds.push_back(vine::camera::make_shared_fd(pfd));
+                                    new_buf.fds.push_back(vine::camera::make_shared_fd(pfd));
                                 }
                             }
-                            if (!new_fds.empty()) {
-                                std::lock_guard<std::mutex> slk(ctx->session_mu);
-                                ctx->buffer_cache.put(ref.stream_id, ref.buffer_id, new_fds);
-                                ref.fds = std::move(new_fds);
+                        }
+                        int32_t nints = 0;
+                        if (AParcel_readInt32(in, &nints) == STATUS_OK && nints > 0 && nints <= 256) {
+                            new_buf.ints.reserve(static_cast<size_t>(nints));
+                            for (int32_t k = 0; k < nints; ++k) {
+                                int32_t iv = 0;
+                                if (AParcel_readInt32(in, &iv) == STATUS_OK) {
+                                    new_buf.ints.push_back(iv);
+                                }
                             }
+                        }
+                        if (!new_buf.fds.empty()) {
+                            ConfiguredStream match_stream;
+                            bool have_stream = false;
+                            {
+                                std::lock_guard<std::mutex> slk(ctx->session_mu);
+                                for (const auto& cs : ctx->streams) {
+                                    if (cs.id == ref.stream_id) {
+                                        match_stream = cs;
+                                        have_stream = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (have_stream) {
+                                new_buf.ahb = import_buffer_ahb(new_buf, match_stream);
+                            }
+                            {
+                                std::lock_guard<std::mutex> slk(ctx->session_mu);
+                                ctx->buffer_cache.put_buffer(ref.stream_id, ref.buffer_id, new_buf);
+                            }
+                            ref.buf = std::move(new_buf);
                         }
                         if (h_size >= 4) AParcel_setDataPosition(in, h_start + h_size);
                     }
-                    if (ref.fds.empty() && ref.buffer_id != 0) {
+                    if (ref.buf.fds.empty() && ref.buffer_id != 0) {
                         std::lock_guard<std::mutex> slk(ctx->session_mu);
-                        ref.fds = ctx->buffer_cache.get(ref.stream_id, ref.buffer_id);
+                        ref.buf = ctx->buffer_cache.get_buffer(ref.stream_id, ref.buffer_id);
                     }
                     if (b_size >= 4) AParcel_setDataPosition(in, b_start + b_size);
                     bufs.push_back(ref);
@@ -1103,7 +1501,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     LOGW("capture_one frame=%d failed: %s", frame_number, cap_err.c_str());
                     for (auto& b : bufs) {
                         b.status = kBufferStatusError;
-                        b.fds.clear();
+                        b.buf = {};
                     }
                     if (is_device_lost_error(cap_err)) {
                         ctx->flushed.store(true);
@@ -1133,13 +1531,14 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         }
                     }
                     std::string copy_err;
-                    if (!b.fds.empty() && !fill_output_buffer(frame, matched, b.fds, &copy_err)) {
+                    if (!b.buf.fds.empty() && !fill_output_buffer(frame, matched, b.buf, &copy_err)) {
                         LOGW("fill_output_buffer frame=%d stream=%d failed: %s",
                              frame_number, b.stream_id, copy_err.c_str());
                         b.status = kBufferStatusError;
                         send_error_notify(cb, frame_number, b.stream_id, kErrorBuffer);
                     }
-                    b.fds.clear();  // release capture's shared ref; cache keeps its own
+                    b.buf = {};  // release capture's shared ref; cache keeps its own
+                }
 
                 const auto res_meta = vine::camera::build_capture_result_metadata(frame, cap_req, ctx->info);
                 send_capture_result(cb, frame_number, res_meta, bufs);

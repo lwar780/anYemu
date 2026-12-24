@@ -267,6 +267,9 @@ void test_request_controls_and_result_metadata() {
     ParsedMetadataEntry e;
     assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_SENSOR_TIMESTAMP, e));
     assert(read_i64(e) == 123456789LL);
+    assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_CONTROL_AE_STATE, e));
+    assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_CONTROL_AF_STATE, e));
+    assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_CONTROL_AWB_STATE, e));
     assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_SENSOR_SENSITIVITY, e));
     assert(read_i32(e) == 400);
     assert(find_metadata_entry(res_blob.data(), res_blob.size(), TAG_FLASH_STATE, e));
@@ -526,6 +529,35 @@ void test_shared_fd_lifetime_and_multi_fd_cache() {
     ::close(pipe_a[1]);
     ::close(pipe_b[1]);
     ::close(pipe_c[1]);
+
+    // Verify full CachedBuffer keeps all fds, all ints, and shared opaque handle
+    // alive until both cache and caller drop ownership.
+    int pipe_d[2] = {-1, -1};
+    assert(::pipe(pipe_d) == 0);
+    const int raw_d = pipe_d[0];
+    int released = 0;
+    vine::camera::CachedBuffer full;
+    full.fds = {vine::camera::make_shared_fd(raw_d)};
+    full.ints = {0, 0x33, 0, 1280, 720, 0, 0, static_cast<int32_t>(0xABFABF05u), 1, 1, 0, 0, 0, 0, 1280, 0, 0};
+    full.ahb = vine::camera::SharedOpaque(&released, [](void* p) {
+        *static_cast<int*>(p) += 1;
+    });
+    cache.put_buffer(1, 99, full);
+    full = {};  // drop caller's initial ref; cache owns it now
+    assert(released == 0);
+
+    vine::camera::CachedBuffer fetched = cache.get_buffer(1, 99);
+    assert(fetched.fds.size() == 1);
+    assert(fetched.ints.size() == 17);
+    assert(fetched.ints[9] == 1);
+    assert(cache.erase(1, 99));
+    assert(released == 0);  // still held by fetched
+    assert(::fcntl(raw_d, F_GETFD) != -1);
+
+    fetched = {};
+    assert(released == 1);
+    assert(::fcntl(raw_d, F_GETFD) == -1);
+    ::close(pipe_d[1]);
 
     std::printf("[PASS] test_shared_fd_lifetime_and_multi_fd_cache\n");
 }
