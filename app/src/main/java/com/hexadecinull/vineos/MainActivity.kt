@@ -54,6 +54,7 @@ import com.hexadecinull.vineos.ui.screens.LicenseDetailScreen
 import com.hexadecinull.vineos.ui.screens.LicensesScreen
 import com.hexadecinull.vineos.ui.screens.MonitorScreen
 import com.hexadecinull.vineos.ui.screens.ROMDetailScreen
+import com.hexadecinull.vineos.ui.screens.ROMsScreen
 import com.hexadecinull.vineos.ui.screens.SettingsScreen
 import com.hexadecinull.vineos.ui.screens.VMDisplayScreen
 import com.hexadecinull.vineos.ui.theme.WayondroidTheme
