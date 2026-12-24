@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Stop
@@ -30,6 +31,7 @@ import com.hexadecinull.vineos.ui.theme.*
 fun InstanceCard(
     instance: VMInstance,
     onLaunchClick: (VMInstance) -> Unit,
+    onConnectClick: (VMInstance) -> Unit,
     onStopClick: (VMInstance) -> Unit,
     onCardClick: (VMInstance) -> Unit,
     onDeleteClick: (VMInstance) -> Unit,
@@ -128,19 +130,38 @@ fun InstanceCard(
                         }
                     }
                     VMStatus.RUNNING, VMStatus.BOOTING -> {
-                        FilledIconButton(
-                            onClick = { onStopClick(instance) },
-                            modifier = Modifier.size(40.dp),
-                            colors = IconButtonDefaults.filledIconButtonColors(
-                                containerColor = MaterialTheme.colorScheme.errorContainer
-                            )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                Icons.Filled.Stop,
-                                contentDescription = "Stop ${instance.name}",
-                                tint = MaterialTheme.colorScheme.onErrorContainer,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            FilledIconButton(
+                                onClick = { onConnectClick(instance) },
+                                modifier = Modifier.size(40.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.primaryContainer
+                                )
+                            ) {
+                                Icon(
+                                    Icons.Filled.Cast,
+                                    contentDescription = "Connect to ${instance.name}",
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            FilledIconButton(
+                                onClick = { onStopClick(instance) },
+                                modifier = Modifier.size(40.dp),
+                                colors = IconButtonDefaults.filledIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.errorContainer
+                                )
+                            ) {
+                                Icon(
+                                    Icons.Filled.Stop,
+                                    contentDescription = "Stop ${instance.name}",
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
                     }
                     else -> Spacer(Modifier.size(40.dp))
@@ -159,6 +180,15 @@ fun InstanceCard(
                         )
                     }
                     DropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
+                        if (instance.status == VMStatus.RUNNING || instance.status == VMStatus.BOOTING) {
+                            DropdownMenuItem(
+                                text = { Text("Open display") },
+                                onClick = {
+                                    showMenu = false
+                                    onConnectClick(instance)
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("View Details") },
                             onClick = {

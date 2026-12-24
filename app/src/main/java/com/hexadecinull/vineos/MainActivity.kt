@@ -170,6 +170,9 @@ fun WayondroidApp(settings: AppSettings, onSettingsChange: (AppSettings) -> Unit
                         vm.launchInstance(instance)
                         navController.navigate(Screen.VMDisplay.createRoute(instance.id))
                     },
+                    onConnectInstance = { instance ->
+                        navController.navigate(Screen.VMDisplay.createRoute(instance.id))
+                    },
                     onStopInstance = vm::stopInstance,
                     onInstanceDetail = { navController.navigate(Screen.InstanceDetail.createRoute(it.id)) },
                     onDeleteInstance = vm::deleteInstance,

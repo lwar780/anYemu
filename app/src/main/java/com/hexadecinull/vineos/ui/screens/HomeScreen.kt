@@ -21,6 +21,7 @@ import com.hexadecinull.vineos.ui.components.InstanceCard
 fun HomeScreen(
     instances: List<VMInstance>,
     onLaunchInstance: (VMInstance) -> Unit,
+    onConnectInstance: (VMInstance) -> Unit,
     onStopInstance: (VMInstance) -> Unit,
     onInstanceDetail: (VMInstance) -> Unit,
     onDeleteInstance: (VMInstance) -> Unit,
@@ -71,6 +72,7 @@ fun HomeScreen(
                         InstanceCard(
                             instance = instance,
                             onLaunchClick = onLaunchInstance,
+                            onConnectClick = onConnectInstance,
                             onStopClick = onStopInstance,
                             onCardClick = onInstanceDetail,
                             onDeleteClick = onDeleteInstance,
