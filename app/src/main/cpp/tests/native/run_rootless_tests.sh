@@ -13,5 +13,13 @@ g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp/tests/s
     "$cpp/utils/vine_utils.cpp" "$cpp"/rootless/rootless_*.cpp "$cpp/display/wayland/input_lines.cpp" "$out/ext4_extract.o" \
     -lz -o "$out/vine_helper"
 python3 "$here/test_rootless.py" "$out/vine_helper"
+gcc -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp/../../../../tawcroot/include" \
+    -c "$cpp/rootless/erofs_extract.c" -o "$out/erofs_extract.o"
+g++ -std=c++17 -O1 -g -Wall -Wextra -fsanitize=address,undefined -I"$cpp" -I"$cpp/tests/stubs" -I"$cpp/utils" \
+    "$here/test_prep_golden.cpp" "$cpp/rootless/rootless_profile.cpp" "$cpp/rootless/rootless_patchpacks.cpp" \
+    "$cpp/rootless/apex_flatten.cpp" "$cpp/utils/vine_utils.cpp" \
+    "$out/ext4_extract.o" "$out/erofs_extract.o" \
+    -lz -o "$out/test_prep_golden"
+"$out/test_prep_golden"
 gcc -std=c11 -O1 -g -Wall -Wextra -fsanitize=address,undefined "$cpp/rootless/vine_lmkd.c" -o "$out/vine_lmkd"
 python3 "$here/test_lmkd.py" "$out/vine_lmkd"
