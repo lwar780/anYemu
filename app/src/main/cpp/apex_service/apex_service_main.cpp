@@ -54,7 +54,7 @@ void write_apex_info_list_xml() {
             "preinstalledModulePath=\"/system/apex/%s\" versionCode=\"1\" "
             "versionName=\"1\" isFactory=\"true\" isActive=\"true\" "
             "lastUpdateMillis=\"0\" provideSharedApexLibs=\"false\" "
-            "activeApexChanged=\"false\" />\n",
+            "activeApexChanged=\"false\" partition=\"SYSTEM\" />\n",
             n.c_str(), n.c_str(), n.c_str());
     }
     std::fprintf(f, "</apex-info-list>\n");
