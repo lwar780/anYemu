@@ -83,6 +83,7 @@ class HostHardwareBridge(
     private val pollScheduler = AdaptivePollScheduler()
     private val stateChangeTracker = StateChangeTracker(STATE_HEARTBEAT_MS)
     private val statsNotifier = HostStatsNotifier(appContext, notificationManager)
+    private val shakeDetector = ShakeDetector()
     private val nfcAdapter: NfcAdapter? = runCatching { NfcAdapter.getDefaultAdapter(appContext) }.getOrNull()
 
     private val notificationSeq = AtomicInteger(DIAL_NOTIFICATION_ID_BASE)
@@ -109,6 +110,9 @@ class HostHardwareBridge(
 
     @Volatile
     private var sensorsRegistered = false
+
+    @Volatile
+    private var shakeSensorRegistered = false
 
     @Volatile
     private var locationRegistered = false
@@ -199,6 +203,28 @@ class HostHardwareBridge(
                 if (sensor == null) return
                 val existing = sensorReadings[sensor.type] ?: return
                 sensorReadings[sensor.type] = existing.copy(accuracy = accuracy)
+            }
+        }
+
+    private val shakeSensorListener =
+        object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (!running) return
+                val sensor = event.sensor ?: return
+                if (sensor.type != Sensor.TYPE_ACCELEROMETER) return
+                val values = event.values
+                if (values.size < 3) return
+                val eventTimeMs = event.timestamp / 1_000_000L
+                if (shakeDetector.feed(eventTimeMs, values[0], values[1], values[2])) {
+                    onShakeDetected()
+                }
+            }
+
+            override fun onAccuracyChanged(
+                sensor: Sensor?,
+                accuracy: Int,
+            ) {
+                // Not needed for shake gesture detection.
             }
         }
 
@@ -341,6 +367,7 @@ class HostHardwareBridge(
         // new ones from mutating resources during teardown.
         synchronized(tickLock) {
             unregisterSensors()
+            unregisterShakeSensor()
             releaseSensorResources()
             unregisterLocation()
             foregroundActivityRef?.get()?.let { activity ->
@@ -381,6 +408,7 @@ class HostHardwareBridge(
         if (rootlessDirs.isEmpty()) {
             // Release listeners and any stale torch when no instance is active to conserve battery.
             if (sensorsRegistered) unregisterSensors()
+            if (shakeSensorRegistered) unregisterShakeSensor()
             releaseSensorResources()
             if (locationRegistered) unregisterLocation()
             stateChangeTracker.clear()
@@ -399,6 +427,7 @@ class HostHardwareBridge(
         reconcileSensorObservers(rootlessDirs)
         reconcileSensorRegistration(rootlessDirs, nowBootNs)
         syncSensorShmWriters(rootlessDirs, nowBootNs)
+        ensureShakeSensorRegistered()
         ensureLocationRegistered()
         val nowMs = System.currentTimeMillis()
         runCatching { statsNotifier.update(rootlessDirs, nowMs) }
@@ -652,6 +681,54 @@ class HostHardwareBridge(
         }
         registeredSensorPeriods = emptyMap()
         sensorsRegistered = false
+    }
+
+    private fun ensureShakeSensorRegistered() {
+        if (shakeSensorRegistered) return
+        val manager = sensorManager ?: return
+        val handler = workerHandler ?: return
+        val accelerometer = runCatching { manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) }.getOrNull() ?: return
+        val ok =
+            runCatching {
+                manager.registerListener(
+                    shakeSensorListener,
+                    accelerometer,
+                    SensorManager.SENSOR_DELAY_UI,
+                    handler,
+                )
+            }.getOrDefault(false)
+        if (ok) {
+            shakeSensorRegistered = true
+        }
+    }
+
+    private fun unregisterShakeSensor() {
+        val manager = sensorManager
+        if (manager != null && shakeSensorRegistered) {
+            runCatching { manager.unregisterListener(shakeSensorListener) }
+        }
+        shakeSensorRegistered = false
+        shakeDetector.reset()
+    }
+
+    private fun onShakeDetected() {
+        synchronized(tickLock) {
+            if (!running) return
+            val rootlessDirs = StateWriters.findActiveRootlessDirs(appContext.filesDir)
+            if (rootlessDirs.isEmpty()) return
+            val targetOn = !torchOn
+            runCatching { handleTorchRequest(if (targetOn) "on" else "off") }
+                .onFailure { Log.w(TAG, "shake torch toggle failed", it) }
+            val eventJson =
+                JSONObject()
+                    .put("event", "shake_torch")
+                    .put("on", torchOn)
+                    .put("ts", System.currentTimeMillis())
+            for (rootlessDir in rootlessDirs) {
+                val runDir = File(rootlessDir, "run")
+                StateWriters.writeAtomicJson(File(runDir, "gesture.json"), eventJson)
+            }
+        }
     }
 
     private fun releaseSensorResources() {
