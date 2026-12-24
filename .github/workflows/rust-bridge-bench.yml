@@ -1,4 +1,5 @@
 name: Rust Bridge Benchmark
+# Linux runner benchmark for C++ vs Rust vine_bridge (experiment branch)
 
 on:
   workflow_dispatch:
