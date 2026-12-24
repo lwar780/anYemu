@@ -173,6 +173,16 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_ve
         "    seclabel u:r:zygote:s0\n"
         "    disabled\n"
         "    override\n"
+        // ColorOS boot_monitor_service escalates its reboot ladder on
+        // rootless (every system_server restart -> pms_restore -> reboot).
+        // Keep the socket/name so clients don't spam errors, but make the
+        // service a harmless sleep.
+        "service boot_monitor_service /system/bin/sleep 864000\n"
+        "    user system\n"
+        "    group system readproc\n"
+        "    socket boot_monitor_service stream 0660 system system\n"
+        "    disabled\n"
+        "    override\n"
         "\n"
         // One-boot diagnostics: capture the logcat ring even when a boot
         // hangs or crashes; on shutdown capture again before exit.
@@ -989,7 +999,6 @@ static void reset_coloros_boot_monitor_mode(const Layout& l) {
     if (!f || f->empty()) return;
 
     static const std::string kKey = "persist.sys.boot_monitor.mode";
-    static const std::string kBadVal = "opex_incremental_disable";
     static const std::string kNormalVal = "normal";
 
     const std::string& data = *f;
@@ -1043,7 +1052,7 @@ static void reset_coloros_boot_monitor_mode(const Layout& l) {
             }
         }
 
-        if (inner_ok && has_name && name == kKey && has_value && value == kBadVal) {
+        if (inner_ok && has_name && name == kKey && has_value && value != kNormalVal) {
             std::string inner;
             inner.push_back((char)0x0a);
             append_pb_varint(inner, kKey.size());
@@ -1065,6 +1074,12 @@ static void reset_coloros_boot_monitor_mode(const Layout& l) {
         std::string err;
         (void)write_mode(path, out, 0600, &err);
     }
+    // Boot monitor's ladder state lives under /metadata/boot_monitor; leaving
+    // clear_next_boot / repair_exhausted around can re-arm escalation on the
+    // next boot even after the mode is normalized.
+    for (const char* f : {"/metadata/boot_monitor/clear_next_boot",
+                          "/metadata/boot_monitor/repair_exhausted"})
+        (void)unlink((l.rootfs + f).c_str());
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
