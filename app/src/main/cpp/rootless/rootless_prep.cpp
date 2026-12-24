@@ -853,11 +853,18 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     for (const auto& part : std::vector<std::pair<const char*, const char*>>{
              {"product.img", "product"}, {"system_ext.img", "system_ext"}, {"odm.img", "odm"}}) {
         if (!is_regular_file(l.instance + "/" + part.first)) continue;
-        // A system.img that already ships the tree (symlink) does not need the image.
+        const std::string dest = l.rootfs + "/" + part.second;
         struct stat st{};
-        if (lstat((l.rootfs + "/" + part.second).c_str(), &st) == 0 && !S_ISDIR(st.st_mode)) continue;
-        if (!mkdirs_or_fail(l.rootfs + "/" + part.second, error)) return false;
-        if (vine_ext4_extract((l.instance + "/" + part.first).c_str(), (l.rootfs + "/" + part.second).c_str(), owners.c_str(), err, sizeof err) != 0) {
+        if (lstat(dest.c_str(), &st) == 0) {
+            // A system.img that already ships the tree (symlink) does not need the image.
+            if (!S_ISDIR(st.st_mode)) continue;
+            // On the device the partition is mounted over this directory, so its
+            // contents replace whatever placeholders system.img carries there
+            // (OxygenOS 11 ships /odm symlinks to /vendor/odm/*).
+            if (!remove_if_exists(dest, error)) return false;
+        }
+        if (!mkdirs_or_fail(dest, error)) return false;
+        if (vine_ext4_extract((l.instance + "/" + part.first).c_str(), dest.c_str(), owners.c_str(), err, sizeof err) != 0) {
             return fail(error, std::string(part.first) + ": " + err);
         }
     }
