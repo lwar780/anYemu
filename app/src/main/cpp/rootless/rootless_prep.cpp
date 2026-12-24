@@ -835,7 +835,9 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     if (!is_regular_file(l.instance + "/system.img")) return fail(error, "this instance has no system.img");
 
     unlink(stamp_path.c_str());
-    if (!remove_if_exists(l.rootfs, error) || !remove_if_exists(l.store, error) || !remove_if_exists(l.data, error)) return false;
+    // The rootfs is rebuilt from the image, but /data is the guest's own user data
+    // and must survive a re-extract (lazy rootfs reclaim, replaced images, ...).
+    if (!remove_if_exists(l.rootfs, error) || !remove_if_exists(l.store, error)) return false;
     if (!mkdirs_or_fail(l.rootfs, error) || !mkdirs_or_fail(l.store, error)) return false;
     const std::string owners = l.store + "/owners";
     char err[512];
