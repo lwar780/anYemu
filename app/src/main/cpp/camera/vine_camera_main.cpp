@@ -595,7 +595,7 @@ struct CameraBridge {
                 if (ACameraMetadata_getConstEntry(meta, ACAMERA_LENS_INFO_MINIMUM_FOCUS_DISTANCE, &e) == ACAMERA_OK && e.count > 0) {
                     oss << ",\"minimum_focus_distance\":" << e.data.f[0];
                 }
-                if (ACameraMetadata_getConstEntry(meta, ACAMERA_JPEG_MAX_SIZE, &e) == ACAMERA_OK && e.count > 0) {
+                if (ACameraMetadata_getConstEntry(meta, 0x00070008u /* ANDROID_JPEG_MAX_SIZE; not exported by the NDK */, &e) == ACAMERA_OK && e.count > 0) {
                     oss << ",\"jpeg_max_size\":" << e.data.i32[0];
                 }
 
