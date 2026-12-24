@@ -63,6 +63,7 @@ add_library(vine_core STATIC
     rootless/ext4_extract.c
     rootless/apex_flatten.cpp
     rootless/rootless_instance.cpp
+    rootless/rootless_patchpacks.cpp
     rootless/rootless_prep.cpp
     rootless/rootless_profile.cpp
 )

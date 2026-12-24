@@ -13,6 +13,7 @@ class VineApplication : Application() {
         super.onCreate()
         createNotificationChannels()
         syncProfilesAsset()
+        syncPatchPacksAssets()
     }
 
     // Keep strategies/rom-profiles.json available to the native rootless
@@ -22,6 +23,25 @@ class VineApplication : Application() {
             val bytes = assets.open("rom-profiles.json").use { it.readBytes() }
             val out = File(filesDir, "rom-profiles.json")
             if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
+        }
+    }
+
+    // Extract bundled strategy patch packs to files/bundled-patch-packs.
+    // User-updatable overrides live separately in files/patch-packs (docs/patch-packs.md).
+    private fun syncPatchPacksAssets() {
+        runCatching {
+            val dir = File(filesDir, "bundled-patch-packs")
+            dir.mkdirs()
+            val names = assets.list("patch-packs")?.filter { it.endsWith(".json") } ?: emptyList()
+            val keep = names.toSet()
+            dir.listFiles()?.forEach {
+                if (it.isFile && it.name.endsWith(".json") && it.name !in keep) it.delete()
+            }
+            for (name in names) {
+                val bytes = assets.open("patch-packs/$name").use { it.readBytes() }
+                val out = File(dir, name)
+                if (!out.exists() || !out.readBytes().contentEquals(bytes)) out.writeBytes(bytes)
+            }
         }
     }
 

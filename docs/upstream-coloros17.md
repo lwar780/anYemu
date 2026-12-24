@@ -2,6 +2,8 @@
 
 Issues and workarounds discovered while bringing up ColorOS 17 GSI on the anYemu rootless engine (Xiaomi 15, `waydroid_arm64` lineage-23.2-20260313 vendor). Each entry is structured with **Where**, **Symptom / Evidence**, **Workaround in this repo**, and **Suggested upstream action / patch**, and declares an `Upstream target:` for routing.
 
+ROM-specific binary patch offsets (including the ColorOS 17 and OneUI 9.5 tethering APEX patches) are declared in `strategies/patch-packs/*.json`; format, matching, reports, and backups are documented in [`docs/patch-packs.md`](patch-packs.md).
+
 ## Overview
 
 | # | Issue | Upstream target |

@@ -27,6 +27,8 @@ Layout layout_for(const std::string& instance_path);
 struct PrepOptions {
     std::string lib_dir;    // where libvine_lmkd.so and libvine_hal_service.so are
     std::string rom_profiles_path; // files/rom-profiles.json (may be empty)
+    std::string patch_packs_bundled_path; // files/bundled-patch-packs (may be empty)
+    std::string patch_packs_user_path;    // files/patch-packs (may be empty)
     int dpi = 320;
     bool host_has_32bit = false;
     bool gpu = false;       // render through vine_kumquat (gfxstream)

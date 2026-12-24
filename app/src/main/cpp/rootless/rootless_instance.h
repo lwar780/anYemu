@@ -14,6 +14,8 @@ struct InstanceConfig {
     std::string path;            // the instance dir
     std::string lib_dir;         // libtawcroot.so, libbinderd.so, libvine_wl.so, ...
     std::string rom_profiles_path; // files/rom-profiles.json (optional)
+    std::string patch_packs_bundled_path; // files/bundled-patch-packs (optional)
+    std::string patch_packs_user_path;    // files/patch-packs (optional)
     int width = 720;
     int height = 1440;
     int dpi = 320;

@@ -412,6 +412,8 @@ bool Instance::start(std::string* error) {
         PrepOptions o;
         o.lib_dir = cfg_.lib_dir;
         o.rom_profiles_path = cfg_.rom_profiles_path;
+        o.patch_packs_bundled_path = cfg_.patch_packs_bundled_path;
+        o.patch_packs_user_path = cfg_.patch_packs_user_path;
         o.dpi = cfg_.dpi;
         o.host_has_32bit = cfg_.host_has_32bit;
         o.gpu = cfg_.gpu;

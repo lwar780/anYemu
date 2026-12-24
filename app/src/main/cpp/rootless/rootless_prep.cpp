@@ -2,6 +2,7 @@
 #include "ext4_extract.h"
 #include "apex_flatten.h"
 #include "rootless_profile.h"
+#include "rootless_patchpacks.h"
 #include "../utils/vine_utils.h"
 
 #include <cerrno>
@@ -1317,6 +1318,17 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         }
         if (!apply_init_wait_strips_rootfs(R, profile, error))
             return false;
+        // ROM-specific tethering binaries are patched declaratively from
+        // strategy patch packs; missing/invalid packs are reported, never fatal.
+        if (!o.patch_packs_bundled_path.empty() || !o.patch_packs_user_path.empty()) {
+            PatchPackOptions packs;
+            packs.rootfs = R;
+            packs.bundled_dir = o.patch_packs_bundled_path;
+            packs.user_dir = o.patch_packs_user_path;
+            packs.report_path = l.instance + "/debug/patch-report.json";
+            packs.backup_dir = l.work + "/patch-backups";
+            (void)apply_patch_packs(packs, build_prop);
+        }
     }
     if (!write_mode(R + "/vendor/waydroid.prop", wprop, 0644, error)) return false;
     // OEM GSIs ship an init without Waydroid's system/core patch "Import
@@ -1663,20 +1675,6 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char ud_to[8] = {0x00, 0x00, 0x80, 0x52, 0xc0, 0x03, 0x5f, 0xd6};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0xb5a4,
                        ud_from, ud_to, sizeof ud_to);
-        // ColorOS 17 / Android 17 libnetd_updatable_init (PAC/BTI build at 0x135c0):
-        // return 0 instead of calling BpfHandler::init() and aborting when BPF is unavailable.
-        static const unsigned char ud17_from[12] = {
-            0x3f, 0x23, 0x03, 0xd5, // paciasp
-            0xff, 0xc3, 0x02, 0xd1, // sub sp, sp, #0xb0
-            0xfd, 0x7b, 0x08, 0xa9, // stp x29, x30, [sp, #0x80]
-        };
-        static const unsigned char ud17_to[12] = {
-            0x5f, 0x24, 0x03, 0xd5, // bti c
-            0x00, 0x00, 0x80, 0x52, // mov w0, #0
-            0xc0, 0x03, 0x5f, 0xd6, // ret
-        };
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libnetd_updatable.so", 0x135c0,
-                       ud17_from, ud17_to, sizeof ud17_to);
         // netd Controllers::init(): skip the exit(1)/(2)/(3) branches when
         // BandwidthController / RouteController / XfrmController init fails.
         const std::string netd = R + "/system/bin/netd";
@@ -1700,11 +1698,6 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         static const unsigned char beq_clat[4] = {0xe0, 0x09, 0x00, 0x54};
         (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xb750,
                        beq_clat, nop, sizeof nop);
-        // ColorOS 17 / Android 17 libservice-connectivity ClatCoordinator JNI_OnLoad:
-        // skip b.eq 0xc080 -> abort@plt on /sys/fs/bpf/apex ownership check (RegisterNatives path).
-        static const unsigned char beq_clat17[4] = {0x00, 0x0a, 0x00, 0x54};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xbf40,
-                       beq_clat17, nop, sizeof nop);
         // libnetworkstats.so: bypass BpfMap::abortOnMismatch() on stub BPF maps.
         const std::string netstats = R + "/apex/com.android.tethering/lib64/libnetworkstats.so";
         static const unsigned char sub_sp_160[4] = {0xff, 0x83, 0x05, 0xd1};
@@ -1723,39 +1716,8 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         (void)patch_at(bpfjni, 0x4a08, bne_key, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x4aa4, bne_val, nop, sizeof nop);
         (void)patch_at(bpfjni, 0x555c, bl_fcntl, mov_w0_0, sizeof mov_w0_0);
-        // ColorOS 17 / Android 17 BpfMap JNI KeySize/ValueSize checks:
-        static const unsigned char bne_key17[4] = {0x61, 0x0a, 0x00, 0x54};
-        static const unsigned char bne_val17[4] = {0xc1, 0x05, 0x00, 0x54};
-        (void)patch_at(bpfjni, 0x4aac, bne_key17, nop, sizeof nop);
-        (void)patch_at(bpfjni, 0x4b4c, bne_val17, nop, sizeof nop);
-        // ColorOS 17 LocalNetEventHandler::GetRingbuf: don't abort() when the local-network
-        // BPF ringbuf cannot be initialized under fake capabilities; Java degrades to a null fd.
-        static const unsigned char cbnz_ringbuf[4] = {0xe8, 0x01, 0x00, 0x35};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xf5e4,
-                       cbnz_ringbuf, nop, sizeof nop);
-        // Same for LoopbackEventHandler::GetPoller's ringbuf init failure branch.
-        static const unsigned char cbnz_loopback[4] = {0x48, 0x0a, 0x00, 0x35};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0x1227c,
-                       cbnz_loopback, nop, sizeof nop);
-
-        // OneUI 9.5 (CP4A.261205.008, Android 17) equivalents. Same intent, different offsets:
-        // libservice-connectivity.so: ClatCoordinator JNI_OnLoad BPF/APEX check abort + ringbuf aborts.
-        static const unsigned char oneui_beq_clat[4] = {0x00, 0x0a, 0x00, 0x54};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xbd2c,
-                       oneui_beq_clat, nop, sizeof nop);
-        static const unsigned char oneui_cbnz_ringbuf[4] = {0xe8, 0x01, 0x00, 0x35};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0xf340,
-                       oneui_cbnz_ringbuf, nop, sizeof nop);
-        static const unsigned char oneui_cbnz_loopback[4] = {0x88, 0x0a, 0x00, 0x35};
-        (void)patch_at(R + "/apex/com.android.tethering/lib64/libservice-connectivity.so", 0x11ea0,
-                       oneui_cbnz_loopback, nop, sizeof nop);
-        // OneUI puts the BpfMap JNI in libnet_utils_device_common_bpfjni.so; skip KeySize/ValueSize checks.
-        const std::string oneui_bpfjni =
-            R + "/apex/com.android.tethering/lib64/libnet_utils_device_common_bpfjni.so";
-        static const unsigned char oneui_bne_key[4] = {0x41, 0x0a, 0x00, 0x54};
-        static const unsigned char oneui_bne_val[4] = {0xc1, 0x05, 0x00, 0x54};
-        (void)patch_at(oneui_bpfjni, 0x8624, oneui_bne_key, nop, sizeof nop);
-        (void)patch_at(oneui_bpfjni, 0x86c0, oneui_bne_val, nop, sizeof nop);
+        // ColorOS 17 and OneUI 9.5 tethering APEX patches are declarative
+        // manifests in strategies/patch-packs/*.json (applied above).
     }
     keep_guest_awake(l);
     reset_coloros_boot_monitor_mode(l);

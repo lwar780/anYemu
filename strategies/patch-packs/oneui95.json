@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "id": "oneui95",
+  "name": "OneUI 9.5 (Android 17) tethering BPF guards",
+  "description": "Guarded binary patches for Samsung OneUI 9.5 CP4A.261205.008 tethering APEX libraries under rootless fake capabilities.",
+  "version": 1,
+  "match": {
+    "any": [
+      { "prop": "ro.build.fingerprint", "contains": "CP4A.261205.008" },
+      { "prop": "ro.build.fingerprint", "contains": ":17/CP4A.261205.008" },
+      { "prop": "ro.build.display.id", "contains": "CP4A.261205.008" },
+      { "prop": "ro.build.version.incremental", "contains": "CP4A.261205.008" }
+    ]
+  },
+  "patches": [
+    {
+      "id": "oneui95-service-connectivity-clat-jni-onload",
+      "description": "libservice-connectivity ClatCoordinator JNI_OnLoad BPF/APEX check: skip the abort branch.",
+      "file": "/apex/com.android.tethering/lib64/libservice-connectivity.so",
+      "offset": "0xbd2c",
+      "expect": "00 0a 00 54",
+      "replace": "1f 20 03 d5"
+    },
+    {
+      "id": "oneui95-service-connectivity-localnet-ringbuf",
+      "description": "LocalNetEventHandler::GetRingbuf ringbuf init failure branch: do not abort().",
+      "file": "/apex/com.android.tethering/lib64/libservice-connectivity.so",
+      "offset": "0xf340",
+      "expect": "e8 01 00 35",
+      "replace": "1f 20 03 d5"
+    },
+    {
+      "id": "oneui95-service-connectivity-loopback-poll",
+      "description": "LoopbackEventHandler::GetPoller ringbuf init failure branch: do not abort().",
+      "file": "/apex/com.android.tethering/lib64/libservice-connectivity.so",
+      "offset": "0x11ea0",
+      "expect": "88 0a 00 35",
+      "replace": "1f 20 03 d5"
+    },
+    {
+      "id": "oneui95-bpfjni-keysize",
+      "description": "BpfMap JNI in libnet_utils_device_common_bpfjni.so: skip KeySize check on stub BPF maps.",
+      "file": "/apex/com.android.tethering/lib64/libnet_utils_device_common_bpfjni.so",
+      "offset": "0x8624",
+      "expect": "41 0a 00 54",
+      "replace": "1f 20 03 d5"
+    },
+    {
+      "id": "oneui95-bpfjni-valuesize",
+      "description": "BpfMap JNI in libnet_utils_device_common_bpfjni.so: skip ValueSize check on stub BPF maps.",
+      "file": "/apex/com.android.tethering/lib64/libnet_utils_device_common_bpfjni.so",
+      "offset": "0x86c0",
+      "expect": "c1 05 00 54",
+      "replace": "1f 20 03 d5"
+    }
+  ]
+}
