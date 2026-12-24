@@ -83,6 +83,36 @@ std::string with_service_option(const std::string& rc, const std::string& servic
     return rc.substr(0, end + 1) + "    " + option + "\n" + rc.substr(end + 1);
 }
 
+// Whether `service`'s stanza in `rc` already contains an option line `option`.
+bool service_has_option(const std::string& rc, const std::string& service, const std::string& option) {
+    const std::string head = "service " + service + " ";
+    size_t at = rc.compare(0, head.size(), head) == 0 ? 0 : rc.find("\n" + head);
+    if (at == std::string::npos) return false;
+    if (at) ++at;
+    size_t end = rc.find('\n', at);
+    while (end != std::string::npos && end > 0 && rc[end - 1] == '\\') end = rc.find('\n', end + 1);
+    size_t pos = end == std::string::npos ? rc.size() : end + 1;
+    while (pos < rc.size()) {
+        size_t nl = rc.find('\n', pos);
+        const size_t line_end = nl == std::string::npos ? rc.size() : nl;
+        std::string line = rc.substr(pos, line_end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t first = line.find_first_not_of(" \t");
+        if (first != std::string::npos) {
+            if (first == 0 && line[0] != '#') break;
+            if (line.compare(first, option.size(), option) == 0 &&
+                (first + option.size() == line.size() ||
+                 line[first + option.size()] == ' ' ||
+                 line[first + option.size()] == '\t')) {
+                return true;
+            }
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return false;
+}
+
 // The rc that adapts init's services to an app sandbox
 std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb, bool modern_vendor) {
     std::string rc =
@@ -801,6 +831,44 @@ bool patch_at(const std::string& path, size_t off, const unsigned char* from,
     return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
 }
 
+// ColorOS 17 / Android 17 libhidlbase asserts if configureRpcThreadpool() shrinks
+// the pool below threads already started. Waydroid's hwc_binder_thread calls
+// configureRpcThreadpool(1, true): scan for the unique `mov w0,#1; mov w1,#1`
+// sequence followed by a BL instruction and widen w0 to #4.
+bool patch_hwcomposer_threadpool(const std::string& path) {
+    const auto f = read_file(path);
+    if (!f) return false;
+    static constexpr unsigned char kPattern[8] = {
+        0x20, 0x00, 0x80, 0x52,  // mov w0, #1
+        0x21, 0x00, 0x80, 0x52,  // mov w1, #1
+    };
+    static constexpr unsigned char kMovW0_4[4] = {
+        0x80, 0x00, 0x80, 0x52,  // mov w0, #4
+    };
+    size_t match_off = std::string::npos;
+    size_t matches = 0;
+    size_t pos = 0;
+    while (pos + 12 <= f->size()) {
+        const size_t hit = f->find(reinterpret_cast<const char*>(kPattern), pos, sizeof(kPattern));
+        if (hit == std::string::npos || hit + 12 > f->size()) break;
+        uint32_t next_insn = 0;
+        memcpy(&next_insn, f->data() + hit + 8, sizeof(next_insn));
+        if ((next_insn & 0xFC000000u) == 0x94000000u) {
+            match_off = hit;
+            ++matches;
+            if (matches > 1) return false;
+        }
+        pos = hit + 1;
+    }
+    if (matches != 1) return false;
+    std::string out = *f;
+    out.replace(match_off, sizeof(kMovW0_4), reinterpret_cast<const char*>(kMovW0_4), sizeof(kMovW0_4));
+    struct stat st{};
+    mode_t mode = 0644;
+    if (stat(path.c_str(), &st) == 0) mode = st.st_mode & 0777;
+    return write_file_atomic(path, out, mode) && chmod(path.c_str(), mode) == 0;
+}
+
 static void set_settings_xml_value(const std::string& path, const std::string& name,
                                    const std::string& value) {
     const auto text = read_file(path);
@@ -1014,6 +1082,18 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     if (is_regular_file(hw + "/gralloc.default_real.so") &&
         !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.default.so", 0644, error))
         return false;
+    // Waydroid's vendor HWC 2.4 service is incompatible with the HWC1 module
+    // used on ColorOS 17; keep it disabled if present in the vendor image.
+    const std::string composer24_rc = R + "/vendor/etc/init/android.hardware.graphics.composer@2.4-service.rc";
+    if (const auto text = read_file(composer24_rc)) {
+        if (!service_has_option(*text, "vendor.hwcomposer-2-4", "disabled")) {
+            const std::string edited = with_service_option(*text, "vendor.hwcomposer-2-4", "disabled");
+            if (edited != *text && !write_mode(composer24_rc, edited, 0644, error))
+                return false;
+        }
+    }
+    // Avoid libhidlbase threadpool shrink assert race inside hwc_binder_thread.
+    (void)patch_hwcomposer_threadpool(hw + "/hwcomposer.waydroid.so");
     if (modern_vendor && !restore_modern_gralloc_mappers(R, error))
         return false;
     if (modern_vendor) {
