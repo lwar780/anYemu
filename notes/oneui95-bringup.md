@@ -226,10 +226,36 @@ Checked `AndroidManifest.xml` attributes (`persistent`, `coreApp`, `directBootAw
   - `com.sec.epdg` — `COREAPP DIRECTBOOT UID=android.uid.system`.
   - `com.samsung.advp.imssettings` — `COREAPP`.
   - `com.samsung.android.container` — `COREAPP DIRECTBOOT`.
-  - `com.samsung.android.svcagent` — `DIRECTBOOT UID=android.uid.system`, `SETUPWIZARD_COMPLETE` listener.
+  - `com.samsung.android.svcagent` — `DIRECTBOOT UID=android.uid.system`, `SETUPWIZARD_COMPLETE` listener. *(Later re-added in `7b76083` after crashing on-device with `StringIndexOutOfBoundsException`.)*
   - `com.qualcomm.qti.services.systemhelper` — `PERSISTENT UID=android.uid.system`, declares `android.intent.category.HOME`.
 - **Verified safe to keep (28 total)**:
   - `com.android.phone` remains disabled (repo-wide convention across all profiles for modem-less Waydroid; `PERSISTENT COREAPP DIRECTBOOT UID=android.uid.phone` noted).
   - `com.samsung.android.knox.sc` (`SecurityClient`) is `UID=android.uid.ker`, non-`persistent`, non-`coreApp`, non-`directBootAware`, with no `HOME`/`SETUP` filters or references from SetupWizard/Launcher/SystemUI — safe to keep disabled.
   - `com.qualcomm.location` (`PERSISTENT`) and `com.qti.qcc` (`PERSISTENT DIRECTBOOT`) kept disabled to prevent crash-loops without GNSS/QTI HALs.
   - Remaining 24 Knox/IMS-ancillary/AI/telemetry/OTA packages are non-`coreApp`, non-`persistent`, and unreferenced by SetupWizard/Launcher/SystemUI.
+
+---
+
+## 10. On-Device Bring-Up Log (2026-12-24, `build-169` → `build-171`+)
+
+**Milestone reached (`a8be75f`, `build-171`)**: `sys.boot_completed=1`, `SecSetupWizard` focused on Xiaomi 15. Clean-instance Definition-of-Done re-verification (`docs/bringup-rigor.md`) is still pending.
+
+Full symptom / root-cause / fix / verification table lives in `notes/rom-all-fixes.md`. Summary of on-device fixes landed after the offline audit above:
+
+- **Rootfs symlinks (`dcbb0cc`)**: relativize absolute symlinks in `rootless_prep.cpp`.
+- **`netd` Samsung BPF maps + `Controllers::init` skip (`dcbb0cc`, `2b93369`, `8413424`, `9a3510b`, `2ab76f6`)**: typed `ape_uid_dest6_map`, `ape_uid_dest_map`, `oem_uid_owner_map`, `l4s_*`, `semSmartHS_mbb_*` in `tawcroot/src/syscalls_control.c`; added `netd` + `bpfjni` guards and early-return patch in `strategies/patch-packs/oneui95.json`.
+- **Zygote `--abi-list` mismatch (`79c278b`, `86961df`)**: replace existing `--abi-list=` value in `init.zygote64.rc` to match rewritten `ro.product.cpu.abilist=arm64-v8a` (verified on-device).
+- **Vulkan ICD path (`79c278b`)**: copy `libvine_vk_gfxstream.so` to `/vendor/lib64/vulkan.gfxstream.so` (fallback when `/linkerconfig/ld.config.txt` is absent).
+- **ANGLE `bresenhamLineRasterization` (`79c278b`)**: set `debug.angle.feature_overrides_disabled=bresenhamLineRasterization` in `rootless_rc()`.
+- **SurfaceFlinger `interface aidl SurfaceFlingerAIDL` + lib path (`86961df`, reverted in `a8be75f`)**: the `surfaceflinger.rc` edit was unrelated to the real `init` stall and removed; manual SF launches need `/system_ext/lib64` on `LD_LIBRARY_PATH` and `vine-rootless.rc` env vars.
+- **`hwcomposer.waydroid.so` null-handle patch (`86961df`, `a8be75f`, `99ec32d`, `af98291`)**: patched `create_android_wl_buffer()` (fixed branch offset in `a8be75f`; expected md5 `dec449e633b4304217c91ec3a2eb86e4`; golden-tested + verified on-device).
+- **`init` `class_start hal` stall (`a8be75f`)**: `drop_keychords()` removes `keycodes` (e.g. `dumpstate.rc`) so `init` no longer blocks opening `/dev/input/wl_keyboard_events`; dropped undeclared `allocator@3.0::`/`@4.0::` from VINTF manifest; stubbed Samsung fs netlink `proto 28` (`NETLINK_SEC_FS_PROTO`) in `tawcroot/src/syscalls_socket.c` (verified boot milestone; `vold` post-stub loop needs re-check).
+- **Missing `audio_effects.xml` libs (`215ea3a`)**: `sanitize_audio_effects_config()` strips missing effect `.so` entries.
+- **Post-boot package disables (`3200404`, `7b76083`)**: `com.google.android.gms` (`No apex package name found`), `com.android.bluetooth` (`Could not open Gatt server` even after `CLOCK_*_ALARM` timerfd fallback `3b33587`), `com.samsung.android.svcagent` (`StringIndexOutOfBoundsException`). Total `oneui.disable_packages` is now **31** (28 pre-boot safe + 3 crash-loop disables).
+- **Display override (`9d27144`)**: `oneui` sets `override_below_width: 0` (native `1200x2670` works; `568x1280` → `1080` caused partial draw) and resets stale `wm size`/`density`.
+- **Settings crash, browser allow-list, bridge busy loop (`b82abd9`)**: `is_expressive_design_enabled=0` fixes Developer options `InflateException`; `FossBrowser.apk` installed once via `pm install -r` (bypasses OneUI system allow-list); `vine_host_bridge` calls `listen()` on `vine_dial` socket (stops `POLLHUP` CPU spin) and drops `persist.*` sensor/location mirrors.
+- **NetworkStack `NETLINK_GENERIC` stub (`3f95cf9`)**: added in `tawcroot/src/netemu.c` (built, unverified on-device).
+
+### Open Gaps (Unverified / Deferred)
+
+- Location/GNSS, Sensors, Telephony, Camera (after `85cc0f6`, gated behind `debug/experimental_hals`), Quick Share, Face Unlock/Biometrics, NetworkStack + `vold` re-verification on a fresh boot, and rootless snapshots/COW (deferred). See `notes/rom-all-fixes.md` §4.
