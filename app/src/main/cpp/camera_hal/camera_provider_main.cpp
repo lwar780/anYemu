@@ -1135,7 +1135,22 @@ bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
     auto* dst_bytes = static_cast<uint8_t*>(dst_map);
 
     if (stream.format == kHalFmtBlob) {
-        ok = vine::camera::copy_jpeg_blob(src_bytes, src_size, dst_bytes, dst_size, err);
+        // The consumer (ImageReader/Java Image) reads the camera3_jpeg_blob_v2
+        // trailer at (logical blob size - 8), where the logical size is the
+        // buffer width it sees - NOT the page-aligned allocation size we get
+        // from fstat (gralloc rounds the shm allocation up to 4096). Writing
+        // the trailer at dst_size - 8 put it past what the app reads, so it
+        // fell back to "No JPEG/HEIC header detected" and could not save.
+        size_t blob_capacity = dst_size;
+        uint32_t cb_w = 0, cb_h = 0;
+        if (extract_cb_handle_info(dst_buf.ints, &cb_w, &cb_h, nullptr, nullptr, nullptr) &&
+            cb_w > 0 && cb_h > 0) {
+            const uint64_t logical = static_cast<uint64_t>(cb_w) * cb_h;
+            if (logical >= 8 && logical <= dst_size) {
+                blob_capacity = static_cast<size_t>(logical);
+            }
+        }
+        ok = vine::camera::copy_jpeg_blob(src_bytes, src_size, dst_bytes, blob_capacity, err);
     } else if (stream.format == kHalFmtRaw16) {
         if (!frame.planes.empty()) {
             vine::camera::OutputPlaneDesc dst_plane{};
