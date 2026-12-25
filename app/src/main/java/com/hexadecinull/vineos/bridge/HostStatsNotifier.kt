@@ -322,20 +322,8 @@ class HostStatsNotifier(
         return kb * 1024L
     }
 
-    private fun buildInstanceLabel(rootlessDirs: List<File>): String {
-        val primary =
-            rootlessDirs
-                .firstOrNull()
-                ?.parentFile
-                ?.name
-                ?.takeIf { it.isNotBlank() }
-                ?: "Guest"
-        return if (rootlessDirs.size > 1) {
-            "$primary +${rootlessDirs.size - 1}"
-        } else {
-            primary
-        }
-    }
+    private fun buildInstanceLabel(rootlessDirs: List<File>): String =
+        InstanceNames.label(rootlessDirs.mapNotNull { it.parentFile?.name })
 
     private fun formatRam(
         usedBytes: Long,

@@ -6,6 +6,7 @@ import android.os.Build
 import android.view.WindowManager
 import androidx.core.content.ContextCompat
 import com.hexadecinull.vineos.BuildConfig
+import com.hexadecinull.vineos.bridge.InstanceNames
 import com.hexadecinull.vineos.data.models.AbiCompat
 import com.hexadecinull.vineos.data.models.GuestResolution
 import com.hexadecinull.vineos.data.models.ROMImage
@@ -91,6 +92,7 @@ class VineVMManager @Inject constructor(
 
     init {
         scope.launch { instanceRepo.resetAllStatuses() }
+        scope.launch { instanceRepo.observeAll().collect { list -> InstanceNames.update(list.associate { it.id to it.name }) } }
         scope.launch { for ((id, status) in persistQueue) runCatching { instanceRepo.updateStatus(id, status) } }
         scope.launch { helper.events.collect { onHelperEvent(it, rootless = false) } }
         scope.launch { rootlessHelper.events.collect { onHelperEvent(it, rootless = true) } }
@@ -177,12 +179,15 @@ class VineVMManager @Inject constructor(
     // The extracted rootfs (5-7 GB) is deterministic output of prep: system.img + patch pack.
     // Dropping it when the guest stops frees that space and the next launch re-extracts it.
     private suspend fun reclaimRootfs(instanceId: String) {
-        runCatching {
-            val instance = instanceRepo.getById(instanceId) ?: return
+        val instance = instanceRepo.getById(instanceId) ?: return
+        // Same lock as start(): a late stop event must not delete the tree a new boot is using
+        startLocks.getOrPut(instanceId) { Mutex() }.withLock {
+            if (isActive(instanceId)) return@withLock
             val rootless = File(instance.storagePath, "rootless")
-            val rootfs = File(rootless, "rootfs")
-            if (rootfs.exists()) rootfs.deleteRecursively()
-            File(rootless, "rootfs.stamp").delete()
+            // Stamp first: if the app dies midway, the next boot must not trust a half-deleted tree
+            val stamp = File(rootless, "rootfs.stamp")
+            if (stamp.exists() && !stamp.delete()) return@withLock
+            runCatching { deleteTreeNoFollow(File(rootless, "rootfs")) }
         }
     }
 
