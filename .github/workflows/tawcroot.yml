@@ -13,6 +13,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  hosted-tests:
+    # The hosted layer runs the handler logic in-process against the full
+    # production tree on an x86_64 Linux host (tawcroot/build.sh --abi=host).
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Hosted tests (host build, x86_64)
+        run: bash tawcroot/test.sh
+
   build-aarch64:
     runs-on: ubuntu-latest
     timeout-minutes: 15
