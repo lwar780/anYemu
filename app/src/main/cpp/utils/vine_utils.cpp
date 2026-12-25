@@ -109,15 +109,18 @@ bool write_file(const std::string& path, const std::string& contents, mode_t mod
 }
 
 bool write_file_atomic(const std::string& path, const std::string& contents, mode_t mode) {
-    const std::string tmp = path + ".tmp." + std::to_string((long)getpid());
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    // mkstemp creates the temp file O_EXCL under a random name: it never follows
+    // a pre-planted symlink and never shares a name with a concurrent writer.
+    std::string tmp = path + ".tmp.XXXXXX";
+    int fd = mkstemp(&tmp[0]);
     if (fd < 0) {
-        VINE_LOGE_ERRNO(("write_file_atomic: open(" + tmp + ")").c_str());
+        VINE_LOGE_ERRNO(("write_file_atomic: mkstemp(" + tmp + ")").c_str());
         return false;
     }
-    bool ok = write_all(fd, contents.data(), contents.size());
-    if (ok) fchmod(fd, mode);
-    close(fd);
+    bool ok = fcntl(fd, F_SETFD, FD_CLOEXEC) == 0
+           && fchmod(fd, mode) == 0
+           && write_all(fd, contents.data(), contents.size());
+    if (close(fd) != 0) ok = false;
     if (!ok || rename(tmp.c_str(), path.c_str()) != 0) {
         unlink(tmp.c_str());
         return false;
@@ -207,10 +210,10 @@ static bool remove_tree(const std::string& path, dev_t root_dev, bool keep_root)
     if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0 || errno == ENOENT;
     if (st.st_dev != root_dev) return true; // never descend into another filesystem (e.g. a stale mount)
     // The guest (root via tawcroot) creates read-only dirs such as
-    // /dev/cpuset/camera/cpu0 (0554); unlinking their children needs write+exec
-    // on the dir, so restore it first (we own the tree).
-    if ((st.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR)) {
-        if (chmod(path.c_str(), st.st_mode | S_IWUSR | S_IXUSR) != 0) {
+    // /dev/cpuset/camera/cpu0 (0554). Listing needs read permission; unlinking
+    // children needs write+exec, so restore all three first (we own the tree).
+    if ((st.st_mode & (S_IRUSR | S_IWUSR | S_IXUSR)) != (S_IRUSR | S_IWUSR | S_IXUSR)) {
+        if (chmod(path.c_str(), st.st_mode | S_IRUSR | S_IWUSR | S_IXUSR) != 0) {
             // best effort: continue and let the unlink/rmdir report the failure
         }
     }
