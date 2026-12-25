@@ -1246,14 +1246,19 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
         case TX_SESSION_CONFIGURE_STREAMS: {
             int32_t non_null = 0;
             if (AParcel_readInt32(in, &non_null) != STATUS_OK || non_null == 0) {
+                LOGE("configureStreams: null StreamConfiguration (non_null=%d)", non_null);
                 return write_service_error(out, kStatusIllegalArgument, "null StreamConfiguration");
             }
             int32_t cfg_size = 0;
             AParcel_readInt32(in, &cfg_size);
             int32_t num_streams = 0;
             if (AParcel_readInt32(in, &num_streams) != STATUS_OK || num_streams <= 0) {
+                LOGE("configureStreams: empty stream list (size=%d n=%d rc=%d)", cfg_size, num_streams,
+                     static_cast<int>(num_streams));
                 return write_service_error(out, kStatusIllegalArgument, "empty stream list");
             }
+            LOGI("configureStreams enter: non_null=%d cfg_size=%d num_streams=%d", non_null, cfg_size,
+                 num_streams);
 
             std::vector<ConfiguredStream> parsed;
             parsed.reserve(static_cast<size_t>(num_streams));
@@ -1312,9 +1317,13 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 ok = client->configure_stream(req_cfg, &actual_cfg, &cfg_err);
             }
             if (!ok) {
-                LOGE("configure_stream failed: %s", cfg_err.c_str());
+                LOGE("configureStreams: configure_stream(%s %dx%d fps=%d) failed: %s",
+                     req_cfg.format.c_str(), req_cfg.width, req_cfg.height, req_cfg.fps, cfg_err.c_str());
                 return write_service_error(out, map_host_error_to_status(cfg_err), cfg_err.c_str());
             }
+            LOGI("configureStreams OK: %s %dx%d fps=%d (actual %s %dx%d)", req_cfg.format.c_str(),
+                 req_cfg.width, req_cfg.height, req_cfg.fps, actual_cfg.format.c_str(),
+                 actual_cfg.width, actual_cfg.height);
 
             {
                 std::lock_guard<std::mutex> slk(ctx->session_mu);
