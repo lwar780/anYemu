@@ -210,10 +210,10 @@ static bool remove_tree(const std::string& path, dev_t root_dev, bool keep_root)
     if (!S_ISDIR(st.st_mode)) return unlink(path.c_str()) == 0 || errno == ENOENT;
     if (st.st_dev != root_dev) return true; // never descend into another filesystem (e.g. a stale mount)
     // The guest (root via tawcroot) creates read-only dirs such as
-    // /dev/cpuset/camera/cpu0 (0554); unlinking their children needs write+exec
-    // on the dir, so restore it first (we own the tree).
-    if ((st.st_mode & (S_IWUSR | S_IXUSR)) != (S_IWUSR | S_IXUSR)) {
-        if (chmod(path.c_str(), st.st_mode | S_IWUSR | S_IXUSR) != 0) {
+    // /dev/cpuset/camera/cpu0 (0554). Listing needs read permission; unlinking
+    // children needs write+exec, so restore all three first (we own the tree).
+    if ((st.st_mode & (S_IRUSR | S_IWUSR | S_IXUSR)) != (S_IRUSR | S_IWUSR | S_IXUSR)) {
+        if (chmod(path.c_str(), st.st_mode | S_IRUSR | S_IWUSR | S_IXUSR) != 0) {
             // best effort: continue and let the unlink/rmdir report the failure
         }
     }
