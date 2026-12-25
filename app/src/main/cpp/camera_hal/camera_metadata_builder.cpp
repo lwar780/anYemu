@@ -675,6 +675,14 @@ void extract_request_controls(const uint8_t* data, size_t size, CaptureRequest& 
         e.type == TYPE_BYTE && !e.bytes.empty()) {
         out_req.flash_mode = static_cast<int32_t>(e.bytes[0]);
     }
+    if (find_metadata_entry(data, size, TAG_SCALER_CROP_REGION, e) &&
+        e.type == TYPE_INT32 && e.bytes.size() >= 16) {
+        for (int i = 0; i < 4; ++i) {
+            int32_t v = 0;
+            std::memcpy(&v, e.bytes.data() + static_cast<size_t>(i) * 4, sizeof(v));
+            out_req.crop_region[i] = v;
+        }
+    }
 }
 
 }  // namespace vine::camera

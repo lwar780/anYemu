@@ -107,6 +107,9 @@ struct CaptureRequest {
     int32_t af_mode = -1;         // -1 = unset
     float focus_distance = -1.0f; // < 0 = unset
     int32_t flash_mode = -1;      // -1 = unset
+    // ANDROID_SCALER_CROP_REGION (left, top, right, bottom); zero = unset.
+    // The guest app turns its zoom into this crop of the sensor active array.
+    int32_t crop_region[4] = {0, 0, 0, 0};
     bool repeating = false;
 };
 

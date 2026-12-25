@@ -714,6 +714,11 @@ bool VineCameraClient::capture_one(const CaptureRequest& req, CapturedFrame& out
         comma();
         oss << "\"flash_mode\":" << req.flash_mode;
     }
+    if (req.crop_region[2] > req.crop_region[0] && req.crop_region[3] > req.crop_region[1]) {
+        comma();
+        oss << "\"crop_region\":[" << req.crop_region[0] << ',' << req.crop_region[1] << ','
+            << req.crop_region[2] << ',' << req.crop_region[3] << ']';
+    }
     if (req.repeating) {
         comma();
         oss << "\"repeating\":true";

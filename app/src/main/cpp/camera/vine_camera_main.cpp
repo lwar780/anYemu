@@ -210,6 +210,25 @@ bool json_get_bool(const std::string& json, const char* key, bool& out) {
     return false;
 }
 
+// JSON array of four ints, e.g. "crop_region":[l,t,r,b]
+bool json_get_i32_array4(const std::string& json, const char* key, int32_t out[4]) {
+    size_t pos = 0;
+    if (!json_find_value(json, key, pos)) return false;
+    if (pos >= json.size() || json[pos] != '[') return false;
+    ++pos;
+    for (int n = 0; n < 4; ++n) {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == ',')) ++pos;
+        if (pos >= json.size()) return false;
+        const char* start = json.c_str() + pos;
+        char* end = nullptr;
+        const long v = std::strtol(start, &end, 10);
+        if (end == start) return false;
+        out[n] = static_cast<int32_t>(v);
+        pos = static_cast<size_t>(end - json.c_str());
+    }
+    return true;
+}
+
 const char* format_to_name(int32_t fmt) {
     switch (fmt) {
         case AIMAGE_FORMAT_RAW16:  return "RAW_SENSOR";
@@ -1388,6 +1407,12 @@ struct CameraBridge {
             jpeg_quality >= 1 && jpeg_quality <= 100) {
             const uint8_t q = static_cast<uint8_t>(jpeg_quality);
             ACaptureRequest_setEntry_u8(req, ACAMERA_JPEG_QUALITY, 1, &q);
+        }
+
+        int32_t crop_region[4] = {0, 0, 0, 0};
+        if (json_get_i32_array4(req_json, "crop_region", crop_region) &&
+            crop_region[2] > crop_region[0] && crop_region[3] > crop_region[1]) {
+            ACaptureRequest_setEntry_i32(req, ACAMERA_SCALER_CROP_REGION, 4, crop_region);
         }
 
         bool want_repeating = (cfg_format == AIMAGE_FORMAT_YUV_420_888 && tmpl == TEMPLATE_PREVIEW);
