@@ -1066,6 +1066,9 @@ struct CameraBridge {
             self->latest_frame.focus_distance = self->last_focus_distance;
             self->latest_frame.frame_number = ++self->frame_counter;
             self->latest_frame.planes = std::move(planes);
+            if (self->frame_counter == 1 || self->frame_counter % 120 == 0) {
+                LOGI("repeating frame %lld (%dx%d)", (long long)self->frame_counter, w, h);
+            }
             self->cv.notify_all();
         } else if (!copy_err.empty()) {
             LOGW("dropping camera frame: %s", copy_err.c_str());
@@ -1431,6 +1434,7 @@ struct CameraBridge {
                 repeating_target = target;
                 repeating_active = true;
                 last_repeating_key = req_json;
+                LOGI("repeating request set (seq=%d)", seq_id);
             } else {
                 ACaptureRequest_removeTarget(req, target);
                 ACameraOutputTarget_free(target);
@@ -1614,6 +1618,7 @@ void handle_client(int client_fd, CameraBridge& bridge) {
             continue;
         }
 
+        LOGI("camera request opcode=%u len=%u", hdr.opcode, hdr.payload_len);
         switch (hdr.opcode) {
             case VINE_CAM_LIST: {
                 int32_t err = 0;
@@ -1674,6 +1679,7 @@ void handle_client(int client_fd, CameraBridge& bridge) {
                 std::string err_msg;
                 const int err = bridge.capture_one(body, frame, err_msg);
                 if (err != 0) {
+                    LOGW("capture failed: %s (%d)", err_msg.c_str(), err);
                     send_error(client_fd, hdr.subsys, hdr.opcode, hdr.seq, err, err_msg);
                 } else {
                     const std::string meta = frame_metadata_json(frame);

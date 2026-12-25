@@ -1682,7 +1682,12 @@ binder_status_t on_device_transact(AIBinder* binder, transaction_code_t code,
                     if (found) info = *found;
                 }
                 auto client = get_or_create_client();
+                // The host ACameraManager_openCamera can take several seconds on
+                // the first open (HAL init), close to the default 8 s IO timeout.
+                // Give open its own budget, then go back to the default.
+                client->set_io_timeout_ms(30000);
                 ok = client->open_camera(cam_id, &err);
+                client->set_io_timeout_ms(0);
             }
             if (!ok) {
                 if (callback) AIBinder_decStrong(callback);
