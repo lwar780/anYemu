@@ -147,7 +147,8 @@ Wayondroid app (one app uid, no root)
 
 Details: [docs/rootless.md](docs/rootless.md) (design),
 [docs/rootless-boot.md](docs/rootless-boot.md) (what the boot needs, and why),
-[docs/tawcroot/](docs/tawcroot/) (the runtime).
+[docs/tawcroot/](docs/tawcroot/) (the runtime),
+[docs/architecture-horizon.md](docs/architecture-horizon.md) (where the architecture goes next).
 
 ## Known limitations
 
