@@ -176,11 +176,11 @@ jobs:
           PROPS
           fi
 
-      - name: Build release APK
+      - name: Build release and debug APKs
         run: |
           set -o pipefail
           export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc)"
-          ./gradlew :app:assembleRelease --no-daemon --stacktrace --build-cache --max-workers="$(nproc)" 2>&1 | tee build.log
+          ./gradlew :app:assembleRelease :app:assembleDebug --no-daemon --stacktrace --build-cache --max-workers="$(nproc)" 2>&1 | tee build.log
 
       - name: Clean up signing material
         if: always()
@@ -216,6 +216,9 @@ jobs:
           APK=$(find app/build/outputs/apk/release -type f -name '*.apk' | head -1)
           test -n "$APK"
           cp "$APK" Wayondroid-release-arm64.apk
+          DEBUG_APK=$(find app/build/outputs/apk/debug -type f -name '*.apk' | head -1)
+          test -n "$DEBUG_APK"
+          cp "$DEBUG_APK" Wayondroid-debug-arm64.apk
           SIZE_BYTES=$(stat -c%s Wayondroid-release-arm64.apk)
           MAX_BYTES=$((20 * 1024 * 1024))
           SIZE_MB=$(awk "BEGIN { printf \"%.2f\", ${SIZE_BYTES} / 1048576 }")
@@ -240,8 +243,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="build-${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" Wayondroid-release-arm64.apk \
+          gh release create "$TAG" Wayondroid-release-arm64.apk Wayondroid-debug-arm64.apk \
             --repo "${{ github.repository }}" \
             --prerelease \
             --title "anYemu build ${GITHUB_RUN_NUMBER}" \
-            --notes "Automated release APK (arm64-v8a) from workflow run ${GITHUB_RUN_ID} at ${GITHUB_SHA}."
+            --notes "Automated release and debug APKs (arm64-v8a) from workflow run ${GITHUB_RUN_ID} at ${GITHUB_SHA}."
