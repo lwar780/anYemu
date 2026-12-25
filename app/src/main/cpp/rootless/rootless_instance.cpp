@@ -756,8 +756,26 @@ void Instance::poll() {
                         exec_detached({"settings", "put", "global", "auto_time_zone", "0"});
                         exec_detached({"service", "call", "alarm", "3", "s16", host_tz});
                     }
+                    // Same basic default as the host OS: language/locale.
+                    char host_locale[PROP_VALUE_MAX] = {};
+                    if (__system_property_get("persist.sys.locale", host_locale) > 0 && host_locale[0]) {
+                        exec_detached({"setprop", "persist.sys.locale", host_locale});
+                        exec_detached({"settings", "put", "system", "system_locales", host_locale});
+                    }
 #endif
                 }
+                // Skip the first-boot setup wizard (OriginOS/AOSP/GMS wizards):
+                // mark the device provisioned and the user set up, force-stop the
+                // wizard package and go HOME so the launcher comes up instead.
+                // The values mirror the host OS defaults (see the props editor).
+                exec_detached({"settings", "put", "global", "device_provisioned", "1"});
+                exec_detached({"settings", "put", "secure", "user_setup_complete", "1"});
+                exec_detached({"sh", "-c",
+                    "for p in com.vivo.setupwizard com.google.android.setupwizard "
+                    "com.android.setupwizard com.oplus.setupwizard "
+                    "com.samsung.android.setupwizard com.motorola.setup; do "
+                    "pm path $p >/dev/null 2>&1 && pm disable-user --user 0 $p >/dev/null 2>&1 && am force-stop $p; done; "
+                    "am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null 2>&1"});
                 // (b) Profile-driven logical wm size/density scaling.
                 if (should_override_logical_display(profile, cfg_.width)) {
                     exec_detached({"wm", "size", std::to_string(profile.logical_width) + "x" +

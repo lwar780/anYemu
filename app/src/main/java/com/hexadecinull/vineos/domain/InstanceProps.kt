@@ -192,6 +192,38 @@ object InstancePropPresets {
             props = linkedMapOf("ro.sf.lcd_density" to dpi.toString()),
         )
     }
+
+    /**
+     * Defaults the runtime applies on every boot from the host OS (shown in
+     * the props editor): locale and timezone from the host, and the first-boot
+     * setup wizard skipped (device_provisioned=1, user_setup_complete=1).
+     */
+    const val HOST_DEFAULTS_NOTE: String =
+        "On every boot: first-boot setup wizard is skipped " +
+            "(device_provisioned=1, user_setup_complete=1) and the timezone and " +
+            "locale follow the host OS."
+
+    fun hostDefaults(): List<InstancePropPreset> {
+        val hostTz = TimeZone.getDefault().id
+        val hostLocale = java.util.Locale.getDefault().toLanguageTag()
+        return listOf(
+            InstancePropPreset(
+                id = "host_locale",
+                label = "$hostLocale (Host)",
+                description = "Host language: persist.sys.locale + system_locales",
+                props = linkedMapOf(
+                    "persist.sys.locale" to hostLocale,
+                    "ro.product.locale" to hostLocale,
+                ),
+            ),
+            InstancePropPreset(
+                id = "host_timezone",
+                label = "$hostTz (Host)",
+                description = "Host timezone: persist.sys.timezone",
+                props = linkedMapOf("persist.sys.timezone" to hostTz),
+            ),
+        )
+    }
 }
 
 object InstancePropsStore {

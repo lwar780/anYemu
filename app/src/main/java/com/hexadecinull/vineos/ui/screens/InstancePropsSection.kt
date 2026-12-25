@@ -164,6 +164,21 @@ fun InstancePropsSection(
             ) {
                 Text("Presets", style = MaterialTheme.typography.labelLarge)
 
+                Text("Host defaults", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    InstancePropPresets.HOST_DEFAULTS_NOTE,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    InstancePropPresets.hostDefaults().forEach { preset ->
+                        AssistChip(
+                            onClick = { onApplyPreset(preset.props) },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
+
                 Text("Device identity", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     InstancePropPresets.deviceIdentities.forEach { preset ->
