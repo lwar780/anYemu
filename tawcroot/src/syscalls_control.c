@@ -24,6 +24,7 @@
 #include <sys/mount.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include "bpf_maps.h"
 #include "io.h"
 #include "fdtab.h"
 #include "path.h"
@@ -406,13 +407,6 @@ static long handle_setns_fake(const tawcroot_syscall_args *a, ucontext_t *uc)
 	tawcroot_mnt_ns_setns((int)a->a);
 	return 0;
 }
-struct bpf_stub_meta {
-	unsigned int type;
-	unsigned int key_size;
-	unsigned int value_size;
-	unsigned int zero_on_lookup; /* LOOKUP_ELEM returns a zeroed value instead of ENOENT */
-};
-
 static struct bpf_stub_meta g_bpf_meta[1024];
 static int g_bpf_fds[1024];
 
@@ -422,19 +416,12 @@ void tawcroot_bpf_forget_fd(int fd)
 	if (g_bpf_fds[fd & 1023] == fd) g_bpf_fds[fd & 1023] = 0;
 }
 
-static int bpf_path_has(const char *s, const char *sub)
-{
-	if (!s || !sub) return 0;
-	for (size_t i = 0; s[i] && i < 256; i++) {
-		size_t j = 0;
-		while (sub[j] && s[i + j] == sub[j]) j++;
-		if (!sub[j]) return 1;
-	}
-	return 0;
-}
-
 static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 {
+	/* `--bpf-maps` entries override everything below. */
+	struct bpf_stub_meta data;
+	if (tawcroot_bpf_maps_lookup(p, &data)) return data;
+
 	/* BpfNetworkStats and DnsBpfHelper both open map_netd_configuration_map
 	 * as BpfMapRO<uint32_t, uint32_t>. Keep value_size=4 so abortOnMismatch
 	 * in libnetd_resolv.so passes, and zero_on_lookup=1 so lookup returns a
@@ -470,7 +457,7 @@ static struct bpf_stub_meta bpf_meta_for_path(const char *p)
 	if (bpf_path_has(p, "uid_counterset_map"))      return (struct bpf_stub_meta){1, 4, 1, 0};
 	if (bpf_path_has(p, "data_saver_enabled_map"))  return (struct bpf_stub_meta){2, 4, 1, 0};
 	/* ROM disagreement: OriginOS netd.o and AOSP main use IngressDiscardValue (8B);
-	 * One UI 9.5 netd.o BTF uses uint32_t (4B). Keep 8B default until per-ROM override exists. */
+	 * One UI 9.5 netd.o BTF uses uint32_t (4B). 8B is the default; override per ROM with --bpf-maps. */
 	if (bpf_path_has(p, "ingress_discard_map"))     return (struct bpf_stub_meta){1, 16, 8, 0};
 	if (bpf_path_has(p, "blocked_ports_map"))       return (struct bpf_stub_meta){2, 4, 8, 0};
 	if (bpf_path_has(p, "clat_ingress6_map"))       return (struct bpf_stub_meta){1, 36, 24, 0};

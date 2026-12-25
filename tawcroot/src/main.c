@@ -47,6 +47,7 @@
 #include "linkstore.h"
 #include "namespace.h"
 #include "owners.h"
+#include "bpf_maps.h"
 #include "cgroup.h"
 #include "netemu.h"
 #include "mounts.h"
@@ -224,7 +225,7 @@ static __attribute__((noreturn)) void usage(int code)
 	            "  tawcroot-testhost -r ROOTFS [-b SRC:DST[:ro]]...\n");
 #else
 	tawc_io_str("tawcroot: usage:\n"
-	            "  tawcroot -r ROOTFS [--overlay DIR] [--host-user] [--init [--all-caps] [--fake-net]] [--cgroup] [--owners] [-b SRC:DST[:ro]]... -- CMD [ARGS...]\n"
+	            "  tawcroot -r ROOTFS [--overlay DIR] [--host-user] [--init [--all-caps] [--fake-net]] [--cgroup] [--owners] [--bpf-maps FILE] [-b SRC:DST[:ro]]... -- CMD [ARGS...]\n"
 	            "  tawcroot --exec-child <fd>\n");
 #endif
 	tawc_exit_group(code);
@@ -487,6 +488,7 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 	int         cgroup    = 0;
 	int         fake_net  = 0;
 	int         owners    = 0;
+	const char *bpf_maps  = 0;
 
 	int i = 1;
 	while (i < argc) {
@@ -517,6 +519,10 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 		} else if (tawc_streq(argv[i], "--owners")) {
 			owners = 1;
 			i++;
+		} else if (tawc_streq(argv[i], "--bpf-maps")) {
+			if (i + 1 >= argc) usage(2);
+			bpf_maps = argv[++i];
+			i++;
 		} else if (tawc_streq(argv[i], "-b")) {
 			if (i + 1 >= argc) usage(2);
 			if (n_binds >= TAWCROOT_MAX_BINDS) {
@@ -533,6 +539,14 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 		}
 	}
 	if (!rootfs || cmd_start < 0 || cmd_start >= argc) usage(2);
+
+	/* Best effort: without a readable table the built-ins apply. Read
+	 * before the rootfs setup, while `bpf_maps` is a plain host path. */
+	if (bpf_maps && tawcroot_bpf_maps_load(bpf_maps) < 0) {
+		tawc_io_str("tawcroot: --bpf-maps: cannot read ");
+		tawc_io_str(bpf_maps);
+		tawc_io_str(", using the built-in table\n");
+	}
 
 	prod_rootfs_init(rootfs, overlay, bind_specs, n_binds);
 	if (cgroup && tawcroot_cgroup_setup() < 0) {
@@ -557,6 +571,8 @@ __attribute__((noreturn)) static void prod_main(int argc, char **argv)
 		tawc_io_str("tawcroot: --owners needs a store dir (<rootfs>/../tawcroot)\n");
 		tawc_exit_group(96);
 	}
+	if (tawcroot_bpf_maps_publish() < 0)
+		tawc_io_str("tawcroot: --bpf-maps: no store copy, the table is lost on guest exec\n");
 	if (host_user) {
 		tawc_identity id = { 0 };
 		id.ruid = id.euid = id.suid = id.fsuid = (uint32_t)tawc_getuid();
