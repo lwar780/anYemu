@@ -1917,9 +1917,35 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
             return AParcel_writeInt32(out, EX_NONE);
         }
 
-        case TX_PROVIDER_GET_VENDOR_TAGS:
+        case TX_PROVIDER_GET_VENDOR_TAGS: {
+            // vivo's cameraserver (Camera3Device::initializeCommonLocked) looks
+            // up the vendor tag "vivo.control.zoom_ratio"; with an empty vendor
+            // tag list OriginOS fails the client init ("get vendor_tag
+            // zoom_ratio failed" / "Could not initialize client from HAL").
+            // Advertise one vivo.control section with that float tag.
             AParcel_writeInt32(out, EX_NONE);
-            return AParcel_writeInt32(out, 0);  // empty VendorTagSection[]
+            AParcel_writeInt32(out, 1);  // 1 VendorTagSection
+            AParcel_writeInt32(out, 1);  // section present
+            const int32_t sec_start = AParcel_getDataPosition(out);
+            AParcel_writeInt32(out, 0);  // section size placeholder
+            write_string(out, "vivo.control");
+            AParcel_writeInt32(out, 1);  // 1 VendorTag
+            AParcel_writeInt32(out, 1);  // tag present
+            const int32_t tag_start = AParcel_getDataPosition(out);
+            AParcel_writeInt32(out, 0);  // tag size placeholder
+            AParcel_writeInt32(out, 0x80000001);  // tagId (vendor range)
+            write_string(out, "vivo.control.zoom_ratio");
+            AParcel_writeInt32(out, 2);  // CameraMetadataType::FLOAT
+            const int32_t tag_end = AParcel_getDataPosition(out);
+            AParcel_setDataPosition(out, tag_start);
+            AParcel_writeInt32(out, tag_end - tag_start);
+            AParcel_setDataPosition(out, tag_end);
+            const int32_t sec_end = AParcel_getDataPosition(out);
+            AParcel_setDataPosition(out, sec_start);
+            AParcel_writeInt32(out, sec_end - sec_start);
+            AParcel_setDataPosition(out, sec_end);
+            return STATUS_OK;
+        }
 
         case TX_PROVIDER_GET_CAMERA_ID_LIST: {
             std::vector<std::string> ids;
