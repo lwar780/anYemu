@@ -1918,28 +1918,45 @@ binder_status_t on_provider_transact(AIBinder*, transaction_code_t code,
         }
 
         case TX_PROVIDER_GET_VENDOR_TAGS: {
-            // vivo's cameraserver (Camera3Device::initializeCommonLocked) looks
-            // up the vendor tag "vivo.control.zoom_ratio"; with an empty vendor
-            // tag list OriginOS fails the client init ("get vendor_tag
-            // zoom_ratio failed" / "Could not initialize client from HAL").
-            // Advertise one vivo.control section with that float tag.
+            // vivo's OriginOS cameraserver looks these vendor tags up by name
+            // via CameraMetadata::getTagFromName (Camera3Device::
+            // initializeCommonLocked / RequestThread / VivoDevice). Missing
+            // ones abort the client init ("get vendor_tag zoom_ratio failed" /
+            // "Could not initialize client from HAL"). Advertise them all;
+            // types are a best guess (INT32 unless zoom-related = FLOAT).
+            struct VendorTagDef { const char* name; int32_t type; };
+            static const VendorTagDef kVivoTags[] = {
+                {"softLightFor3rdAPP", 1},         // INT32
+                {"zoom_ratio", 2},                 // FLOAT
+                {"engHFROisTest", 1},
+                {"reprocessMode", 1},
+                {"VivoLaserData", 1},
+                {"aec_settled", 1},
+                {"CameraType", 1},
+                {"AecLux", 2},                     // FLOAT
+                {"jpegdebugdata.size", 1},
+            };
+            constexpr int32_t kTagCount =
+                static_cast<int32_t>(sizeof(kVivoTags) / sizeof(kVivoTags[0]));
             AParcel_writeInt32(out, EX_NONE);
             AParcel_writeInt32(out, 1);  // 1 VendorTagSection
             AParcel_writeInt32(out, 1);  // section present
             const int32_t sec_start = AParcel_getDataPosition(out);
             AParcel_writeInt32(out, 0);  // section size placeholder
             write_string(out, "vivo.control");
-            AParcel_writeInt32(out, 1);  // 1 VendorTag
-            AParcel_writeInt32(out, 1);  // tag present
-            const int32_t tag_start = AParcel_getDataPosition(out);
-            AParcel_writeInt32(out, 0);  // tag size placeholder
-            AParcel_writeInt32(out, 0x80000001);  // tagId (vendor range)
-            write_string(out, "vivo.control.zoom_ratio");
-            AParcel_writeInt32(out, 2);  // CameraMetadataType::FLOAT
-            const int32_t tag_end = AParcel_getDataPosition(out);
-            AParcel_setDataPosition(out, tag_start);
-            AParcel_writeInt32(out, tag_end - tag_start);
-            AParcel_setDataPosition(out, tag_end);
+            AParcel_writeInt32(out, kTagCount);
+            for (int32_t i = 0; i < kTagCount; ++i) {
+                AParcel_writeInt32(out, 1);  // tag present
+                const int32_t tag_start = AParcel_getDataPosition(out);
+                AParcel_writeInt32(out, 0);  // tag size placeholder
+                AParcel_writeInt32(out, 0x80000001 + i);  // tagId (vendor range)
+                write_string(out, kVivoTags[i].name);
+                AParcel_writeInt32(out, kVivoTags[i].type);
+                const int32_t tag_end = AParcel_getDataPosition(out);
+                AParcel_setDataPosition(out, tag_start);
+                AParcel_writeInt32(out, tag_end - tag_start);
+                AParcel_setDataPosition(out, tag_end);
+            }
             const int32_t sec_end = AParcel_getDataPosition(out);
             AParcel_setDataPosition(out, sec_start);
             AParcel_writeInt32(out, sec_end - sec_start);
