@@ -93,15 +93,19 @@ class HostStatsNotifier(
                 .filter { it.value.roundToInt() > 0 }
                 .take(TOP_PROC_COUNT)
 
-        val instanceLabel = buildInstanceLabel(rootlessDirs)
-        val ramText = formatRam(snapshot.totalRssBytes, totalDeviceRamBytes)
+        val instanceIds = rootlessDirs.mapNotNull { it.parentFile?.name }
+        val instanceLabel = InstanceNames.label(instanceIds)
+        val memLabel = if (snapshot.isPss) "PSS" else "RSS (sum)"
+        val ramText = formatRam(snapshot.totalMemoryBytes, totalDeviceRamBytes)
         val topSummary = topProcs.joinToString(" · ") { "${it.key} ${it.value.roundToInt()}" }
         val summaryLine =
             if (topSummary.isNotEmpty()) {
-                "$instanceLabel: CPU ${totalCpuPct.roundToInt()}% ($topSummary) · RAM $ramText"
+                "$instanceLabel: CPU ${totalCpuPct.roundToInt()}% ($topSummary) · $memLabel $ramText"
             } else {
-                "$instanceLabel: CPU ${totalCpuPct.roundToInt()}% · RAM $ramText"
+                "$instanceLabel: CPU ${totalCpuPct.roundToInt()}% · $memLabel $ramText"
             }
+
+        memoryTickListener?.invoke(instanceIds, nowMs)
 
         if (canPostNotifications()) {
             postOngoingNotification(summaryLine)
@@ -123,6 +127,7 @@ class HostStatsNotifier(
         prevProcTicks = emptyMap()
         lastSampleMs = 0L
         consecutiveHighTotalWindows = 0
+        memoryTickListener?.invoke(emptyList(), System.currentTimeMillis())
         notificationManager?.let { nm ->
             runCatching { nm.cancel(ONGOING_NOTIFICATION_ID) }
         }
@@ -250,9 +255,10 @@ class HostStatsNotifier(
     private fun sampleAppProcesses(): ProcSnapshot {
         val procTicks = HashMap<Int, Long>()
         val procNames = HashMap<Int, String>()
-        var totalRssBytes = 0L
+        var totalMemoryBytes = 0L
+        var allPss = true
 
-        val entries = File("/proc").listFiles() ?: return ProcSnapshot(procTicks, procNames, 0L)
+        val entries = File("/proc").listFiles() ?: return ProcSnapshot(procTicks, procNames, 0L, isPss = false)
         for (entry in entries) {
             val pid = parseNumericPid(entry.name) ?: continue
             val stUid = runCatching { Os.stat(entry.absolutePath).st_uid }.getOrNull() ?: continue
@@ -261,10 +267,16 @@ class HostStatsNotifier(
             val statInfo = readProcStat(File(entry, "stat")) ?: continue
             procTicks[pid] = statInfo.cpuTicks
             procNames[pid] = readProcDisplayName(File(entry, "cmdline"), statInfo.comm)
-            totalRssBytes += readProcRssBytes(File(entry, "statm"))
+            val pssBytes = readProcPssBytes(File(entry, "smaps_rollup"))
+            if (pssBytes != null) {
+                totalMemoryBytes += pssBytes
+            } else {
+                allPss = false
+                totalMemoryBytes += readProcRssBytes(File(entry, "statm"))
+            }
         }
 
-        return ProcSnapshot(procTicks, procNames, totalRssBytes)
+        return ProcSnapshot(procTicks, procNames, totalMemoryBytes, isPss = allPss && procTicks.isNotEmpty())
     }
 
     private fun readProcStat(statFile: File): ProcStatInfo? {
@@ -303,6 +315,16 @@ class HostStatsNotifier(
         return if (clean.length > MAX_PROC_NAME_LENGTH) clean.take(MAX_PROC_NAME_LENGTH) else clean
     }
 
+    private fun readProcPssBytes(smapsRollupFile: File): Long? {
+        val line =
+            runCatching {
+                smapsRollupFile.useLines { lines -> lines.firstOrNull { it.startsWith("Pss:") } }
+            }.getOrNull() ?: return null
+        val parts = line.trim().split(WHITESPACE_REGEX)
+        val kb = parts.getOrNull(1)?.toLongOrNull() ?: return null
+        return if (kb >= 0L) kb * 1024L else null
+    }
+
     private fun readProcRssBytes(statmFile: File): Long {
         val content = runCatching { statmFile.readText() }.getOrNull()?.trim() ?: return 0L
         val parts = content.split(WHITESPACE_REGEX)
@@ -321,9 +343,6 @@ class HostStatsNotifier(
         val kb = parts.getOrNull(1)?.toLongOrNull() ?: return 0L
         return kb * 1024L
     }
-
-    private fun buildInstanceLabel(rootlessDirs: List<File>): String =
-        InstanceNames.label(rootlessDirs.mapNotNull { it.parentFile?.name })
 
     private fun formatRam(
         usedBytes: Long,
@@ -361,10 +380,14 @@ class HostStatsNotifier(
     private data class ProcSnapshot(
         val procTicks: Map<Int, Long>,
         val procNames: Map<Int, String>,
-        val totalRssBytes: Long,
+        val totalMemoryBytes: Long,
+        val isPss: Boolean,
     )
 
     companion object {
+        @Volatile
+        var memoryTickListener: ((runningInstanceIds: List<String>, nowMs: Long) -> Unit)? = null
+
         private const val SAMPLE_INTERVAL_MS = 6_000L
         private const val SPIKE_SINGLE_PROC_PERCENT = 50.0
         private const val SPIKE_TOTAL_PERCENT = 80.0
