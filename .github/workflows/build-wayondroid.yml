@@ -145,6 +145,10 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq e2fsprogs zlib1g-dev
           sh app/src/main/cpp/tests/native/run_rootless_tests.sh
+          sh app/src/main/cpp/tests/native/run_bridge_camera_tests.sh
+          if [ -f app/src/main/cpp/tests/native/run_utils_tests.sh ]; then
+            sh app/src/main/cpp/tests/native/run_utils_tests.sh
+          fi
 
       - name: Fetch guest browser (FOSS Browser, F-Droid)
         run: bash scripts/rootless/fetch-browser.sh --lib-so
