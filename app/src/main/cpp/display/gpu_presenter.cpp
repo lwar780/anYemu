@@ -3,12 +3,14 @@
 #include "../utils/vine_log.h"
 
 #include <android/rect.h>
+#include <cerrno>
 #include <cstddef>
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <type_traits>
@@ -23,6 +25,7 @@ namespace {
 
 constexpr size_t kMaxBuffers = 8;      // the guest cycles through 3 or so
 constexpr int64_t kRetryMs = 1000;     // after the GPU server would not answer
+constexpr int kReleaseFenceWaitMs = 100; // bound wait for previous buffer scanout
 constexpr int8_t kVisibilityShow = 1, kVisibilityHide = 0, kTransparencyOpaque = 2;
 
 // Android 10 (API 29) NDK, looked up at run time: minSdk is lower
@@ -38,6 +41,8 @@ struct Api {
     void (*set_transparency)(ASurfaceTransaction*, ASurfaceControl*, int8_t);
     void (*set_frame_rate)(ASurfaceTransaction*, ASurfaceControl*, float, int8_t); // API 30, may be null
     void (*set_on_complete)(ASurfaceTransaction*, void*, void (*)(void*, ASurfaceTransactionStats*));
+    // API 29, optional: signals when the previous buffer is no longer read by the display/compositor
+    int (*get_prev_release_fence_fd)(ASurfaceTransactionStats*, ASurfaceControl*);
     bool ok = false;
 };
 
@@ -58,6 +63,7 @@ const Api& api() {
                sym(x.set_transparency, "ASurfaceTransaction_setBufferTransparency") &&
                sym(x.set_on_complete, "ASurfaceTransaction_setOnComplete");
         sym(x.set_frame_rate, "ASurfaceTransaction_setFrameRate");
+        sym(x.get_prev_release_fence_fd, "ASurfaceTransactionStats_getPreviousReleaseFenceFd");
         return x;
     }();
     return a;
@@ -67,6 +73,22 @@ int64_t now_ms() {
     timespec ts{};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Waits for a sync_file fence fd to signal (with a bounded timeout) and closes it.
+void wait_and_close_fence(int fd) {
+    if (fd < 0) return;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    int ret;
+    do {
+        ret = poll(&pfd, 1, kReleaseFenceWaitMs);
+    } while (ret < 0 && errno == EINTR);
+    close(fd);
+    if (ret == 0) {
+        VINE_LOGW("gpu_presenter: previous release fence timed out after %dms", kReleaseFenceWaitMs);
+    }
 }
 
 } // namespace
@@ -95,13 +117,43 @@ private:
     uint32_t last_ = 0;
 };
 
+// Guards ASurfaceControl* so in-flight on_complete callbacks can query its
+// previous release fence safely even if set_window() releases the control.
+struct GpuPresenter::ControlRef {
+    std::mutex mu;
+    ASurfaceControl* control = nullptr;
+
+    explicit ControlRef(ASurfaceControl* c) : control(c) {}
+    ~ControlRef() { release(); }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mu);
+        if (control) {
+            api().release(control);
+            control = nullptr;
+        }
+    }
+};
+
 namespace {
 struct Pending {
     std::shared_ptr<GpuPresenter::ShownAck> ack;
+    std::shared_ptr<GpuPresenter::ControlRef> control;
     uint32_t seq;
 };
-void on_complete(void* data, ASurfaceTransactionStats*) {
+void on_complete(void* data, ASurfaceTransactionStats* stats) {
     auto* p = static_cast<Pending*>(data);
+    const Api& a = api();
+    int fence_fd = -1;
+    if (stats && p->control && a.get_prev_release_fence_fd) {
+        std::lock_guard<std::mutex> lock(p->control->mu);
+        if (p->control->control) {
+            fence_fd = a.get_prev_release_fence_fd(stats, p->control->control);
+        }
+    }
+    // Wait until the compositor/display finishes reading the previous buffer
+    // before telling the guest it may reuse older buffers (prevents tearing).
+    wait_and_close_fence(fence_fd);
     p->ack->shown(p->seq);
     delete p;
 }
@@ -121,7 +173,10 @@ bool GpuPresenter::supported() { return api().ok; }
 
 void GpuPresenter::set_window(ANativeWindow* window) {
     if (window == window_) return;
-    if (control_) api().release(control_);
+    if (control_ref_) {
+        control_ref_->release();
+        control_ref_.reset();
+    }
     control_ = nullptr;
     shown_ = false;
     window_ = window;
@@ -152,6 +207,7 @@ bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, u
     if (!control_) {
         control_ = a.create_from_window(window_, "wayondroid-gpu");
         if (!control_) return false;
+        control_ref_ = std::make_shared<ControlRef>(control_);
         rate_dirty_ = true;
     }
     // Over the window's own buffer, which the caller keeps at the frame's
@@ -164,7 +220,7 @@ bool GpuPresenter::present(uint32_t resource, uint32_t width, uint32_t height, u
     if (!shown_) a.set_visibility(tx, control_, kVisibilityShow);
     if (rate_dirty_ && a.set_frame_rate && frame_rate_ > 0) a.set_frame_rate(tx, control_, frame_rate_, 0);
     rate_dirty_ = false;
-    if (ack_) a.set_on_complete(tx, new Pending{ack_, seq}, on_complete);
+    if (ack_) a.set_on_complete(tx, new Pending{ack_, control_ref_, seq}, on_complete);
     a.tx_apply(tx);
     a.tx_delete(tx);
     shown_ = true;

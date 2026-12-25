@@ -26,7 +26,7 @@ public:
 
     static bool supported();
     class ShownAck; // tells the guest which frame is on screen
-
+    struct ControlRef; // keeps ASurfaceControl* safe for in-flight callbacks
     // The vinefb file names the GPU server's socket (gpu_ahb_socket) and
     // takes host_shown_seq
     void set_vinefb(const std::string& path);
@@ -52,6 +52,7 @@ private:
     std::shared_ptr<ShownAck> ack_; // outlives us in pending transactions
     ANativeWindow* window_ = nullptr;
     ASurfaceControl* control_ = nullptr;
+    std::shared_ptr<ControlRef> control_ref_; // outlives us in pending transactions
     bool shown_ = false;
     float frame_rate_ = 0;
     bool rate_dirty_ = false;
