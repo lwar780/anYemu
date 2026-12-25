@@ -369,6 +369,12 @@ std::vector<uint8_t> build_characteristics_metadata(const CameraInfo& info) {
     if (!info.capability_ids.empty()) {
         for (uint8_t c : info.capability_ids) {
             if (c == 3 && !emit_raw) continue;
+            // LOGICAL_MULTI_CAMERA (11) makes the framework read
+            // LOGICAL_MULTI_CAMERA_PHYSICAL_IDS (CameraMetadataNative.
+            // getPhysicalCameraIds). The host camera's capability list
+            // carries it but the guest HAL never lists physical ids, so
+            // CameraX (ExtensionManager) NPEs on the null array.
+            if (c == 11) continue;
             caps.push_back(c);
         }
     } else if (!info.capabilities.empty()) {

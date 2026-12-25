@@ -449,7 +449,7 @@ void test_aosp_tag_ids_and_camera_info_keys() {
     info.facing = "back";
     info.sensor_orientation = 90;
     info.hardware_level = "limited";
-    info.capability_ids = {0};  // BACKWARD_COMPATIBLE
+    info.capability_ids = {0, 11};  // BACKWARD_COMPATIBLE + LOGICAL_MULTI_CAMERA (stripped: no physical ids)
     const auto blob = build_characteristics_metadata(info);
     assert(validate_camera_metadata(blob.data(), blob.size()));
 
@@ -464,7 +464,7 @@ void test_aosp_tag_ids_and_camera_info_keys() {
     assert(find_metadata_entry(blob.data(), blob.size(), 0x00150000u, e));
     assert(e.count == 1 && e.type == TYPE_BYTE);
     assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000cu, e));
-    assert(e.count >= 1 && e.type == TYPE_BYTE && read_u8(e) == 0);
+    assert(e.count == 1 && e.type == TYPE_BYTE && read_u8(e) == 0);
     assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000au, e));
     assert(e.count == 1 && e.type == TYPE_BYTE);
     assert(find_metadata_entry(blob.data(), blob.size(), 0x000c000bu, e));
