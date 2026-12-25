@@ -91,4 +91,23 @@ bool copy_yuv420_to_rgba8888(const uint8_t* src_base, size_t src_size,
                              int32_t dst_row_stride,
                              std::string* err = nullptr);
 
+// Same as copy_yuv420_frame, but nearest-neighbour scales a source frame of
+// src_width x src_height into destination planes of dst_width x dst_height.
+bool copy_yuv420_frame_scaled(const uint8_t* src_base, size_t src_size,
+                              const std::vector<PlaneInfo>& src_planes,
+                              int32_t src_width, int32_t src_height,
+                              const OutputPlaneDesc dst_planes[3],
+                              int32_t dst_width, int32_t dst_height,
+                              std::string* err = nullptr);
+
+// Same as copy_yuv420_to_rgba8888, but nearest-neighbour scales a source frame
+// of src_width x src_height into a dst_width x dst_height RGBA destination.
+bool copy_yuv420_to_rgba8888_scaled(const uint8_t* src_base, size_t src_size,
+                                    const std::vector<PlaneInfo>& src_planes,
+                                    int32_t src_width, int32_t src_height,
+                                    uint8_t* dst_rgba, size_t dst_size,
+                                    int32_t dst_width, int32_t dst_height,
+                                    int32_t dst_row_stride,
+                                    std::string* err = nullptr);
+
 }  // namespace vine::camera

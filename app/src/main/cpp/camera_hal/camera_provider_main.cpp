@@ -1154,16 +1154,28 @@ bool fill_output_buffer(const vine::camera::CapturedFrame& frame,
                 row_stride = static_cast<int32_t>(derived);
             }
         }
-        ok = vine::camera::copy_yuv420_to_rgba8888(src_bytes, src_size, frame.planes,
-                                                   frame.width, frame.height,
-                                                   dst_bytes, dst_size, row_stride, err);
+        if (frame.width != stream.width || frame.height != stream.height) {
+            ok = vine::camera::copy_yuv420_to_rgba8888_scaled(
+                src_bytes, src_size, frame.planes, frame.width, frame.height,
+                dst_bytes, dst_size, stream.width, stream.height, row_stride, err);
+        } else {
+            ok = vine::camera::copy_yuv420_to_rgba8888(src_bytes, src_size, frame.planes,
+                                                       frame.width, frame.height,
+                                                       dst_bytes, dst_size, row_stride, err);
+        }
     } else {
         // Format 0x23 (YUV_420_888): single helper for destination plane layout.
         vine::camera::OutputPlaneDesc dst_planes[3]{};
         if (vine::camera::compute_yuv420_dst_planes(
                 dst_bytes, dst_size, stream.width, stream.height, dst_planes, err)) {
-            ok = vine::camera::copy_yuv420_frame(src_bytes, src_size, frame.planes,
-                                                 frame.width, frame.height, dst_planes, err);
+            if (frame.width != stream.width || frame.height != stream.height) {
+                ok = vine::camera::copy_yuv420_frame_scaled(
+                    src_bytes, src_size, frame.planes, frame.width, frame.height,
+                    dst_planes, stream.width, stream.height, err);
+            } else {
+                ok = vine::camera::copy_yuv420_frame(src_bytes, src_size, frame.planes,
+                                                     frame.width, frame.height, dst_planes, err);
+            }
         }
     }
 

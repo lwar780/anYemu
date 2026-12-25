@@ -128,6 +128,65 @@ bool copy_yuv420_frame(const uint8_t* src_base, size_t src_size,
     return true;
 }
 
+bool copy_yuv420_frame_scaled(const uint8_t* src_base, size_t src_size,
+                              const std::vector<PlaneInfo>& src_planes,
+                              int32_t src_width, int32_t src_height,
+                              const OutputPlaneDesc dst_planes[3],
+                              int32_t dst_width, int32_t dst_height,
+                              std::string* err) {
+    if (!src_base || src_planes.size() < 3) {
+        if (err) *err = "YUV_420_888 source requires 3 planes";
+        return false;
+    }
+    if (src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) {
+        if (err) *err = "invalid YUV dimensions";
+        return false;
+    }
+    const int32_t spw[3] = {src_width, (src_width + 1) / 2, (src_width + 1) / 2};
+    const int32_t sph[3] = {src_height, (src_height + 1) / 2, (src_height + 1) / 2};
+    const int32_t dpw[3] = {dst_width, (dst_width + 1) / 2, (dst_width + 1) / 2};
+    const int32_t dph[3] = {dst_height, (dst_height + 1) / 2, (dst_height + 1) / 2};
+    for (int i = 0; i < 3; ++i) {
+        const PlaneInfo& sp = src_planes[static_cast<size_t>(i)];
+        if (static_cast<size_t>(sp.offset) > src_size ||
+            static_cast<size_t>(sp.length) > src_size - static_cast<size_t>(sp.offset)) {
+            if (err) *err = "YUV source plane out of bounds";
+            return false;
+        }
+        const int32_t s_ps = sp.pixel_stride > 0 ? sp.pixel_stride : 1;
+        const int32_t s_rs = sp.row_stride > 0 ? sp.row_stride : spw[i] * s_ps;
+        const int32_t d_ps = dst_planes[i].pixel_stride > 0 ? dst_planes[i].pixel_stride : 1;
+        const int32_t d_rs = dst_planes[i].row_stride > 0 ? dst_planes[i].row_stride : dpw[i] * d_ps;
+        const size_t s_need = static_cast<size_t>(sph[i] - 1) * static_cast<size_t>(s_rs) +
+                              static_cast<size_t>(spw[i] - 1) * static_cast<size_t>(s_ps) + 1u;
+        if (static_cast<size_t>(sp.length) < s_need) {
+            if (err) *err = "source plane buffer too small";
+            return false;
+        }
+        const size_t d_need = static_cast<size_t>(dph[i] - 1) * static_cast<size_t>(d_rs) +
+                              static_cast<size_t>(dpw[i] - 1) * static_cast<size_t>(d_ps) + 1u;
+        if (dst_planes[i].size < d_need || !dst_planes[i].data) {
+            if (err) *err = "destination plane buffer too small";
+            return false;
+        }
+        const uint8_t* s = src_base + sp.offset;
+        uint8_t* d = dst_planes[i].data;
+        for (int32_t y = 0; y < dph[i]; ++y) {
+            const int32_t sy = static_cast<int32_t>(
+                static_cast<int64_t>(y) * sph[i] / dph[i]);
+            const uint8_t* srow = s + static_cast<size_t>(sy) * static_cast<size_t>(s_rs);
+            uint8_t* drow = d + static_cast<size_t>(y) * static_cast<size_t>(d_rs);
+            for (int32_t x = 0; x < dpw[i]; ++x) {
+                const int32_t sx = static_cast<int32_t>(
+                    static_cast<int64_t>(x) * spw[i] / dpw[i]);
+                drow[static_cast<size_t>(x) * static_cast<size_t>(d_ps)] =
+                    srow[static_cast<size_t>(sx) * static_cast<size_t>(s_ps)];
+            }
+        }
+    }
+    return true;
+}
+
 bool copy_raw16_frame(const uint8_t* src_base, size_t src_size,
                       const PlaneInfo& src_plane,
                       int32_t width, int32_t height,
@@ -293,6 +352,93 @@ bool copy_yuv420_to_rgba8888(const uint8_t* src_base, size_t src_size,
             //   R = Y + 1.402 * V
             //   G = Y - 0.344136 * U - 0.714136 * V
             //   B = Y + 1.772 * U
+            const int r = y + ((359 * v + 128) >> 8);
+            const int g = y - ((88 * u + 183 * v + 128) >> 8);
+            const int b = y + ((454 * u + 128) >> 8);
+            uint8_t* px = dst_row + static_cast<size_t>(col) * 4u;
+            px[0] = clamp_u8(r);
+            px[1] = clamp_u8(g);
+            px[2] = clamp_u8(b);
+            px[3] = 255;
+        }
+    }
+    return true;
+}
+
+bool copy_yuv420_to_rgba8888_scaled(const uint8_t* src_base, size_t src_size,
+                                    const std::vector<PlaneInfo>& src_planes,
+                                    int32_t src_width, int32_t src_height,
+                                    uint8_t* dst_rgba, size_t dst_size,
+                                    int32_t dst_width, int32_t dst_height,
+                                    int32_t dst_row_stride,
+                                    std::string* err) {
+    if (!src_base || !dst_rgba) {
+        if (err) *err = "null YUV/RGBA buffer pointer";
+        return false;
+    }
+    if (src_width <= 0 || src_height <= 0 || dst_width <= 0 || dst_height <= 0) {
+        if (err) *err = "invalid frame dimensions";
+        return false;
+    }
+    if (src_planes.size() < 3) {
+        if (err) *err = "YUV420 source frame has fewer than 3 planes";
+        return false;
+    }
+    const size_t min_dst_row = static_cast<size_t>(dst_width) * 4u;
+    if (dst_row_stride < 0 || static_cast<size_t>(dst_row_stride) < min_dst_row) {
+        if (err) *err = "RGBA destination row stride too small";
+        return false;
+    }
+    const size_t dst_required =
+        static_cast<size_t>(dst_height - 1) * static_cast<size_t>(dst_row_stride) + min_dst_row;
+    if (dst_size < dst_required) {
+        if (err) *err = "RGBA destination buffer too small";
+        return false;
+    }
+
+    const int32_t cw = (src_width + 1) / 2;
+    const int32_t ch = (src_height + 1) / 2;
+    const PlaneInfo& p_y = src_planes[0];
+    const PlaneInfo& p_u = src_planes[1];
+    const PlaneInfo& p_v = src_planes[2];
+    const int32_t y_ps = p_y.pixel_stride > 0 ? p_y.pixel_stride : 1;
+    const int32_t y_rs = p_y.row_stride > 0 ? p_y.row_stride : src_width * y_ps;
+    const int32_t u_ps = p_u.pixel_stride > 0 ? p_u.pixel_stride : 1;
+    const int32_t u_rs = p_u.row_stride > 0 ? p_u.row_stride : cw * u_ps;
+    const int32_t v_ps = p_v.pixel_stride > 0 ? p_v.pixel_stride : 1;
+    const int32_t v_rs = p_v.row_stride > 0 ? p_v.row_stride : cw * v_ps;
+    auto plane_ok = [&](const PlaneInfo& p, int32_t rs, int32_t ps, int32_t w, int32_t h) -> bool {
+        if (p.offset > src_size || w <= 0 || h <= 0) return false;
+        const size_t avail = src_size - p.offset;
+        const size_t row_bytes = static_cast<size_t>(w - 1) * static_cast<size_t>(ps) + 1u;
+        const size_t need = static_cast<size_t>(h - 1) * static_cast<size_t>(rs) + row_bytes;
+        return avail >= need;
+    };
+    if (!plane_ok(p_y, y_rs, y_ps, src_width, src_height) ||
+        !plane_ok(p_u, u_rs, u_ps, cw, ch) ||
+        !plane_ok(p_v, v_rs, v_ps, cw, ch)) {
+        if (err) *err = "YUV420 source plane out of bounds";
+        return false;
+    }
+    const uint8_t* y_ptr = src_base + p_y.offset;
+    const uint8_t* u_ptr = src_base + p_u.offset;
+    const uint8_t* v_ptr = src_base + p_v.offset;
+
+    for (int32_t row = 0; row < dst_height; ++row) {
+        const int32_t sy = static_cast<int32_t>(
+            static_cast<int64_t>(row) * src_height / dst_height);
+        const int32_t cy = sy / 2;
+        const uint8_t* y_row = y_ptr + static_cast<size_t>(sy) * static_cast<size_t>(y_rs);
+        const uint8_t* u_row = u_ptr + static_cast<size_t>(cy) * static_cast<size_t>(u_rs);
+        const uint8_t* v_row = v_ptr + static_cast<size_t>(cy) * static_cast<size_t>(v_rs);
+        uint8_t* dst_row = dst_rgba + static_cast<size_t>(row) * static_cast<size_t>(dst_row_stride);
+        for (int32_t col = 0; col < dst_width; ++col) {
+            const int32_t sx = static_cast<int32_t>(
+                static_cast<int64_t>(col) * src_width / dst_width);
+            const int32_t cx = sx / 2;
+            const int y = static_cast<int>(y_row[static_cast<size_t>(sx) * static_cast<size_t>(y_ps)]);
+            const int u = static_cast<int>(u_row[static_cast<size_t>(cx) * static_cast<size_t>(u_ps)]) - 128;
+            const int v = static_cast<int>(v_row[static_cast<size_t>(cx) * static_cast<size_t>(v_ps)]) - 128;
             const int r = y + ((359 * v + 128) >> 8);
             const int g = y - ((88 * u + 183 * v + 128) >> 8);
             const int b = y + ((454 * u + 128) >> 8);
