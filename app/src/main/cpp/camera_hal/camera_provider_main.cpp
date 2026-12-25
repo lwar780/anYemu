@@ -1659,8 +1659,13 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     b.buf = {};  // release capture's shared ref; cache keeps its own
                 }
 
+                // SENSOR_TIMESTAMP must equal the shutter timestamp we just sent
+                // (Camera3Device: "sensor timestamp ... doesn't match shutter
+                // timestamp" -> ERROR_DEVICE -> app sees CAMERA_ERROR and closes
+                // the camera). After a still shot the shutter timestamp is the
+                // JPEG frame's, not the follow-up preview frame's.
                 const auto res_meta = vine::camera::build_capture_result_metadata(
-                    have_preview ? frame : jpeg_frame, cap_req, ctx->info);
+                    shutter_src, cap_req, ctx->info);
                 send_capture_result(cb, frame_number, res_meta, bufs);
                 ++processed;
             }
