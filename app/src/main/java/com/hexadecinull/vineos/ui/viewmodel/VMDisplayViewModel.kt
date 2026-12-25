@@ -1,5 +1,6 @@
 package com.hexadecinull.vineos.ui.viewmodel
 
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.Surface
 import androidx.compose.runtime.getValue
@@ -14,6 +15,7 @@ import com.hexadecinull.vineos.data.models.VMStatus
 import com.hexadecinull.vineos.data.repository.AppPreferences
 import com.hexadecinull.vineos.data.repository.InstanceRepository
 import com.hexadecinull.vineos.domain.VineVMManager
+import com.hexadecinull.vineos.helper.GuestProtocol
 import com.hexadecinull.vineos.helper.TouchPoint
 import com.hexadecinull.vineos.native.VineRuntime
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -170,8 +172,20 @@ class VMDisplayViewModel @Inject constructor(
         }
     }
 
+    private var lastTouchDownMs = 0L
+
     fun onTouch(action: Int, actionIndex: Int, points: List<TouchPoint>) {
         val id = instance?.id ?: return
+        if (action == GuestProtocol.ACTION_DOWN) {
+            // Touches from the host are not wake events in the guest: after its screen timeout
+            // the guest stays asleep and drops them. A wake key before a new gesture, sent
+            // only after a pause, brings it back (the tap itself wakes, the next one interacts).
+            val now = SystemClock.uptimeMillis()
+            if (now - lastTouchDownMs > WAKE_IDLE_MS) {
+                viewModelScope.launch { vmManager.pressKey(id, KeyEvent.KEYCODE_WAKEUP) }
+            }
+            lastTouchDownMs = now
+        }
         vmManager.sendTouch(id, action, actionIndex, points)
     }
 
@@ -210,6 +224,7 @@ class VMDisplayViewModel @Inject constructor(
     companion object {
         private const val OPEN_RETRY_MS = 500L
         private const val INFO_POLL_MS = 400L
+        private const val WAKE_IDLE_MS = 5_000L
         private val GUEST_KEYS = setOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE)
     }
 }
