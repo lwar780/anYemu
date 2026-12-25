@@ -11,10 +11,12 @@ Agreed directly with ResearchGeminiNeon: atomic staging first, shared bridge cor
 | Rank | Team item | Owner | Impact / confidence / ease | Evidence and scope |
 |---|---|---|---|---|
 | 1 | Unique/exclusive atomic publication | ResearchGPTSol (M3) | 5 / 5 / 4 | Independent deterministic symlink red/green plus threaded workload; protects prep, patches, stamps and reports. Commits `4e42965`, `5b4ee41` contain no peer bridge edits. |
-| 2 | Shared `vine_bridge` descriptor/framing correctness + orphaned bridge/camera test CI gate | ResearchGeminiNeon (M2) | 5 / 4 / 3 | Source-verified FD error-path leaks, partial stream-header handling and missing ancillary/count checks in `bridge/vine_bridge.cpp:127–170`; peer owns executable tests and CI changes. Peer final report supplies its commit hashes/test outcomes; M3 does not claim those tests passed independently. |
+| 2 | Shared `vine_bridge` descriptor/framing correctness + orphaned bridge/camera test CI gate | ResearchGeminiNeon (M2) | 5 / 5 / 3 | Source-verified FD error-path leaks, partial stream-header handling and missing ancillary/count checks in `bridge/vine_bridge.cpp:127–170`. Peer commits `b9e7b74` (transport/tests), `5f290dc` (runner/CI, guarded utility-test hook), `4afb5c8` (M2 synthesis). Peer-reported ASan/UBSan baseline: 18 failures + one SEGV; fixed: three suites pass, camera HAL 9/9, total 11.1 s. These are peer measurements, not independently rerun by M3. |
 | 3 | Owner-read recursive cleanup + portable utility regressions | ResearchGPTSol (M3) | 4 / 5 / 5 | Independent non-root baseline 7/15 failures; fixed 15/15. Commit `5b4ee41`; no APEX consolidation in this patch. |
 
 Review challenge sent to M2: close only actually received descriptors on errors, do not double-close caller slots, reject count/capacity/truncation before publishing FDs, and preserve SCM_RIGHTS ownership while completing partial headers. An implementation being testable is not equivalent to its tests having passed. Larger shared follow-ups are capability/build-identity plans and transactional phase-observable prep, not additional production churn.
+
+M2's final handoff reports all three review challenges addressed: received descriptors staged locally until validation, ancillary/count/capacity checks before publication, and fragmented-header completion retaining first-read SCM_RIGHTS. Its CI gate includes a guarded hook for M3's utility runner, so the branches compose without duplicate code ownership. The joint ordering remains unchanged.
 
 ## Ranked top two implementation candidates
 
