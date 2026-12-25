@@ -6,13 +6,13 @@
  * the whole app, guest and all. So this takes system_server's process
  * priorities on /dev/socket/lmkd and, once a second, kills the least
  * important guest app while
- *   - the apps' private memory is over the instance's budget (cached
- *     apps only), or
+ *   - the apps' proportional memory (Pss+SwapPss) is over the instance's
+ *     budget (cached apps only), or
  *   - the host runs low on memory (cached apps, then background ones).
  * Protocol: system/memory/lmkd/include/lmkd.h (Android 13).
  *
- *   vine_lmkd [--budget-mb N]        the socket comes from init
- *   vine_lmkd [--budget-mb N] PATH   listens on PATH itself (tests)
+ *   vine_lmkd [--budget-mb N] [--proc-root DIR]       socket comes from init
+ *   vine_lmkd [--budget-mb N] [--proc-root DIR] PATH  listens on PATH (tests)
  */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -41,20 +41,26 @@ enum {
 #define MAX_PROCS 2048
 
 enum {
-    ADJ_CACHED = 900,     /* CACHED_APP_MIN_ADJ */
-    ADJ_PREVIOUS = 700,   /* PREVIOUS_APP_ADJ: the last app, services, cached */
+    ADJ_CACHED = 900,           /* CACHED_APP_MIN_ADJ */
+    ADJ_PREVIOUS = 700,         /* PREVIOUS_APP_ADJ: the last app, services, cached */
     TICK_MS = 1000,
-    PRESSED_TICK_MS = 250, /* after a kill, look again soon */
+    PRESSED_TICK_MS = 250,      /* after a kill, look again soon */
+    SMAPS_TTL_MS = 5000,        /* min interval between smaps_rollup reads per pid */
+    SMAPS_BUDGET_PER_TICK = 16, /* max smaps_rollup reads per check_memory() tick */
 };
 
 struct proc {
     int32_t pid, uid, adj;
+    long kb;            /* last measured memory in KB, -1 if not yet measured */
+    int64_t sampled_ms; /* CLOCK_MONOTONIC ms of last measurement */
+    uint8_t no_smaps;   /* smaps_rollup unavailable/unreadable for this pid */
 };
 
 static struct proc procs[MAX_PROCS];
 static int nprocs;
 static int kill_count;
 static long page_kb;
+static const char *proc_root = "/proc";
 
 static struct proc *find(int32_t pid)
 {
@@ -69,38 +75,125 @@ static void forget(int32_t pid)
     if (p) *p = procs[--nprocs];
 }
 
-/* Resident memory not shared with other processes, in KB; -1 if gone */
-static long private_kb(int32_t pid)
+/* Return values for per-metric readers:
+ *   >= 0  measured KB
+ *   -1    file missing (ENOENT / ESRCH)
+ *   -2    file unreadable or missing expected field (try fallback)
+ */
+static long read_smaps_rollup_kb(int32_t pid)
 {
-    char path[32], buf[128];
-    snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);
+    char path[256], line[256];
+    int n = snprintf(path, sizeof path, "%s/%d/smaps_rollup", proc_root, (int)pid);
+    if (n < 0 || n >= (int)sizeof path) return -2;
     FILE *f = fopen(path, "re");
-    if (!f) return -1;
+    if (!f) return (errno == ENOENT || errno == ESRCH) ? -1 : -2;
+    long pss = -1, swap_pss = 0;
+    while (fgets(line, sizeof line, f)) {
+        long val;
+        if (sscanf(line, "Pss: %ld", &val) == 1) pss = val;
+        else if (sscanf(line, "SwapPss: %ld", &val) == 1) swap_pss = val;
+    }
+    fclose(f);
+    if (pss < 0) return -2;
+    return pss + swap_pss;
+}
+
+static long read_status_kb(int32_t pid)
+{
+    char path[256], line[256];
+    int n = snprintf(path, sizeof path, "%s/%d/status", proc_root, (int)pid);
+    if (n < 0 || n >= (int)sizeof path) return -2;
+    FILE *f = fopen(path, "re");
+    if (!f) return (errno == ENOENT || errno == ESRCH) ? -1 : -2;
+    long rss_anon = -1, vm_swap = 0;
+    while (fgets(line, sizeof line, f)) {
+        long val;
+        if (sscanf(line, "RssAnon: %ld", &val) == 1) rss_anon = val;
+        else if (sscanf(line, "VmSwap: %ld", &val) == 1) vm_swap = val;
+    }
+    fclose(f);
+    if (rss_anon < 0) return -2;
+    return rss_anon + vm_swap;
+}
+
+static long read_statm_kb(int32_t pid)
+{
+    char path[256], buf[128];
+    int n = snprintf(path, sizeof path, "%s/%d/statm", proc_root, (int)pid);
+    if (n < 0 || n >= (int)sizeof path) return -2;
+    FILE *f = fopen(path, "re");
+    if (!f) return (errno == ENOENT || errno == ESRCH) ? -1 : -2;
     long size = 0, resident = 0, shared = 0;
     int ok = fgets(buf, sizeof buf, f) && sscanf(buf, "%ld %ld %ld", &size, &resident, &shared) == 3;
     fclose(f);
-    if (!ok) return -1;
+    if (!ok) return -2;
     return resident > shared ? (resident - shared) * page_kb : 0;
 }
 
-/* MemAvailable and MemTotal in KB, 0 if unknown */
-static void host_memory(long *avail, long *total)
+static int proc_alive(int32_t pid)
 {
-    char line[128];
+    return kill(pid, 0) == 0 || errno != ESRCH;
+}
+
+/* Refresh p->kb using bounded smaps_rollup reads with status/statm fallbacks.
+ * Returns 0 if the process is gone, 1 if it should be kept. */
+static int sample_proc(struct proc *p, int64_t now, int *smaps_left)
+{
+    int stale = p->kb < 0 || (now - p->sampled_ms) >= SMAPS_TTL_MS;
+    if (!stale) return proc_alive(p->pid);
+
+    if (!p->no_smaps && *smaps_left > 0) {
+        (*smaps_left)--;
+        long kb = read_smaps_rollup_kb(p->pid);
+        if (kb >= 0) {
+            p->kb = kb;
+            p->sampled_ms = now;
+            return 1;
+        }
+        if (kb == -1 && !proc_alive(p->pid)) return 0;
+        p->no_smaps = 1;
+    }
+
+    if (p->no_smaps) {
+        long kb = read_status_kb(p->pid);
+        if (kb < 0 && !(kb == -1 && !proc_alive(p->pid)))
+            kb = read_statm_kb(p->pid);
+        if (kb >= 0) {
+            p->kb = kb;
+            p->sampled_ms = now;
+            return 1;
+        }
+        if (!proc_alive(p->pid)) return 0;
+        return 1;
+    }
+
+    /* smaps_rollup budget exhausted for this tick; keep cached kb if any */
+    return proc_alive(p->pid);
+}
+
+/* MemAvailable and MemTotal in KB, 0 if unknown; returns 1 if both were read */
+static int host_memory(long *avail, long *total)
+{
+    char path[256], line[128];
     *avail = *total = 0;
-    FILE *f = fopen("/proc/meminfo", "re");
-    if (!f) return;
+    int got_avail = 0, got_total = 0;
+    int n = snprintf(path, sizeof path, "%s/meminfo", proc_root);
+    if (n < 0 || n >= (int)sizeof path) return 0;
+    FILE *f = fopen(path, "re");
+    if (!f) return 0;
     while (fgets(line, sizeof line, f)) {
-        sscanf(line, "MemTotal: %ld", total);
-        sscanf(line, "MemAvailable: %ld", avail);
+        long val;
+        if (sscanf(line, "MemTotal: %ld", &val) == 1) { *total = val; got_total = 1; }
+        if (sscanf(line, "MemAvailable: %ld", &val) == 1) { *avail = val; got_avail = 1; }
     }
     fclose(f);
+    return got_avail && got_total;
 }
 
 /* The lowest adj that may be killed now, or INT32_MAX for none */
-static int32_t kill_floor(long budget_kb, long used_kb, long avail, long total)
+static int32_t kill_floor(long budget_kb, long used_kb, int have_host, long avail, long total)
 {
-    if (total > 0 && avail > 0) {
+    if (have_host && total > 0 && avail >= 0) {
         if (avail < total / 16) return ADJ_PREVIOUS;
         if (avail < total / 8) return ADJ_CACHED;
     }
@@ -115,31 +208,38 @@ static void send_ints(int fd, const int32_t *v, int n)
     (void)send(fd, out, (size_t)n * sizeof(int32_t), MSG_NOSIGNAL);
 }
 
+static int64_t now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 /* Kills one app if memory is short; true if it did */
 static int check_memory(long budget_kb, const int *subscribers, const struct pollfd *pfd, int n)
 {
+    const int64_t now = now_ms();
+    int smaps_left = SMAPS_BUDGET_PER_TICK;
     long used = 0;
     for (int i = 0; i < nprocs;) {
-        long kb = private_kb(procs[i].pid);
-        if (kb < 0) {
+        if (!sample_proc(&procs[i], now, &smaps_left)) {
             procs[i] = procs[--nprocs]; /* died without a PROCREMOVE yet */
             continue;
         }
-        used += kb;
+        if (procs[i].kb > 0) used += procs[i].kb;
         ++i;
     }
     long avail, total;
-    host_memory(&avail, &total);
-    const int32_t floor = kill_floor(budget_kb, used, avail, total);
+    int have_host = host_memory(&avail, &total);
+    const int32_t floor = kill_floor(budget_kb, used, have_host, avail, total);
     struct proc *victim = NULL;
-    long victim_kb = 0;
+    long victim_kb = -1;
     for (int i = 0; i < nprocs; ++i) {
         struct proc *p = &procs[i];
         if (p->adj < floor) continue;
-        long kb = private_kb(p->pid);
-        if (!victim || p->adj > victim->adj || (p->adj == victim->adj && kb > victim_kb)) {
+        if (!victim || p->adj > victim->adj || (p->adj == victim->adj && p->kb > victim_kb)) {
             victim = p;
-            victim_kb = kb;
+            victim_kb = p->kb;
         }
     }
     if (!victim || kill(victim->pid, SIGKILL) != 0) return 0;
@@ -164,8 +264,23 @@ static void handle(int fd, const int32_t *req, size_t len, int *subscribed)
     case LMK_PROCPRIO:
         if (cnt >= 4) {
             struct proc *p = find(v[1]);
-            if (!p && nprocs < MAX_PROCS) p = &procs[nprocs++];
-            if (p) *p = (struct proc){ v[1], v[2], v[3] };
+            if (!p && nprocs < MAX_PROCS) {
+                p = &procs[nprocs++];
+                p->pid = v[1];
+                p->uid = v[2];
+                p->adj = v[3];
+                p->kb = -1;
+                p->sampled_ms = 0;
+                p->no_smaps = 0;
+            } else if (p) {
+                if (p->uid != v[2]) {
+                    p->kb = -1;
+                    p->sampled_ms = 0;
+                    p->no_smaps = 0;
+                }
+                p->uid = v[2];
+                p->adj = v[3];
+            }
         }
         break;
     case LMK_PROCREMOVE:
@@ -206,12 +321,6 @@ static int open_socket(const char *path)
     return env ? atoi(env) : -1;
 }
 
-static int64_t now_ms(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-}
 
 int main(int argc, char **argv)
 {
@@ -219,6 +328,7 @@ int main(int argc, char **argv)
     const char *path = NULL;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "--budget-mb") && i + 1 < argc) budget_kb = atol(argv[++i]) * 1024;
+        else if (!strcmp(argv[i], "--proc-root") && i + 1 < argc) proc_root = argv[++i];
         else path = argv[i];
     }
     page_kb = sysconf(_SC_PAGESIZE) / 1024;
