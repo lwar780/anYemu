@@ -14,11 +14,14 @@ namespace vine::sensors {
 
 // Event.EventPayload is a tagged union: int8 tag, padding to 8, then the value.
 // SensorService aborts on a tag that does not match the sensor type.
+// Indices are the union's declaration order in Event.aidl (frozen for v2/v3).
 enum class PayloadTag : int8_t {
     kVec3 = 0,
     kVec4 = 1,
+    kUncal = 2,
     kMeta = 3,
     kScalar = 4,
+    kData = 10,  // Data { float[16] values }: rotation vector and similar
 };
 
 struct EventFrame {
@@ -37,6 +40,9 @@ struct EventFrame {
         } vec4;
         float scalar;
         int32_t meta_what;
+        struct {
+            float values[16];  // EventPayload::Data
+        } data;
         uint8_t raw[72];    // largest member: AdditionalInfo
     } value;
 };

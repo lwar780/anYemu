@@ -310,10 +310,11 @@ void test_rotation_vector_and_vec4() {
     assert(h.collect(1000 * kMs) == 1);
     const EventFrame& e = h.events[0];
     assert(e.sensor_type == kSensorTypeRotationVector);
-    assert(e.tag == PayloadTag::kVec4);
+    assert(e.tag == PayloadTag::kData);
     assert(e.timestamp == 1000 * kMs);
-    assert(e.value.vec4.x == 0.1f && e.value.vec4.y == 0.2f &&
-           e.value.vec4.z == 0.3f && e.value.vec4.w == 0.9f);
+    assert(e.value.data.values[0] == 0.1f && e.value.data.values[1] == 0.2f &&
+           e.value.data.values[2] == 0.3f && e.value.data.values[3] == 0.9f &&
+           e.value.data.values[4] == 0.05f);
 }
 
 void fill_shm_checksums(ShmHeader* hdr, ShmSlot* slots, uint32_t count) {

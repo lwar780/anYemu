@@ -25,6 +25,13 @@ constexpr SensorTraits kTraits[] = {
 
 // SensorStatus: UNRELIABLE 0 .. ACCURACY_HIGH 3, NO_CONTACT -1; same values as
 // SensorManager.SENSOR_STATUS_* on the host.
+// Rotation vector events carry EventPayload::Data (up to 5 floats: x,y,z,w,
+// heading accuracy); the extra values must not be trimmed to the three-axis
+// shape used for presence checks.
+bool is_data_payload_type(int32_t type) {
+    return type == kSensorTypeRotationVector || type == kSensorTypeGeomagneticRotationVector;
+}
+
 int8_t to_status(int32_t accuracy) {
     return static_cast<int8_t>(std::clamp(accuracy, -1, 3));
 }
@@ -106,6 +113,8 @@ void SensorEngine::update(const SensorsSnapshot& snapshot, int64_t now_ns) {
         s.sample = sample;
         if (!sample.present || sample.values.size() < s.traits->value_count) {
             s.sample.values.clear();
+        } else if (is_data_payload_type(s.traits->type)) {
+            s.sample.values.resize(std::min<size_t>(s.sample.values.size(), 16));
         } else {
             s.sample.values.resize(s.traits->value_count);
         }
@@ -143,12 +152,21 @@ bool SensorEngine::collect(int64_t now_ns, const Sink& sink) {
             timestamp = s.sample.timestamp_ns;
         }
 
-        const PayloadTag tag = s.traits->value_count == 4
-                                   ? PayloadTag::kVec4
-                                   : (s.traits->value_count == 3 ? PayloadTag::kVec3
-                                                                 : PayloadTag::kScalar);
+        // Rotation vector is EventPayload::Data (float[16] values) in the AIDL
+        // definition; Vec4 is only for GAME_ROTATION_VECTOR. SensorService
+        // aborts on the wrong tag.
+        const bool data_payload = is_data_payload_type(s.traits->type);
+        const PayloadTag tag = data_payload
+                                   ? PayloadTag::kData
+                                   : (s.traits->value_count == 4
+                                          ? PayloadTag::kVec4
+                                          : (s.traits->value_count == 3 ? PayloadTag::kVec3
+                                                                        : PayloadTag::kScalar));
         EventFrame f = make_frame(handle, s.traits->type, timestamp, tag);
-        if (s.traits->value_count == 4) {
+        if (data_payload) {
+            const size_t n = std::min<size_t>(s.sample.values.size(), 16);
+            for (size_t i = 0; i < n; ++i) f.value.data.values[i] = s.sample.values[i];
+        } else if (s.traits->value_count == 4) {
             f.value.vec4 = {s.sample.values[0], s.sample.values[1],
                             s.sample.values[2], s.sample.values[3]};
         } else if (s.traits->value_count == 3) {

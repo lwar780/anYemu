@@ -405,6 +405,23 @@
         "ro.apex.updatable=false",
         "dalvik.vm.heapsize=512m"
       ]
+    },
+    "derpfest": {
+      "match": [
+        "derpfest",
+        "DerpFest"
+      ],
+      "sync_timezone": true,
+      "disable_packages": [
+        "com.qti.phone",
+        "com.qualcomm.qti.telephonyservice",
+        "com.android.phone",
+        "com.android.bluetooth"
+      ],
+      "notes": "DerpFest 17 GSI over the A17 Samsung-style vendor: its simulated Bluetooth 1.1 HAL (RootCanal, ASan) aborts on boot and, when absent, system_server's GD HCI backend aborts with 'Unable to get a Bluetooth service after 500ms' once bluetooth is enabled. Disable the bluetooth package and the vendor bluetooth-1-1 service.",
+      "init_disable_services": [
+        "vendor.bluetooth-1-1"
+      ]
     }
   }
 }

@@ -13,6 +13,7 @@ constexpr int32_t kSensorTypeGyroscope = 4;
 constexpr int32_t kSensorTypeLight = 5;
 constexpr int32_t kSensorTypeProximity = 8;
 constexpr int32_t kSensorTypeRotationVector = 11;
+constexpr int32_t kSensorTypeGeomagneticRotationVector = 20;
 
 struct SensorSample {
     int32_t handle = 0;
