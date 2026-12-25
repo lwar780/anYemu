@@ -725,11 +725,13 @@ enum StandardMetadataValue : int64_t {
     kMetadataUsage = 9,
     kMetadataAllocationSize = 10,
     kMetadataProtectedContent = 11,
+    /* Values below follow android.hardware.graphics.common.StandardMetadataType.aidl */
+    kMetadataCompression = 12,
+    kMetadataInterlaced = 13,
+    kMetadataChromaSiting = 14,
+    kMetadataPlaneLayouts = 15,
+    kMetadataCrop = 16,
     kMetadataDataspace = 17,
-    kMetadataCompression = 18,
-    kMetadataInterlaced = 19,
-    kMetadataChromaSiting = 20,
-    kMetadataPlaneLayouts = 21,
     kMetadataStride = 23,
 };
 
