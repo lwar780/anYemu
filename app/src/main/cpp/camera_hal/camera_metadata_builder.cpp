@@ -453,6 +453,12 @@ std::vector<uint8_t> build_characteristics_metadata(const CameraInfo& info) {
     if (info.jpeg_max_size > 0) {
         b.set_i32(TAG_JPEG_MAX_SIZE, info.jpeg_max_size);
     }
+    // Camera1 clients (Camera2-Parameters::initialize) require at least one
+    // entry; 0x0 means "no thumbnail is available".
+    {
+        const int32_t thumb_sizes[] = {0, 0, 320, 240};
+        b.set_i32(TAG_JPEG_AVAILABLE_THUMBNAIL_SIZES, thumb_sizes, 4);
+    }
 
     // AE / AF / AWB / control modes and ranges
     if (!info.ae_available_modes.empty()) {

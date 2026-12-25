@@ -84,6 +84,7 @@ enum CameraMetadataTag : uint32_t {
     TAG_JPEG_QUALITY                         = 0x00070004u,
     TAG_JPEG_THUMBNAIL_QUALITY               = 0x00070005u,
     TAG_JPEG_THUMBNAIL_SIZE                  = 0x00070006u,
+    TAG_JPEG_AVAILABLE_THUMBNAIL_SIZES       = 0x00070007u,
     TAG_JPEG_MAX_SIZE                        = 0x00070008u,
 
     // ANDROID_LENS (section 8 << 16)
