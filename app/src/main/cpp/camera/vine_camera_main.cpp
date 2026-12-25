@@ -553,7 +553,12 @@ struct CameraBridge {
 
     void stop_repeating() {
         std::lock_guard<std::recursive_mutex> api(api_mu);
-        if (session && repeating_active) {
+        bool was_repeating = false;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            was_repeating = repeating_active;
+        }
+        if (session && was_repeating) {
             ACameraCaptureSession_stopRepeating(session);
         }
         if (repeating_req && repeating_target) {
@@ -1545,6 +1550,7 @@ struct CameraBridge {
                 pending_frame.reset();
             } else if (!ok) {
                 out_err = "capture timed out";
+                metadata_ready = false;
                 pending_frame.reset();
                 return -ETIMEDOUT;
             } else if (pending_frame.failed) {
@@ -1643,7 +1649,27 @@ void handle_client(int client_fd, CameraBridge& bridge) {
             continue;
         }
 
-        LOGI("camera request opcode=%u len=%u", hdr.opcode, hdr.payload_len);
+        if (hdr.opcode == VINE_CAM_CAPTURE) {
+            static auto last_cap_log = std::chrono::steady_clock::time_point{};
+            static uint64_t suppressed_cap = 0;
+            const auto now = std::chrono::steady_clock::now();
+            if (last_cap_log.time_since_epoch().count() == 0 ||
+                now - last_cap_log >= std::chrono::seconds(1)) {
+                if (suppressed_cap > 0) {
+                    LOGI("camera request opcode=%u len=%u (suppressed=%llu)",
+                         hdr.opcode, hdr.payload_len,
+                         static_cast<unsigned long long>(suppressed_cap));
+                } else {
+                    LOGI("camera request opcode=%u len=%u", hdr.opcode, hdr.payload_len);
+                }
+                last_cap_log = now;
+                suppressed_cap = 0;
+            } else {
+                ++suppressed_cap;
+            }
+        } else {
+            LOGI("camera request opcode=%u len=%u", hdr.opcode, hdr.payload_len);
+        }
         switch (hdr.opcode) {
             case VINE_CAM_LIST: {
                 int32_t err = 0;

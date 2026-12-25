@@ -195,13 +195,27 @@ private:
                   const void* req_payload, uint32_t req_len,
                   std::string& resp_payload,
                   int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
-                  std::string* err);
+                  std::string* err, bool allow_auto_connect = true);
+    bool transact_locked(uint16_t subsys, uint16_t opcode,
+                         const void* req_payload, uint32_t req_len,
+                         std::string& resp_payload,
+                         int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
+                         std::string* err, bool allow_auto_connect);
+    bool open_camera_locked(const std::string& camera_id, std::string* err);
+    bool configure_stream_locked(const StreamConfig& req, StreamConfig* out_actual,
+                                 std::string* err);
+    bool recover_session_locked(bool include_stream, std::string* err);
+    static bool is_session_lost_error(const std::string& err);
 
     std::string socket_path_;
     mutable std::mutex io_mu_;
     int fd_ = -1;
     int io_timeout_ms_ = kDefaultIoTimeoutMs;
     uint32_t next_seq_ = 1;
+    std::string active_camera_id_;
+    StreamConfig active_stream_cfg_{};
+    bool has_active_stream_ = false;
+    bool recovery_attempted_ = false;
 };
 
 }  // namespace vine::camera

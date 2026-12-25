@@ -534,13 +534,35 @@ bool VineCameraClient::ensure_connected_locked(std::string* err) {
     return connect_locked(err);
 }
 
+bool VineCameraClient::is_session_lost_error(const std::string& err) {
+    return err.find("camera stream not configured") != std::string::npos ||
+           err.find("no camera device open") != std::string::npos ||
+           err.find("CAMERA_DISCONNECTED:") != std::string::npos ||
+           err.find("CAMERA_DEVICE_ERROR:") != std::string::npos ||
+           err.find("session not connected") != std::string::npos ||
+           err.find("vine_bridge server closed connection") != std::string::npos;
+}
+
 bool VineCameraClient::transact(uint16_t subsys, uint16_t opcode,
                                 const void* req_payload, uint32_t req_len,
                                 std::string& resp_payload,
                                 int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
-                                std::string* err) {
+                                std::string* err, bool allow_auto_connect) {
     std::lock_guard<std::mutex> lk(io_mu_);
-    if (!ensure_connected_locked(err)) return false;
+    return transact_locked(subsys, opcode, req_payload, req_len, resp_payload,
+                           resp_fds, resp_fd_cap, out_nfds, err, allow_auto_connect);
+}
+
+bool VineCameraClient::transact_locked(uint16_t subsys, uint16_t opcode,
+                                       const void* req_payload, uint32_t req_len,
+                                       std::string& resp_payload,
+                                       int* resp_fds, uint16_t resp_fd_cap, uint16_t* out_nfds,
+                                       std::string* err, bool allow_auto_connect) {
+    if (!allow_auto_connect && fd_ < 0) {
+        if (err) *err = "session not connected";
+        return false;
+    }
+    if (allow_auto_connect && !ensure_connected_locked(err)) return false;
 
     const uint32_t seq = next_seq_++;
     if (vine_bridge_send(fd_, subsys, opcode, 0, seq, req_payload, req_len, nullptr, 0) != 0) {
@@ -634,22 +656,32 @@ bool VineCameraClient::list_cameras(std::vector<CameraInfo>& out_cameras,
     return true;
 }
 
-bool VineCameraClient::open_camera(const std::string& camera_id, std::string* err) {
+bool VineCameraClient::open_camera_locked(const std::string& camera_id, std::string* err) {
     const auto open_once = [&] {
         std::string resp;
-        return transact(VINE_SUBSYS_CAMERA, VINE_CAM_OPEN,
-                        camera_id.data(), static_cast<uint32_t>(camera_id.size()),
-                        resp, nullptr, 0, nullptr, err);
+        return transact_locked(VINE_SUBSYS_CAMERA, VINE_CAM_OPEN,
+                               camera_id.data(), static_cast<uint32_t>(camera_id.size()),
+                               resp, nullptr, 0, nullptr, err, /*allow_auto_connect=*/true);
     };
     if (open_once()) return true;
     // The host daemon may have restarted since the last request. Opening is the
     // first step of a session, so repeating it on a new connection is safe.
-    if (is_connected() || !connect(err)) return false;
+    if (fd_ >= 0 || !connect_locked(err)) return false;
     return open_once();
 }
 
-bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* out_actual,
-                                        std::string* err) {
+bool VineCameraClient::open_camera(const std::string& camera_id, std::string* err) {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    if (!open_camera_locked(camera_id, err)) return false;
+    active_camera_id_ = camera_id;
+    active_stream_cfg_ = StreamConfig{};
+    has_active_stream_ = false;
+    recovery_attempted_ = false;
+    return true;
+}
+
+bool VineCameraClient::configure_stream_locked(const StreamConfig& req, StreamConfig* out_actual,
+                                               std::string* err) {
     std::ostringstream oss;
     oss << "{\"width\":" << req.width
         << ",\"height\":" << req.height
@@ -659,9 +691,9 @@ bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* o
     const std::string body = oss.str();
 
     std::string resp;
-    if (!transact(VINE_SUBSYS_CAMERA, VINE_CAM_CONFIGURE,
-                  body.data(), static_cast<uint32_t>(body.size()),
-                  resp, nullptr, 0, nullptr, err)) {
+    if (!transact_locked(VINE_SUBSYS_CAMERA, VINE_CAM_CONFIGURE,
+                         body.data(), static_cast<uint32_t>(body.size()),
+                         resp, nullptr, 0, nullptr, err, /*allow_auto_connect=*/false)) {
         return false;
     }
     if (out_actual && !parse_stream_config_json(resp, *out_actual)) {
@@ -669,6 +701,52 @@ bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* o
         return false;
     }
     return true;
+}
+
+bool VineCameraClient::recover_session_locked(bool include_stream, std::string* err) {
+    if (active_camera_id_.empty()) {
+        if (err) *err = "no active camera to reopen";
+        return false;
+    }
+    if (fd_ < 0 && !connect_locked(err)) return false;
+    if (!open_camera_locked(active_camera_id_, err)) return false;
+    if (include_stream) {
+        if (!has_active_stream_) {
+            if (err) *err = "no active stream to reconfigure";
+            return false;
+        }
+        StreamConfig actual{};
+        if (!configure_stream_locked(active_stream_cfg_, &actual, err)) return false;
+    }
+    return true;
+}
+
+bool VineCameraClient::configure_stream(const StreamConfig& req, StreamConfig* out_actual,
+                                        std::string* err) {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    std::string local_err;
+    if (configure_stream_locked(req, out_actual, &local_err)) {
+        active_stream_cfg_ = req;
+        has_active_stream_ = true;
+        recovery_attempted_ = false;
+        return true;
+    }
+    if ((fd_ < 0 || is_session_lost_error(local_err)) &&
+        !active_camera_id_.empty() && !recovery_attempted_) {
+        recovery_attempted_ = true;
+        std::string rec_err;
+        if (recover_session_locked(/*include_stream=*/false, &rec_err) &&
+            configure_stream_locked(req, out_actual, &rec_err)) {
+            active_stream_cfg_ = req;
+            has_active_stream_ = true;
+            recovery_attempted_ = false;
+            return true;
+        }
+        if (err) *err = rec_err.empty() ? local_err : rec_err;
+        return false;
+    }
+    if (err) *err = local_err;
+    return false;
 }
 
 bool VineCameraClient::capture_one(const CaptureRequest& req, CapturedFrame& out_frame,
@@ -726,36 +804,67 @@ bool VineCameraClient::capture_one(const CaptureRequest& req, CapturedFrame& out
     oss << '}';
     const std::string body = oss.str();
 
-    std::string resp;
-    int fds[VINE_BRIDGE_MAX_FDS]{};
-    for (int& f : fds) f = -1;
-    uint16_t nfds = 0;
-    if (!transact(VINE_SUBSYS_CAMERA, VINE_CAM_CAPTURE,
-                  body.data(), static_cast<uint32_t>(body.size()),
-                  resp, fds, VINE_BRIDGE_MAX_FDS, &nfds, err)) {
-        return false;
-    }
-    if (nfds < 1 || fds[0] < 0) {
-        vine_bridge_close_fds(fds, nfds);
-        if (err) *err = "VINE_CAM_CAPTURE response missing frame memfd";
-        return false;
-    }
-    if (nfds > 1) {
-        vine_bridge_close_fds(fds + 1, static_cast<unsigned short>(nfds - 1));
+    std::lock_guard<std::mutex> lk(io_mu_);
+    const auto capture_attempt = [&](std::string& attempt_err) -> bool {
+        std::string resp;
+        int fds[VINE_BRIDGE_MAX_FDS]{};
+        for (int& f : fds) f = -1;
+        uint16_t nfds = 0;
+        if (!transact_locked(VINE_SUBSYS_CAMERA, VINE_CAM_CAPTURE,
+                             body.data(), static_cast<uint32_t>(body.size()),
+                             resp, fds, VINE_BRIDGE_MAX_FDS, &nfds, &attempt_err,
+                             /*allow_auto_connect=*/false)) {
+            return false;
+        }
+        if (nfds < 1 || fds[0] < 0) {
+            vine_bridge_close_fds(fds, nfds);
+            attempt_err = "VINE_CAM_CAPTURE response missing frame memfd";
+            return false;
+        }
+        if (nfds > 1) {
+            vine_bridge_close_fds(fds + 1, static_cast<unsigned short>(nfds - 1));
+        }
+        if (!parse_frame_metadata_json(resp, out_frame)) {
+            ::close(fds[0]);
+            attempt_err = "failed to parse VINE_CAM_CAPTURE metadata JSON";
+            return false;
+        }
+        out_frame.memfd = fds[0];
+        return true;
+    };
+
+    std::string local_err;
+    if (capture_attempt(local_err)) {
+        recovery_attempted_ = false;
+        return true;
     }
 
-    if (!parse_frame_metadata_json(resp, out_frame)) {
-        ::close(fds[0]);
-        if (err) *err = "failed to parse VINE_CAM_CAPTURE metadata JSON";
+    if ((fd_ < 0 || is_session_lost_error(local_err)) &&
+        !active_camera_id_.empty() && has_active_stream_ && !recovery_attempted_) {
+        recovery_attempted_ = true;
+        std::string rec_err;
+        if (recover_session_locked(/*include_stream=*/true, &rec_err) &&
+            capture_attempt(rec_err)) {
+            recovery_attempted_ = false;
+            return true;
+        }
+        if (err) *err = rec_err.empty() ? local_err : rec_err;
         return false;
     }
-    out_frame.memfd = fds[0];
-    return true;
+    if (err) *err = local_err;
+    return false;
 }
 
 bool VineCameraClient::close_camera(std::string* err) {
+    std::lock_guard<std::mutex> lk(io_mu_);
+    active_camera_id_.clear();
+    active_stream_cfg_ = StreamConfig{};
+    has_active_stream_ = false;
+    recovery_attempted_ = false;
+    if (fd_ < 0) return true;
     std::string resp;
-    return transact(VINE_SUBSYS_CAMERA, VINE_CAM_CLOSE, nullptr, 0, resp, nullptr, 0, nullptr, err);
+    return transact_locked(VINE_SUBSYS_CAMERA, VINE_CAM_CLOSE, nullptr, 0, resp,
+                           nullptr, 0, nullptr, err, /*allow_auto_connect=*/false);
 }
 
 bool VineCameraClient::parse_camera_list_json(const std::string& json,

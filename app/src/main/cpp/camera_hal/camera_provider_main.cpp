@@ -37,7 +37,9 @@
 #include <map>
 #include <cerrno>
 #include <cstdio>
+#include <chrono>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
@@ -139,10 +141,17 @@ int32_t map_host_error_to_status(const std::string& err) {
 }
 
 bool is_device_lost_error(const std::string& err) {
-    return err.rfind("CAMERA_DISCONNECTED:", 0) == 0 ||
-           err.rfind("CAMERA_DISABLED:", 0) == 0 ||
-           err.rfind("CAMERA_IN_USE:", 0) == 0 ||
-           err.rfind("PERMISSION_DENIED:", 0) == 0;
+    return err.find("CAMERA_DISCONNECTED:") != std::string::npos ||
+           err.find("CAMERA_DEVICE_ERROR:") != std::string::npos ||
+           err.find("CAMERA_DISABLED:") != std::string::npos ||
+           err.find("CAMERA_IN_USE:") != std::string::npos ||
+           err.find("PERMISSION_DENIED:") != std::string::npos ||
+           err.find("camera stream not configured") != std::string::npos ||
+           err.find("no camera device open") != std::string::npos ||
+           err.find("session not connected") != std::string::npos ||
+           err.find("vine_bridge server closed connection") != std::string::npos ||
+           err.find("vine_bridge_recv timed out") != std::string::npos ||
+           err.find("vine_bridge_send timed out") != std::string::npos;
 }
 
 // TorchModeStatus
@@ -1250,12 +1259,16 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 return write_service_error(out, kStatusIllegalArgument, "null StreamConfiguration");
             }
             int32_t cfg_size = 0;
-            AParcel_readInt32(in, &cfg_size);
+            if (AParcel_readInt32(in, &cfg_size) != STATUS_OK || cfg_size < 4) {
+                LOGE("configureStreams: failed to read StreamConfiguration size (%d)", cfg_size);
+                return write_service_error(out, kStatusIllegalArgument, "invalid StreamConfiguration size");
+            }
             int32_t num_streams = 0;
-            if (AParcel_readInt32(in, &num_streams) != STATUS_OK || num_streams <= 0) {
-                LOGE("configureStreams: empty stream list (size=%d n=%d rc=%d)", cfg_size, num_streams,
-                     static_cast<int>(num_streams));
-                return write_service_error(out, kStatusIllegalArgument, "empty stream list");
+            const binder_status_t nst = AParcel_readInt32(in, &num_streams);
+            if (nst != STATUS_OK || num_streams <= 0 || num_streams > 64) {
+                LOGE("configureStreams: invalid stream list (size=%d n=%d rc=%d)", cfg_size,
+                     num_streams, static_cast<int>(nst));
+                return write_service_error(out, kStatusIllegalArgument, "invalid stream list");
             }
             LOGI("configureStreams enter: non_null=%d cfg_size=%d num_streams=%d", non_null, cfg_size,
                  num_streams);
@@ -1264,23 +1277,35 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
             parsed.reserve(static_cast<size_t>(num_streams));
             for (int32_t i = 0; i < num_streams; ++i) {
                 int32_t sn = 0;
-                AParcel_readInt32(in, &sn);
+                if (AParcel_readInt32(in, &sn) != STATUS_OK) {
+                    LOGE("configureStreams: failed to read null marker for stream %d", i);
+                    return write_service_error(out, kStatusIllegalArgument, "truncated stream entry");
+                }
                 if (sn == 0) continue;
                 const int32_t s_start = AParcel_getDataPosition(in);
                 int32_t s_size = 0;
-                AParcel_readInt32(in, &s_size);
+                if (AParcel_readInt32(in, &s_size) != STATUS_OK || s_size < 4) {
+                    LOGE("configureStreams: failed to read size for stream %d (s_size=%d)", i, s_size);
+                    return write_service_error(out, kStatusIllegalArgument, "invalid stream parcel size");
+                }
 
                 ConfiguredStream cs;
-                AParcel_readInt32(in, &cs.id);
                 int32_t stream_type = 0;
-                AParcel_readInt32(in, &stream_type);
-                AParcel_readInt32(in, &cs.width);
-                AParcel_readInt32(in, &cs.height);
-                AParcel_readInt32(in, &cs.format);
-                AParcel_readInt64(in, &cs.usage);
-                AParcel_readInt32(in, &cs.data_space);
-                if (s_size >= 4) {
-                    AParcel_setDataPosition(in, s_start + s_size);
+                if (AParcel_readInt32(in, &cs.id) != STATUS_OK ||
+                    AParcel_readInt32(in, &stream_type) != STATUS_OK ||
+                    AParcel_readInt32(in, &cs.width) != STATUS_OK ||
+                    AParcel_readInt32(in, &cs.height) != STATUS_OK ||
+                    AParcel_readInt32(in, &cs.format) != STATUS_OK ||
+                    AParcel_readInt64(in, &cs.usage) != STATUS_OK ||
+                    AParcel_readInt32(in, &cs.data_space) != STATUS_OK) {
+                    LOGE("configureStreams: failed to read fields for stream %d", i);
+                    return write_service_error(out, kStatusIllegalArgument, "truncated stream fields");
+                }
+                if (s_start < 0 || s_start > std::numeric_limits<int32_t>::max() - s_size ||
+                    AParcel_setDataPosition(in, s_start + s_size) != STATUS_OK) {
+                    LOGE("configureStreams: failed to advance past stream %d (start=%d size=%d)",
+                         i, s_start, s_size);
+                    return write_service_error(out, kStatusIllegalArgument, "bad stream parcel offset");
                 }
                 parsed.push_back(cs);
             }
@@ -1617,7 +1642,28 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 }
 
                 if (!cap_ok) {
-                    LOGW("capture_one frame=%d failed: %s", frame_number, cap_err.c_str());
+                    {
+                        static std::mutex log_mu;
+                        static auto last_log = std::chrono::steady_clock::time_point{};
+                        static uint64_t suppressed = 0;
+                        const auto now = std::chrono::steady_clock::now();
+                        std::lock_guard<std::mutex> llk(log_mu);
+                        if (last_log.time_since_epoch().count() == 0 ||
+                            now - last_log >= std::chrono::seconds(1)) {
+                            if (suppressed > 0) {
+                                LOGW("capture_one frame=%d failed: %s (suppressed=%llu)",
+                                     frame_number, cap_err.c_str(),
+                                     static_cast<unsigned long long>(suppressed));
+                            } else {
+                                LOGW("capture_one frame=%d failed: %s", frame_number,
+                                     cap_err.c_str());
+                            }
+                            last_log = now;
+                            suppressed = 0;
+                        } else {
+                            ++suppressed;
+                        }
+                    }
                     for (auto& b : bufs) {
                         b.status = kBufferStatusError;
                         b.buf = {};
