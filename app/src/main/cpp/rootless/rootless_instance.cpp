@@ -396,8 +396,10 @@ bool Instance::start(std::string* error) {
             return false;
         }
     }
+    if (!acquire_lock(error)) return false;
     if (!mkdirs(layout_.logs)) {
         if (error) *error = "could not create " + layout_.logs;
+        release_lock();
         return false;
     }
     error_.clear();
@@ -426,6 +428,7 @@ bool Instance::start(std::string* error) {
     if (log >= 0) close(log);
     if (prep_pid_ < 0) {
         if (error) *error = std::string("fork: ") + strerror(errno);
+        release_lock();
         return false;
     }
     state_ = State::Booting;
@@ -813,6 +816,53 @@ void Instance::teardown() {
     input_fd_ = -1;
     init_pid_ = -1;
     phase_ = Phase::Idle;
+    release_lock();
+}
+
+// One owner per instance. The lock is a file in rootless/ holding the helper's
+// pid: a second helper (a manual hot-helper next to the app's) refuses to start
+// the same instance instead of booting a duplicate init tree. A lock whose pid
+// is gone is stale and is taken over.
+bool Instance::acquire_lock(std::string* error) {
+    if (lock_held_) return true;
+    if (!mkdirs(layout_.work)) {
+        if (error) *error = "could not create " + layout_.work;
+        return false;
+    }
+    lock_path_ = layout_.work + "/instance.lock";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const int fd = open(lock_path_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            const std::string body = std::to_string((long)getpid()) + "\n";
+            (void)!write(fd, body.data(), body.size());
+            close(fd);
+            lock_held_ = true;
+            return true;
+        }
+        if (errno != EEXIST) {
+            if (error) *error = "instance lock " + lock_path_ + ": " + strerror(errno);
+            return false;
+        }
+        pid_t owner = 0;
+        if (FILE* f = fopen(lock_path_.c_str(), "re")) {
+            if (fscanf(f, "%d", &owner) != 1) owner = 0;
+            fclose(f);
+        }
+        const bool alive = owner > 1 && owner != getpid() && (kill(owner, 0) == 0 || errno == EPERM);
+        if (alive) {
+            if (error) *error = "instance is locked by helper pid " + std::to_string((long)owner);
+            return false;
+        }
+        unlink(lock_path_.c_str());
+    }
+    if (error) *error = "could not take the instance lock " + lock_path_;
+    return false;
+}
+
+void Instance::release_lock() {
+    if (!lock_held_) return;
+    unlink(lock_path_.c_str());
+    lock_held_ = false;
 }
 
 void Instance::stop() {

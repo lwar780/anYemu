@@ -74,6 +74,10 @@ private:
 
     void fail(const std::string& why);
     void teardown();
+    // One owner per instance: a lock file with the helper's pid so two
+    // helpers (the app's and a manual one) cannot boot the same instance.
+    bool acquire_lock(std::string* error);
+    void release_lock();
     bool launch_services(std::string* error);
     bool launch_init(std::string* error);
     std::vector<std::string> exec_argv(const std::vector<std::string>& argv) const;
@@ -92,6 +96,8 @@ private:
     pid_t prep_pid_ = -1, binderd_pid_ = -1, wl_pid_ = -1, pulse_pid_ = -1, camera_pid_ = -1, kumquat_pid_ = -1, keeper_pid_ = -1, init_pid_ = -1;
     std::vector<pid_t> detached_;
     int input_fd_ = -1;
+    std::string lock_path_;
+    bool lock_held_ = false;
 };
 
 const char* state_name(Instance::State s);
