@@ -2498,6 +2498,18 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         /* IPCThreadState::shutdown() sets gShutdown; let self() still
          * rebuild the TLS key/state in this (forked) process. */
         (void)patch_at(libbinder, 0x51d1c, tbnz_gshut, nop, 4);
+        /* self() is also inlined into writeInterfaceToken, enforceInterface,
+         * BpBinder::transact and others, so the NOP above misses most callers:
+         * they still saw gShutdown and got a null state (SIGSEGV at 0x21 right
+         * after fork, reported as "start timeout"). Make shutdown() free only
+         * the thread's state: do not set gShutdown, delete the TLS key or
+         * clear gHaveTLS. Every copy then builds a fresh state. */
+        static const unsigned char strb_gshut[4]  = {0x09, 0xd1, 0x0e, 0x39};
+        static const unsigned char bl_key_del[4]  = {0x52, 0xb1, 0x00, 0x94};
+        static const unsigned char stlrb_have[4]  = {0x9f, 0xfe, 0x9f, 0x08};
+        (void)patch_at(libbinder, 0x90ab8, strb_gshut, nop, 4);
+        (void)patch_at(libbinder, 0x90af8, bl_key_del, nop, 4);
+        (void)patch_at(libbinder, 0x90afc, stlrb_have, nop, 4);
     }
     // Vivo's vibration JNI natives (SetTriggerVibrateIntensity,
     // getVibrationInfo) call android::getExtensionVibService(), which blocks
