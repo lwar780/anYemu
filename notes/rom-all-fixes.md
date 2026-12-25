@@ -113,3 +113,36 @@ See `docs/originos-bringup.md` for box URLs, CI workflow (`boxes=originos`), and
 - **NetworkStack & `vold` post-fix verification**: Confirm `NETLINK_GENERIC` stub (`3f95cf9`) resolves the `Lost network stack` crash loop and `NETLINK_SEC_FS_PROTO` stub (`a8be75f`) stops `vold` `FsHandlerThread` CPU spin on a fresh boot. **Unverified.**
 - **Clean-instance fold-in**: `docs/bringup-rigor.md` fold-in checklist for `oneui`, `coloros`, and `nothing` is still unchecked; verify all committed fixes reproduce from a fresh instance with zero manual rootfs edits.
 - **Snapshots / COW**: Not supported yet in rootless mode (see `docs/rootless.md:79,249`). **Deferred.**
+
+---
+
+## 5. DerpFest 17 (A17 GSI) camera + Bluetooth chain (2026-12-25)
+
+Boot with the shared A17 Samsung-style vendor, `debug/experimental_hals` set, `build-238`:
+
+1. cameraserver saw 0 devices → guest camera provider AIDL transaction codes were off
+   (`getCameraDeviceInterface` / `getConcurrentCameraIds` / `notify` swapped). Fixed in `camera_provider_main.cpp`.
+2. `Malformed camera metadata`: every out-of-line camera metadata entry needs 8-byte
+   alignment and padded size (`DATA_ALIGNMENT`). Fixed in `camera_metadata_builder.cpp`.
+3. `SensorService` abort `Event.h:699 ... Tag::data assertion` → AIDL rotation vector uses
+   `EventPayload::Data { float[16] values }` (tag 10), not `Vec4`. Fixed in `sensor_engine.cpp`
+   (keeps up to 16 sample values for rotation vector types 11 / 20). This abort crashed
+   system_server every boot (looked like "display flicker").
+4. CameraX NPE `CameraMetadataNative.getPhysicalCameraIds` (`Attempt to get length of null array`) →
+   host camera advertises `LOGICAL_MULTI_CAMERA` (11) but the guest HAL has no
+   `LOGICAL_MULTI_CAMERA_PHYSICAL_IDS`. Strip capability 11 in `camera_metadata_builder.cpp`.
+5. Bluetooth: vendor `android.hardware.bluetooth@1.1-service.sim` (RootCanal, ASan) aborts on
+   boot; without it system_server's GD HCI backend fatal-asserts (`hci_backend_hidl.cc:129`);
+   removing `com.android.bluetooth` makes `BluetoothComponent.validateServiceInfo` fatal.
+   Fix: new profile field `remove_features` (`rootless_profile.*`, `rootless_prep.cpp`)
+   strips `<feature name="android.hardware.bluetooth"/>` lines from the guest permission XMLs;
+   DerpFest profile also `init_disable_services: ["vendor.bluetooth-1-1"]`.
+6. Black preview: host frames (1600x1200 YUV_420_888) were copied into every output buffer
+   using the stream's own stride → `fill_output_buffer ... destination row stride too small
+   for width`. Added `copy_yuv420_frame_scaled` / `copy_yuv420_to_rgba8888_scaled`
+   (nearest-neighbour) and used them when `frame.width/height != stream.width/height`.
+
+Also: `AHardwareBuffer_lock` on the guest IMPLEMENTATION_DEFINED buffer returns -38 and the
+HAL falls back to mmap (works). The host `libvine_camera.so` daemon is single-connection
+sequential; once a session wedges (`open_camera` timeouts), the whole daemon blocks in
+`futex_wait_queue` — restart the instance to recover.
