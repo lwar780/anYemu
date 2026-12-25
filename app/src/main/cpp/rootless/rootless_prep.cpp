@@ -1862,12 +1862,66 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     // system/product -> /product symlink, which cannot be followed on the
     // host extraction path. Pick the real directory when present.
     struct stat product_st;
-    const std::string product_init =
+    const std::string product_dir =
         (lstat((R + "/product").c_str(), &product_st) == 0 && S_ISDIR(product_st.st_mode))
-            ? R + "/product/etc/init"
-            : R + "/system/product/etc/init";
+            ? R + "/product"
+            : R + "/system/product";
+    const std::string product_init = product_dir + "/etc/init";
     std::string wprop = waydroid_prop(o.dpi, o.gpu);
     std::string rc = rootless_rc(own_audio_hal, o.gpu, o.ram_mb, modern_vendor);
+    // Opt-in SystemUI status-bar padding RRO (com.anymeu.overlay.sbpad).
+    // Pre-installed under product/overlay/ (rather than pm install into
+    // /data/app/) so Android 10+ scans it as a product system overlay instead
+    // of failing with INSTALL_FAILED_INTERNAL_ERROR: Scanning Failed.: Overlay...
+    // ROMs whose com.android.systemui lacks the overridden dimens ignore it.
+    {
+        const std::string overlay_dir = product_dir + "/overlay/SystemUIStatusBarPad";
+        const std::string overlay_dst = overlay_dir + "/SystemUIStatusBarPad.apk";
+        if (is_regular_file(l.instance + "/debug/systemui_pad")) {
+            std::vector<std::string> candidates = {
+                l.instance + "/debug/SystemUIStatusBarPad.apk",
+                o.lib_dir + "/libvine_systemui_pad.so",
+            };
+            if (!o.rom_profiles_path.empty()) {
+                const size_t slash = o.rom_profiles_path.find_last_of('/');
+                if (slash != std::string::npos) {
+                    const std::string base = o.rom_profiles_path.substr(0, slash);
+                    candidates.push_back(base + "/overlays/systemui-statusbar-pad/SystemUIStatusBarPad.apk");
+                    candidates.push_back(base + "/SystemUIStatusBarPad.apk");
+                }
+            }
+            std::string overlay_src;
+            for (const auto& c : candidates) {
+                if (is_regular_file(c)) { overlay_src = c; break; }
+            }
+            if (!overlay_src.empty()) {
+                struct stat src_st{}, dst_st{};
+                const bool same_size =
+                    stat(overlay_src.c_str(), &src_st) == 0 &&
+                    stat(overlay_dst.c_str(), &dst_st) == 0 &&
+                    src_st.st_size == dst_st.st_size;
+                if (!same_size) {
+                    if (!mkdirs_or_fail(overlay_dir, error)) return false;
+                    if (!copy_mode(overlay_src, overlay_dst, 0644, error)) return false;
+                }
+                rc += "\n"
+                      "# Opt-in SystemUI status-bar padding RRO (<instance>/debug/systemui_pad).\n"
+                      "service vine_systemui_pad /system/bin/sh -c \"/system/bin/cmd overlay enable --user 0 com.anymeu.overlay.sbpad\"\n"
+                      "    user root\n"
+                      "    group root\n"
+                      "    oneshot\n"
+                      "    disabled\n"
+                      "\n"
+                      "on property:sys.boot_completed=1\n"
+                      "    start vine_systemui_pad\n";
+            } else {
+                fprintf(stderr, "prep: systemui_pad marker present but SystemUIStatusBarPad.apk not found\n");
+            }
+        } else {
+            unlink(overlay_dst.c_str());
+            rmdir(overlay_dir.c_str());
+        }
+    }
     {
         std::string build_prop;
         for (const char* f : {"/system/build.prop", "/vendor/build.prop", "/vendor/odm/etc/build.prop"}) {

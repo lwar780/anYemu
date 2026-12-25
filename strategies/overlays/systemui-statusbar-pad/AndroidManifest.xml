@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.anymeu.overlay.sbpad"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk
+        android:minSdkVersion="29"
+        android:targetSdkVersion="35" />
+
+    <application
+        android:hasCode="false"
+        android:allowBackup="false" />
+
+    <!--
+      Non-static Runtime Resource Overlay (RRO) targeting SystemUI.
+      Must be pre-installed in /product/overlay/ (or /system/product/overlay/)
+      rather than installed via `pm install` into /data/app/, because Android 10+
+      PackageManager rejects user-installed overlays signed with a different key
+      from com.android.systemui when the target lacks an <overlayable policy="public">
+      entry (INSTALL_FAILED_INTERNAL_ERROR: Scanning Failed.: Overlay ...).
+    -->
+    <overlay
+        android:targetPackage="com.android.systemui"
+        android:isStatic="false" />
+</manifest>

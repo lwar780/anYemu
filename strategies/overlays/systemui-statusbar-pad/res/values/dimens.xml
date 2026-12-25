@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Pad the guest status-bar start/end content inward so clock and right-side
+      icons clear large host rounded corners (e.g. 134 px on Xiaomi 15) without
+      inset-shrinking the entire guest display.
+
+      ROMs whose com.android.systemui does not define a given dimen simply ignore it.
+    -->
+    <dimen name="status_bar_clock_starting_padding">18dp</dimen>
+    <dimen name="status_bar_left_clock_starting_padding">18dp</dimen>
+    <dimen name="status_bar_icons_padding_end">18dp</dimen>
+</resources>
