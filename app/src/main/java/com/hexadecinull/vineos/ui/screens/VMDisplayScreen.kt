@@ -163,6 +163,10 @@ fun VMDisplayScreen(instanceId: String, onBack: () -> Unit, modifier: Modifier =
                 onBack = vm::pressBack,
                 onHome = vm::pressHome,
                 onRecents = vm::pressRecents,
+                onWake = { vm.pressKey(KeyEvent.KEYCODE_WAKEUP) },
+                onPower = { vm.pressKey(KeyEvent.KEYCODE_POWER) },
+                onVolumeUp = { vm.pressKey(KeyEvent.KEYCODE_VOLUME_UP) },
+                onVolumeDown = { vm.pressKey(KeyEvent.KEYCODE_VOLUME_DOWN) },
                 onExit = onBack,
                 onStop = {
                     vm.stopInstance()
@@ -307,6 +311,10 @@ private fun GuestControls(
     onBack: () -> Unit,
     onHome: () -> Unit,
     onRecents: () -> Unit,
+    onWake: () -> Unit,
+    onPower: () -> Unit,
+    onVolumeUp: () -> Unit,
+    onVolumeDown: () -> Unit,
     onExit: () -> Unit,
     onStop: () -> Unit,
     modifier: Modifier = Modifier,
@@ -322,6 +330,14 @@ private fun GuestControls(
         ControlButton(onHome) { Icon(Icons.Filled.Home, contentDescription = "Home") }
         Spacer(Modifier.width(12.dp))
         ControlButton(onRecents) { Icon(Icons.Filled.Square, contentDescription = "Recents") }
+        Spacer(Modifier.width(12.dp))
+        ControlButton(onWake) { Text("Wake", style = MaterialTheme.typography.labelSmall) }
+        Spacer(Modifier.width(12.dp))
+        ControlButton(onPower) { Icon(Icons.Filled.PowerSettingsNew, contentDescription = "Power") }
+        Spacer(Modifier.width(12.dp))
+        ControlButton(onVolumeUp) { Text("Vol+", style = MaterialTheme.typography.labelSmall) }
+        Spacer(Modifier.width(12.dp))
+        ControlButton(onVolumeDown) { Text("Vol-", style = MaterialTheme.typography.labelSmall) }
         Spacer(Modifier.width(12.dp))
         ControlButton(onExit) { Icon(Icons.Filled.Close, contentDescription = "Leave, keep running") }
         Spacer(Modifier.width(12.dp))
@@ -339,3 +355,4 @@ private fun ControlButton(onClick: () -> Unit, content: @Composable () -> Unit) 
         content = content,
     )
 }
+

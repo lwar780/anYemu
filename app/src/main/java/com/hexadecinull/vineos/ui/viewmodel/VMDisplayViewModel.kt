@@ -206,7 +206,7 @@ class VMDisplayViewModel @Inject constructor(
         return true
     }
 
-    private fun pressKey(keycode: Int) {
+    fun pressKey(keycode: Int) {
         val id = instance?.id ?: return
         viewModelScope.launch { vmManager.pressKey(id, keycode) }
     }
