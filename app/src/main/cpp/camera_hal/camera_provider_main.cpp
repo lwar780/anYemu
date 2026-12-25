@@ -543,6 +543,9 @@ struct SessionContext {
     std::mutex session_mu;
     std::vector<ConfiguredStream> streams;
     vine::camera::StreamConfig active_cfg;
+    // The preview/YUV host stream config chosen at configureStreams, restored
+    // after a JPEG still capture switched the host stream to JPEG.
+    vine::camera::StreamConfig preview_cfg;
     std::atomic<bool> flushed{false};
     vine::camera::BufferCache buffer_cache;
     int req_fmq_fd = -1;
@@ -1302,6 +1305,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                 std::lock_guard<std::mutex> slk(ctx->session_mu);
                 ctx->streams = parsed;
                 ctx->active_cfg = actual_cfg;
+                ctx->preview_cfg = req_cfg;
                 ctx->flushed.store(false);
             }
 
@@ -1485,6 +1489,26 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
 
                 if (r_size >= 4) AParcel_setDataPosition(in, r_start + r_size);
 
+                // A JPEG/BLOB stream in this request needs a real still capture: the
+                // host bridge carries one stream at a time, so the host stream is
+                // switched to JPEG for the shot and back to the preview stream.
+                ConfiguredStream jpeg_stream{};
+                bool has_jpeg = false;
+                {
+                    std::lock_guard<std::mutex> slk(ctx->session_mu);
+                    for (const auto& b : bufs) {
+                        for (const auto& cs : ctx->streams) {
+                            if (cs.id == b.stream_id && cs.format == kHalFmtBlob) {
+                                jpeg_stream = cs;
+                                has_jpeg = true;
+                                break;
+                            }
+                        }
+                        if (has_jpeg) break;
+                    }
+                }
+                const bool still_shot = has_jpeg && jpeg_stream.width > 0 && jpeg_stream.height > 0;
+
                 // Extract control overrides from request metadata
                 vine::camera::CaptureRequest cap_req;
                 std::string active_format;
@@ -1493,7 +1517,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     active_format = ctx->active_cfg.format;
                 }
                 cap_req.template_name =
-                    (active_format == "JPEG" || active_format == "RAW_SENSOR")
+                    (still_shot || active_format == "JPEG" || active_format == "RAW_SENSOR")
                         ? "still"
                         : "preview";
                 cap_req.repeating = (cap_req.template_name == "preview");
@@ -1502,12 +1526,68 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         settings_blob.data(), settings_blob.size(), cap_req);
                 }
 
+                vine::camera::CapturedFrame jpeg_frame;
+                bool jpeg_ok = false;
+                std::string jpeg_err;
+                if (still_shot && !ctx->flushed.load()) {
+                    auto client = get_or_create_client();
+                    vine::camera::StreamConfig jpeg_cfg;
+                    jpeg_cfg.width = jpeg_stream.width;
+                    jpeg_cfg.height = jpeg_stream.height;
+                    jpeg_cfg.format = "JPEG";
+                    vine::camera::StreamConfig jpeg_actual;
+                    std::string jcfg_err;
+                    if (client->configure_stream(jpeg_cfg, &jpeg_actual, &jcfg_err)) {
+                        jpeg_ok = client->capture_one(cap_req, jpeg_frame, &jpeg_err);
+                    } else {
+                        jpeg_err = "configure JPEG stream failed: " + jcfg_err;
+                    }
+                    // Restore the preview stream for the rest of this request and
+                    // for the preview frames that follow the shot.
+                    vine::camera::StreamConfig preview_cfg;
+                    {
+                        std::lock_guard<std::mutex> slk(ctx->session_mu);
+                        preview_cfg = ctx->preview_cfg;
+                    }
+                    if (preview_cfg.width > 0 && preview_cfg.height > 0) {
+                        vine::camera::StreamConfig pactual;
+                        std::string perr;
+                        if (client->configure_stream(preview_cfg, &pactual, &perr)) {
+                            std::lock_guard<std::mutex> slk(ctx->session_mu);
+                            ctx->active_cfg = pactual;
+                        } else {
+                            LOGW("restore preview stream failed: %s", perr.c_str());
+                        }
+                    }
+                }
+
                 vine::camera::CapturedFrame frame;
                 std::string cap_err;
                 bool cap_ok = false;
+                bool have_preview = false;
                 if (!ctx->flushed.load()) {
-                    auto client = get_or_create_client();
-                    cap_ok = client->capture_one(cap_req, frame, &cap_err);
+                    if (still_shot) {
+                        if (jpeg_ok) {
+                            cap_ok = true;
+                            // The preview buffers of this request still need a frame.
+                            vine::camera::CaptureRequest preview_req = cap_req;
+                            preview_req.template_name = "preview";
+                            preview_req.repeating = true;
+                            auto client = get_or_create_client();
+                            std::string perr;
+                            have_preview = client->capture_one(preview_req, frame, &perr);
+                            if (!have_preview) {
+                                LOGW("catch preview after still frame=%d failed: %s",
+                                     frame_number, perr.c_str());
+                            }
+                        } else {
+                            cap_err = jpeg_err;
+                        }
+                    } else {
+                        auto client = get_or_create_client();
+                        cap_ok = client->capture_one(cap_req, frame, &cap_err);
+                        have_preview = cap_ok;
+                    }
                 } else {
                     cap_err = "session flushed";
                 }
@@ -1529,13 +1609,22 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     continue;
                 }
 
-                send_shutter_notify(cb, frame_number, frame.timestamp_ns);
+                const vine::camera::CapturedFrame& shutter_src =
+                    (still_shot && jpeg_ok) ? jpeg_frame : frame;
+                send_shutter_notify(cb, frame_number, shutter_src.timestamp_ns);
 
                 for (auto& b : bufs) {
+                    const bool is_jpeg_buf = has_jpeg && b.stream_id == jpeg_stream.id && jpeg_ok;
+                    const vine::camera::CapturedFrame& src = is_jpeg_buf ? jpeg_frame : frame;
+                    if (!is_jpeg_buf && !have_preview) {
+                        b.status = kBufferStatusError;
+                        b.buf = {};
+                        continue;
+                    }
                     ConfiguredStream matched;
-                    matched.width = frame.width;
-                    matched.height = frame.height;
-                    matched.format = kHalFmtYuv420_888;
+                    matched.width = src.width;
+                    matched.height = src.height;
+                    matched.format = is_jpeg_buf ? kHalFmtBlob : kHalFmtYuv420_888;
                     {
                         std::lock_guard<std::mutex> slk(ctx->session_mu);
                         for (const auto& cs : ctx->streams) {
@@ -1546,7 +1635,7 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                         }
                     }
                     std::string copy_err;
-                    if (!b.buf.fds.empty() && !fill_output_buffer(frame, matched, b.buf, &copy_err)) {
+                    if (!b.buf.fds.empty() && !fill_output_buffer(src, matched, b.buf, &copy_err)) {
                         LOGW("fill_output_buffer frame=%d stream=%d failed: %s",
                              frame_number, b.stream_id, copy_err.c_str());
                         b.status = kBufferStatusError;
@@ -1555,7 +1644,8 @@ binder_status_t on_session_transact(AIBinder* binder, transaction_code_t code,
                     b.buf = {};  // release capture's shared ref; cache keeps its own
                 }
 
-                const auto res_meta = vine::camera::build_capture_result_metadata(frame, cap_req, ctx->info);
+                const auto res_meta = vine::camera::build_capture_result_metadata(
+                    have_preview ? frame : jpeg_frame, cap_req, ctx->info);
                 send_capture_result(cb, frame_number, res_meta, bufs);
                 ++processed;
             }
