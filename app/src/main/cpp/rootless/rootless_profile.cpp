@@ -310,6 +310,7 @@ void apply_object(const Json& obj, RomProfile* p, bool allow_name) {
     read_strings(obj, "init_strip_waits", &p->init_strip_waits);
     read_strings(obj, "init_disable_services", &p->init_disable_services);
     read_strings(obj, "init_props", &p->init_props);
+    read_strings(obj, "remove_features", &p->remove_features);
 }
 
 bool has_match(const Json& obj, const std::string& build_prop) {

@@ -1393,6 +1393,53 @@ bool sanitize_audio_effects_config(const std::string& R, std::string* error) {
     return true;
 }
 
+// Drops <feature name="..."/> lines from the guest's permission XMLs. A
+// feature the guest cannot back makes A17's BluetoothComponent fatal in
+// system_server ("Conflicting system configuration detected") unless a
+// matching service exists, so removing the feature is the supported way to
+// declare the device without it.
+bool remove_system_features(const std::string& R, const std::vector<std::string>& features,
+                            std::string* error) {
+    if (features.empty()) return true;
+    static const char* const kDirs[] = {"/system/etc/permissions", "/product/etc/permissions",
+                                        "/system_ext/etc/permissions", "/vendor/etc/permissions",
+                                        "/odm/etc/permissions"};
+    for (const char* dir_rel : kDirs) {
+        DIR* d = opendir((R + dir_rel).c_str());
+        if (!d) continue;
+        std::vector<std::string> names;
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 4 && n.compare(n.size() - 4, 4, ".xml") == 0) names.push_back(n);
+        }
+        closedir(d);
+        for (const auto& n : names) {
+            const std::string path = R + dir_rel + "/" + n;
+            const auto text = read_file(path);
+            if (!text) continue;
+            std::string out;
+            bool changed = false;
+            for (const auto& line : split_lines(*text)) {
+                bool drop = false;
+                for (const auto& f : features) {
+                    if (!f.empty() && line.find("<feature") != std::string::npos &&
+                        line.find(f) != std::string::npos) {
+                        drop = true;
+                        break;
+                    }
+                }
+                if (drop) {
+                    changed = true;
+                    continue;
+                }
+                out += line + "\n";
+            }
+            if (changed && !write_mode(path, out, 0644, error)) return false;
+        }
+    }
+    return true;
+}
+
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
 
@@ -1829,6 +1876,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
         const RomProfile profile = load_rom_profile(o.rom_profiles_path, build_prop,
                                                     l.instance + "/debug/rom-profile.json");
         append_disabled_services(&rc, profile.init_disable_services);
+        if (!remove_system_features(R, profile.remove_features, error)) return false;
         if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rc, 0644, error)) return false;
         auto starts_with_c = [](const std::string& s, const char* prefix) {
             const size_t n = std::strlen(prefix);

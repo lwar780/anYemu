@@ -38,6 +38,10 @@ struct RomProfile {
     int keyguard_dismiss_attempts = 6;
     int keyguard_dismiss_interval_ms = 3000;
     std::vector<std::string> init_props;
+    // System features (android.hardware.*) to remove from the guest's
+    // permission XMLs. Used for hardware the guest cannot drive, such as a
+    // vendor Bluetooth HAL that aborts under this runtime.
+    std::vector<std::string> remove_features;
 };
 
 // True when logical display scaling should be applied for a surface width.
